@@ -1,0 +1,963 @@
+//! Live monitoring of loaded models: per-request speed and token counts measured
+//! in the gateway (so it works for every engine), and the engine process's memory
+//! and CPU sampled in the background.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::Value;
+
+const RECENT: usize = 60;
+/// Two seconds apart, so five minutes of history.
+const SAMPLES: usize = 150;
+/// Non-streaming bodies larger than this are passed through without reading the usage.
+const MAX_BODY: usize = 8 << 20;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// One request that went through the gateway to this model.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct RequestRecord {
+    /// Unix time in milliseconds.
+    pub started_ms: u64,
+    /// Client-side style: "openai", "anthropic" or "ollama".
+    pub api: String,
+    pub path: String,
+    pub stream: bool,
+    /// HTTP status from the engine; 0 when the engine didn't answer.
+    pub status: u16,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    /// True when the completion count was estimated from streamed chunks.
+    pub approx_tokens: bool,
+    /// The prompt token count is an estimate from the request text: the engine never
+    /// said, usually because the client stopped the request before the end.
+    #[serde(default)]
+    pub approx_prompt: bool,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub prompt_tps: Option<f64>,
+    pub gen_tps: Option<f64>,
+    pub error: Option<String>,
+    /// The client stopped the request (for example the stop button in a chat app).
+    pub aborted: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Default)]
+pub struct Totals {
+    pub requests: u64,
+    pub errors: u64,
+    pub aborted: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ResourceSample {
+    /// Unix time in milliseconds.
+    pub t: u64,
+    /// Memory the engine holds (with its child processes). See `process_memory`.
+    pub memory_bytes: u64,
+    /// Part of `memory_bytes` that is model files mapped into memory (llama.cpp does this
+    /// by default). Activity Monitor counts these pages under Cached Files, not under the
+    /// process, so its Memory column shows `memory_bytes - mapped_bytes`. 0 where unknown.
+    #[serde(default)]
+    pub mapped_bytes: u64,
+    pub cpu_percent: f32,
+    /// Cumulative I/O for the engine process. Only deltas within one instance are meaningful.
+    #[serde(skip)]
+    pub disk_read_bytes: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    recent: VecDeque<RequestRecord>,
+    totals: Totals,
+    samples: VecDeque<ResourceSample>,
+}
+
+#[derive(Default)]
+pub struct Monitor {
+    inner: Mutex<Inner>,
+    active: AtomicU64,
+    /// Context length the running engine reports (0 = not asked yet, u64::MAX = it didn't say).
+    engine_ctx: AtomicU64,
+    /// Requests under way, oldest first.
+    live: Mutex<Vec<Arc<LiveState>>>,
+    live_seq: AtomicU64,
+    /// Bytes of the mapped model files in memory now, and the most there have been.
+    files_resident: AtomicU64,
+    files_peak: AtomicU64,
+}
+
+/// A request under way, updated as tokens stream through.
+#[derive(Default)]
+pub struct LiveState {
+    pub id: u64,
+    pub started_ms: u64,
+    pub api: String,
+    pub stream: bool,
+    prompt_estimate: AtomicU64,
+    tokens: AtomicU64,
+    first_token_ms: AtomicU64,
+    /// Engine log lines written before the request started (see `prompt_progress`).
+    log_mark: AtomicU64,
+    /// When the latest chunks arrived (ms), for the current speed.
+    times: Mutex<VecDeque<u64>>,
+}
+
+/// A request under way, as the monitoring page shows it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LiveView {
+    pub started_ms: u64,
+    pub elapsed_ms: u64,
+    pub api: String,
+    pub stream: bool,
+    /// "prompt" while the engine reads the prompt, "generating" once text streams.
+    pub phase: &'static str,
+    /// Rough prompt size from the request text.
+    pub prompt_estimate: Option<u64>,
+    /// Streamed chunks so far (about one token each).
+    pub tokens: u64,
+    pub ttft_ms: Option<u64>,
+    /// Average since the first token.
+    pub gen_tps: Option<f64>,
+    /// Over the last few seconds.
+    pub current_tps: Option<f64>,
+    /// Prompt tokens read so far and the total, from the engine's log (llama.cpp).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_done: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_total: Option<u64>,
+}
+
+impl LiveState {
+    pub fn log_mark(&self) -> u64 {
+        self.log_mark.load(Ordering::Relaxed)
+    }
+
+    pub fn view(&self, now: u64) -> LiveView {
+        let tokens = self.tokens.load(Ordering::Relaxed);
+        let first = self.first_token_ms.load(Ordering::Relaxed);
+        let est = self.prompt_estimate.load(Ordering::Relaxed);
+        let gen_tps = (first > 0 && tokens > 1 && now > first + 20).then(|| (tokens - 1) as f64 * 1000.0 / (now - first) as f64);
+        let current_tps = {
+            let t = self.times.lock().unwrap();
+            // Chunks in the last five seconds, measured up to now (so a stall shows as slow).
+            let recent: Vec<u64> = t.iter().copied().filter(|x| now.saturating_sub(*x) <= 5000).collect();
+            match (recent.first(), recent.len()) {
+                (Some(&t0), n) if n >= 2 && now > t0 + 200 => Some((n - 1) as f64 * 1000.0 / (now - t0) as f64),
+                _ if first > 0 && now.saturating_sub(*t.back().unwrap_or(&now)) > 5000 => Some(0.0),
+                _ => None,
+            }
+        };
+        LiveView {
+            started_ms: self.started_ms,
+            elapsed_ms: now.saturating_sub(self.started_ms),
+            api: self.api.clone(),
+            stream: self.stream,
+            phase: if first > 0 { "generating" } else { "prompt" },
+            prompt_estimate: (est > 0).then_some(est),
+            tokens,
+            ttft_ms: (first > 0).then(|| first.saturating_sub(self.started_ms)),
+            gen_tps,
+            current_tps,
+            prompt_done: None,
+            prompt_total: None,
+        }
+    }
+}
+
+/// Prompt reading progress from llama.cpp's log, newest line first: `prompt processing,
+/// n_tokens = 9216, progress = 0.89` (newer builds) or `prompt processing progress,
+/// n_past = 2048, n_tokens = 2048, progress = 0.21` (older ones). Returns (done, total).
+pub fn prompt_progress(lines: &[String]) -> Option<(u64, u64)> {
+    fn num_after<'a>(l: &'a str, key: &str) -> Option<&'a str> {
+        let i = l.find(key)? + key.len();
+        let rest = l[i..].trim_start();
+        let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+    let l = lines.iter().rev().find(|l| l.contains("prompt processing") && l.contains("progress ="))?;
+    let progress: f64 = num_after(l, "progress =")?.parse().ok()?;
+    let done: u64 = num_after(l, "n_past =").or_else(|| num_after(l, "n_tokens ="))?.parse().ok()?;
+    if !(progress > 0.0 && progress <= 1.0) {
+        return None;
+    }
+    let total = ((done as f64) / progress).round() as u64;
+    Some((done, total.max(done)))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitorView {
+    pub active: u64,
+    pub totals: Totals,
+    pub last: Option<RequestRecord>,
+    /// Newest first.
+    pub recent: Vec<RequestRecord>,
+    /// Oldest first.
+    pub resources: Vec<ResourceSample>,
+}
+
+impl Monitor {
+    /// The context the engine reported, once it was asked: Some(None) means it didn't say.
+    pub fn engine_context(&self) -> Option<Option<u64>> {
+        match self.engine_ctx.load(Ordering::Relaxed) {
+            0 => None,
+            u64::MAX => Some(None),
+            n => Some(Some(n)),
+        }
+    }
+    pub fn set_engine_context(&self, n: Option<u64>) {
+        self.engine_ctx.store(n.filter(|n| *n > 0 && *n < u64::MAX).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub fn begin(self: &Arc<Self>, api: &str, path: &str, stream: bool) -> Tracker {
+        self.active.fetch_add(1, Ordering::Relaxed);
+        let live = Arc::new(LiveState {
+            id: self.live_seq.fetch_add(1, Ordering::Relaxed),
+            started_ms: now_ms(),
+            api: api.into(),
+            stream,
+            ..Default::default()
+        });
+        self.live.lock().unwrap().push(live.clone());
+        Tracker {
+            live,
+            mon: self.clone(),
+            started: Instant::now(),
+            first_token: None,
+            rec: RequestRecord { started_ms: now_ms(), api: api.into(), path: path.into(), stream, ..Default::default() },
+            chunks: 0,
+            timing_prompt_tps: None,
+            timing_gen_tps: None,
+            prompt_estimate: 0,
+            done: false,
+        }
+    }
+
+    pub fn active(&self) -> u64 {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    /// Requests under way, oldest first.
+    pub fn live(&self) -> Vec<Arc<LiveState>> {
+        self.live.lock().unwrap().clone()
+    }
+
+    /// How much of the mapped model files is in memory now (from the sampler).
+    pub fn set_file_residency(&self, bytes: u64) {
+        self.files_resident.store(bytes, Ordering::Relaxed);
+        self.files_peak.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    /// Pages may have been read back already by the time mincore samples them.
+    /// Also check for sustained reads by this engine during stalled generation.
+    pub fn paged_out(&self) -> Option<(u64, u64)> {
+        let peak = self.files_peak.load(Ordering::Relaxed);
+        let now = self.files_resident.load(Ordering::Relaxed);
+        if peak < 1 << 30 {
+            return None;
+        }
+        if now < peak / 10 * 6 {
+            return Some((now, peak));
+        }
+        let time = now_ms();
+        let live = self.live();
+        let inner = self.inner.lock().unwrap();
+        let mut samples = inner.samples.iter().rev();
+        let last = samples.next()?;
+        let prev = samples.next()?;
+        let before = samples.next()?;
+        if time.saturating_sub(last.t) > 5000 {
+            return None;
+        }
+        let heavy_reads = |a: &ResourceSample, b: &ResourceSample| {
+            let ms = b.t.saturating_sub(a.t);
+            ms > 0 && b.disk_read_bytes.saturating_sub(a.disk_read_bytes) as f64 * 1000.0 / ms as f64 >= (512u64 << 20) as f64
+        };
+        if !heavy_reads(before, prev) || !heavy_reads(prev, last) {
+            return None;
+        }
+        let read_start = before.t;
+        drop(inner);
+        let stalled = live.iter().any(|l| {
+            let first = l.first_token_ms.load(Ordering::Relaxed);
+            first > 0 && first <= read_start && time.saturating_sub(first) >= 5000 && l.view(time).current_tps.unwrap_or(0.0) <= 1.0
+        });
+        stalled.then_some((now, peak))
+    }
+
+    pub fn last_gen_tps(&self) -> Option<f64> {
+        self.inner.lock().unwrap().recent.iter().rev().find_map(|r| r.gen_tps)
+    }
+
+    /// The newest memory sample, if one was taken since the model started.
+    pub fn memory_bytes(&self) -> Option<u64> {
+        self.inner.lock().unwrap().samples.back().map(|s| s.memory_bytes)
+    }
+
+    /// Newest sample's mapped-file part (see `ResourceSample::mapped_bytes`).
+    pub fn mapped_bytes(&self) -> u64 {
+        self.inner.lock().unwrap().samples.back().map(|s| s.mapped_bytes).unwrap_or(0)
+    }
+
+    pub fn push_sample(&self, s: ResourceSample) {
+        let mut g = self.inner.lock().unwrap();
+        if g.samples.len() >= SAMPLES {
+            g.samples.pop_front();
+        }
+        g.samples.push_back(s);
+    }
+
+    fn record(&self, r: RequestRecord) {
+        let mut g = self.inner.lock().unwrap();
+        g.totals.requests += 1;
+        if r.error.is_some() || r.status >= 400 {
+            g.totals.errors += 1;
+        } else if r.aborted {
+            g.totals.aborted += 1;
+        }
+        g.totals.prompt_tokens += r.prompt_tokens.unwrap_or(0);
+        g.totals.completion_tokens += r.completion_tokens.unwrap_or(0);
+        if g.recent.len() >= RECENT {
+            g.recent.pop_front();
+        }
+        g.recent.push_back(r);
+    }
+
+    pub fn view(&self, recent: usize) -> MonitorView {
+        let g = self.inner.lock().unwrap();
+        MonitorView {
+            active: self.active(),
+            totals: g.totals,
+            last: g.recent.back().cloned(),
+            recent: g.recent.iter().rev().take(recent).cloned().collect(),
+            resources: g.samples.iter().copied().collect(),
+        }
+    }
+}
+
+/// Follows one request. Recorded when finished, or when dropped (the client went away).
+pub struct Tracker {
+    live: Arc<LiveState>,
+    mon: Arc<Monitor>,
+    started: Instant,
+    first_token: Option<Instant>,
+    rec: RequestRecord,
+    chunks: u64,
+    timing_prompt_tps: Option<f64>,
+    timing_gen_tps: Option<f64>,
+    prompt_estimate: u64,
+    done: bool,
+}
+
+/// A rough token count for a request's text (OpenAI chat or completion, the Responses
+/// API, Anthropic Messages, Ollama): about four characters per token for ASCII, and
+/// 0.6 per character for other scripts such as Chinese (what Qwen's and Gemma's
+/// tokenizers give on ordinary Chinese text), plus a few per message. Only used when the
+/// engine gives no count.
+pub fn estimate_prompt_tokens(v: &Value) -> u64 {
+    fn text_len(v: &Value, ascii: &mut u64, other: &mut u64) {
+        match v {
+            Value::String(s) => {
+                for c in s.chars() {
+                    if c.is_ascii() {
+                        *ascii += 1;
+                    } else {
+                        *other += 1;
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| text_len(x, ascii, other)),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    // Images and other base64 payloads aren't text.
+                    if matches!(k.as_str(), "text" | "content" | "prompt" | "system" | "input" | "messages" | "instructions") {
+                        text_len(x, ascii, other);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut ascii, mut other) = (0, 0);
+    for k in ["messages", "prompt", "system", "input", "instructions"] {
+        text_len(&v[k], &mut ascii, &mut other);
+    }
+    let msgs = v["messages"].as_array().or(v["input"].as_array()).map(|a| a.len() as u64).unwrap_or(0);
+    ascii.div_ceil(4) + (other * 3).div_ceil(5) + msgs * 4
+}
+
+impl Tracker {
+    /// Keeps a rough prompt token count from the request, used only if the engine gives none.
+    pub fn estimate_prompt(&mut self, request: &Value) {
+        self.prompt_estimate = estimate_prompt_tokens(request);
+        self.live.prompt_estimate.store(self.prompt_estimate, Ordering::Relaxed);
+    }
+
+    /// Engine log lines written so far, so progress lines from before this request are skipped.
+    pub fn set_log_mark(&self, n: u64) {
+        self.live.log_mark.store(n, Ordering::Relaxed);
+    }
+
+    pub fn set_status(&mut self, status: u16) {
+        self.rec.status = status;
+    }
+
+    pub fn status(&self) -> u16 {
+        self.rec.status
+    }
+
+    /// A streamed piece of generated text (about one token).
+    pub fn token_chunk(&mut self) {
+        let t = now_ms();
+        if self.first_token.is_none() {
+            self.first_token = Some(Instant::now());
+            self.live.first_token_ms.store(t, Ordering::Relaxed);
+        }
+        self.chunks += 1;
+        self.live.tokens.store(self.chunks, Ordering::Relaxed);
+        let mut q = self.live.times.lock().unwrap();
+        if q.len() >= 256 {
+            q.pop_front();
+        }
+        q.push_back(t);
+    }
+
+    /// Reads token counts and engine timings from one JSON object: an OpenAI response
+    /// or stream chunk, an Anthropic response or event, or llama.cpp's `timings`.
+    pub fn observe(&mut self, v: &Value) {
+        // OpenAI and llama.cpp put usage at the top, Anthropic in message_start's message,
+        // the Responses API (Open WebUI) in response.completed's response.
+        let u = if v["usage"].is_object() {
+            &v["usage"]
+        } else if v["message"]["usage"].is_object() {
+            &v["message"]["usage"]
+        } else if v["response"]["usage"].is_object() {
+            &v["response"]["usage"]
+        } else {
+            &Value::Null
+        };
+        if let Some(n) = u["prompt_tokens"].as_u64().or(u["input_tokens"].as_u64()) {
+            // Anthropic's message_delta repeats input_tokens as 0 on some servers.
+            if n > 0 || self.rec.prompt_tokens.is_none() {
+                self.rec.prompt_tokens = Some(n);
+            }
+        }
+        if let Some(n) = u["completion_tokens"].as_u64().or(u["output_tokens"].as_u64()) {
+            self.rec.completion_tokens = Some(n);
+        }
+        let t = if v["timings"].is_object() { &v["timings"] } else { &v["response"]["timings"] };
+        if t.is_object() {
+            if let Some(n) = t["prompt_n"].as_u64() {
+                self.rec.prompt_tokens.get_or_insert(n);
+            }
+            if let Some(n) = t["predicted_n"].as_u64() {
+                self.rec.completion_tokens.get_or_insert(n);
+            }
+            self.timing_prompt_tps = t["prompt_per_second"].as_f64().filter(|x| x.is_finite() && *x > 0.0);
+            self.timing_gen_tps = t["predicted_per_second"].as_f64().filter(|x| x.is_finite() && *x > 0.0);
+        }
+        // Text in a stream chunk counts as a token for speed when no usage comes.
+        let ch = &v["choices"][0];
+        let has_text = |d: &Value| {
+            ["content", "reasoning_content", "reasoning"].iter().any(|k| d[k].as_str().is_some_and(|s| !s.is_empty()))
+                || d["tool_calls"].is_array()
+        };
+        // Responses API stream: response.output_text.delta, response.reasoning_text.delta,
+        // response.reasoning_summary_text.delta, response.function_call_arguments.delta.
+        let responses_delta = v["type"].as_str().is_some_and(|t| t.starts_with("response.") && t.ends_with(".delta"))
+            && v["delta"].as_str().is_some_and(|d| !d.is_empty());
+        if has_text(&ch["delta"]) || v["type"] == "content_block_delta" || responses_delta {
+            self.token_chunk();
+        }
+    }
+
+    pub fn fail(&mut self, msg: impl Into<String>) {
+        self.rec.error = Some(msg.into());
+    }
+
+    pub fn finish(mut self) {
+        self.close();
+    }
+
+    fn close(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.mon.active.fetch_sub(1, Ordering::Relaxed);
+        let id = self.live.id;
+        self.mon.live.lock().unwrap().retain(|l| l.id != id);
+        let end = Instant::now();
+        let mut r = std::mem::take(&mut self.rec);
+        r.duration_ms = end.duration_since(self.started).as_millis() as u64;
+        if r.completion_tokens.is_none() && self.chunks > 0 {
+            r.completion_tokens = Some(self.chunks);
+            r.approx_tokens = true;
+        }
+        if r.prompt_tokens.is_none() && self.prompt_estimate > 0 && (200..400).contains(&r.status) {
+            r.prompt_tokens = Some(self.prompt_estimate);
+            r.approx_prompt = true;
+        }
+        let ttft = self.first_token.map(|f| f.duration_since(self.started));
+        r.ttft_ms = ttft.map(|d| d.as_millis() as u64);
+        r.gen_tps = self.timing_gen_tps.or_else(|| {
+            // An untimed JSON reply includes prefill. Only a stream gives us
+            // the first token needed to isolate generation time.
+            let span = end.duration_since(self.first_token?);
+            let n = r.completion_tokens? as f64 - 1.0;
+            (n >= 1.0 && span > Duration::from_millis(20)).then(|| n / span.as_secs_f64())
+        });
+        r.prompt_tps = self.timing_prompt_tps.or_else(|| {
+            let n = r.prompt_tokens? as f64;
+            let t = ttft?.as_secs_f64();
+            (n > 0.0 && t > 0.01).then(|| n / t)
+        });
+        if r.status == 0 && r.error.is_none() && !r.aborted {
+            r.error = Some("engine did not answer".into());
+        }
+        self.mon.record(r);
+    }
+}
+
+impl Drop for Tracker {
+    /// Dropped without `finish`: the client went away before the answer ended.
+    fn drop(&mut self) {
+        if !self.done && self.rec.error.is_none() && self.rec.status < 400 {
+            self.rec.aborted = true;
+        }
+        self.close();
+    }
+}
+
+/// Reads a response body as it passes: server-sent events line by line, or a whole
+/// JSON body at the end.
+pub struct BodyTap {
+    sse: bool,
+    buf: Vec<u8>,
+    overflow: bool,
+}
+
+impl BodyTap {
+    pub fn new(content_type: &str) -> Self {
+        Self { sse: content_type.contains("event-stream"), buf: Vec::new(), overflow: false }
+    }
+
+    pub fn feed(&mut self, chunk: &[u8], t: &mut Tracker) {
+        if self.overflow {
+            return;
+        }
+        self.buf.extend_from_slice(chunk);
+        if self.sse {
+            while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line);
+                if let Some(data) = line.trim().strip_prefix("data:") {
+                    if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                        t.observe(&v);
+                    }
+                }
+            }
+        } else if self.buf.len() > MAX_BODY {
+            self.overflow = true;
+            self.buf = Vec::new();
+        }
+    }
+
+    pub fn end(self, t: &mut Tracker) {
+        if self.sse || self.overflow {
+            return;
+        }
+        let parsed = serde_json::from_slice::<Value>(&self.buf).ok();
+        if t.status() >= 400 {
+            t.fail(error_text(parsed.as_ref(), &self.buf));
+        } else if let Some(v) = parsed {
+            t.observe(&v);
+        }
+    }
+}
+
+/// A short error message from an engine's error body.
+pub fn error_text(v: Option<&Value>, raw: &[u8]) -> String {
+    let msg = v.and_then(|v| v["error"]["message"].as_str().or(v["error"].as_str()).or(v["message"].as_str()).map(str::to_string));
+    let msg = msg.unwrap_or_else(|| String::from_utf8_lossy(raw).trim().to_string());
+    let msg = if msg.is_empty() { "engine returned an error".to_string() } else { msg };
+    msg.chars().take(300).collect()
+}
+
+/// Memory and CPU of the processes the app started (with their child processes),
+/// sampled every two seconds while any model is loaded.
+pub async fn sampler(mgr: Arc<crate::Manager>) {
+    let mut sys = sysinfo::System::new();
+    let kind = sysinfo::ProcessRefreshKind::nothing().with_memory().with_cpu().with_disk_usage();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let targets: Vec<(u32, Arc<Monitor>, Vec<std::path::PathBuf>)> = mgr
+            .instances
+            .read()
+            .await
+            .values()
+            .filter_map(|i| i.proc_.as_ref().and_then(|p| p.pid).map(|pid| (pid, i.monitor.clone(), i.mapped_files.clone())))
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
+        let t = now_ms();
+        for (pid, mon, files) in targets {
+            let (mut mem, mut mapped, cpu) = tree_usage(&sys, pid);
+            let disk_read_bytes = sys.process(sysinfo::Pid::from_u32(pid)).map_or(0, |p| p.disk_usage().total_read_bytes);
+            // A mapped model file's pages may be in memory without showing in the process's
+            // resident size (on Apple Silicon the GPU reads them directly), so ask the
+            // system which pages of the file are in memory and count those instead.
+            if !files.is_empty() {
+                let sample = tokio::task::spawn_blocking(move || files.iter().map(|f| file_bytes_in_memory(f)).sum::<Option<u64>>()).await;
+                if let Ok(Some(in_memory)) = sample {
+                    mon.set_file_residency(in_memory);
+                    if in_memory > mapped {
+                        mem = mem - mapped + in_memory;
+                        mapped = in_memory;
+                    }
+                }
+            }
+            mon.push_sample(ResourceSample { t, memory_bytes: mem, mapped_bytes: mapped, cpu_percent: cpu, disk_read_bytes });
+        }
+    }
+}
+
+/// Memory (total, mapped-file part) and CPU of a process and everything it started.
+fn tree_usage(sys: &sysinfo::System, root: u32) -> (u64, u64, f32) {
+    let procs = sys.processes();
+    let mut total = 0;
+    let mut mapped = 0;
+    let mut cpu = 0.0;
+    for p in procs.values() {
+        let mut cur = Some(p.pid());
+        let mut depth = 0;
+        while let Some(pid) = cur {
+            if pid.as_u32() == root {
+                let (t, m) = process_memory(p.pid().as_u32(), p.memory());
+                total += t;
+                mapped += m;
+                cpu += p.cpu_usage();
+                break;
+            }
+            depth += 1;
+            if depth > 16 {
+                break;
+            }
+            cur = procs.get(&pid).and_then(|x| x.parent());
+        }
+    }
+    (total, mapped, cpu)
+}
+
+/// Physical memory one process holds, and how much of it is mapped files.
+///
+/// macOS: the memory footprint is what Activity Monitor shows as Memory (it includes GPU
+/// buffers). Model files that llama.cpp maps into memory are resident but not in the
+/// footprint, so the total is the larger of the two and the difference is the mapped part.
+#[cfg(target_os = "macos")]
+pub(crate) fn process_memory(pid: u32, resident: u64) -> (u64, u64) {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V2, &mut info as *mut _ as *mut libc::rusage_info_t) };
+    if rc == 0 {
+        let fp = info.ri_phys_footprint;
+        let rs = info.ri_resident_size;
+        (fp.max(rs), rs.saturating_sub(fp))
+    } else {
+        (resident, 0)
+    }
+}
+
+/// Linux: the resident size, with the file-backed part from /proc/<pid>/status.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_memory(pid: u32, resident: u64) -> (u64, u64) {
+    let file = std::fs::read_to_string(format!("/proc/{pid}/status")).ok().and_then(|s| rss_file_kib(&s)).unwrap_or(0) * 1024;
+    (resident, file.min(resident))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rss_file_kib(status: &str) -> Option<u64> {
+    status.lines().find_map(|l| l.strip_prefix("RssFile:")).and_then(|v| v.split_whitespace().next()?.parse().ok())
+}
+
+/// How much of a file is in memory (the system's file cache), from mincore(2) on a
+/// read-only mapping. Nothing is read from the file.
+#[cfg(unix)]
+pub fn file_bytes_in_memory(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return Some(0);
+    }
+    let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+        n if n > 0 => n as u64,
+        _ => 4096,
+    };
+    let size = usize::try_from(len).ok()?;
+    let ptr = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    let mut vec = vec![0u8; len.div_ceil(page) as usize];
+    let rc = unsafe { libc::mincore(ptr, size, vec.as_mut_ptr() as *mut _) };
+    unsafe { libc::munmap(ptr, size) };
+    if rc != 0 {
+        return None;
+    }
+    let pages = vec.iter().filter(|b| **b & 1 != 0).count() as u64;
+    Some((pages * page).min(len))
+}
+
+#[cfg(not(unix))]
+pub fn file_bytes_in_memory(_path: &std::path::Path) -> Option<u64> {
+    None
+}
+
+/// Windows: the working set; the mapped part isn't split out.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn process_memory(_pid: u32, resident: u64) -> (u64, u64) {
+    (resident, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_prompt_progress_from_llamacpp_logs() {
+        let new = vec![
+            "slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   9216, progress = 0.89, t = 7.50 s".to_string(),
+            "slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  10188, progress = 0.98, t = 10.16 s".to_string(),
+        ];
+        assert_eq!(prompt_progress(&new), Some((10188, 10396)));
+        let old =
+            vec!["slot update_slots: id  0 | task 0 | prompt processing progress, n_past = 2048, n_tokens = 2048, progress = 0.25"
+                .to_string()];
+        assert_eq!(prompt_progress(&old), Some((2048, 8192)));
+        assert_eq!(prompt_progress(&["srv  log_server_r: request: POST".to_string()]), None);
+    }
+
+    #[test]
+    fn live_requests_show_while_running_and_leave_when_done() {
+        let mon = Arc::new(Monitor::default());
+        let mut t = mon.begin("openai", "/v1/chat/completions", true);
+        t.estimate_prompt(&json!({"messages": [{"role": "user", "content": "hello there"}]}));
+        let l = mon.live();
+        assert_eq!(l.len(), 1);
+        let v = l[0].view(now_ms());
+        assert_eq!(v.phase, "prompt");
+        assert!(v.prompt_estimate.unwrap() > 0);
+        for _ in 0..5 {
+            t.token_chunk();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let v = mon.live()[0].view(now_ms() + 300);
+        assert_eq!(v.phase, "generating");
+        assert_eq!(v.tokens, 5);
+        assert!(v.gen_tps.unwrap() > 0.0 && v.current_tps.unwrap() > 0.0);
+        // No token for over five seconds: the current speed reads 0.
+        assert_eq!(mon.live()[0].view(now_ms() + 6000).current_tps, Some(0.0));
+        t.set_status(200);
+        t.finish();
+        assert!(mon.live().is_empty());
+    }
+
+    #[test]
+    fn slow_generation_with_sustained_reads_warns_even_when_most_pages_are_resident() {
+        let mon = Arc::new(Monitor::default());
+        mon.set_file_residency(15 << 30);
+        mon.set_file_residency(13 << 30);
+        let mut t = mon.begin("openai", "/v1/responses", true);
+        let now = now_ms();
+        for i in 0..3 {
+            mon.push_sample(ResourceSample {
+                t: now - 4000 + i * 2000,
+                disk_read_bytes: i * (6 << 30),
+                memory_bytes: 15 << 30,
+                mapped_bytes: 13 << 30,
+                cpu_percent: 0.0,
+            });
+        }
+        // Prompt prefill and the first token are not a stall.
+        assert_eq!(mon.paged_out(), None);
+        t.token_chunk();
+        assert_eq!(mon.paged_out(), None);
+        t.live.first_token_ms.store(now - 6000, Ordering::Relaxed);
+        assert_eq!(mon.paged_out(), Some((13 << 30, 15 << 30)));
+        t.finish();
+        assert_eq!(mon.paged_out(), None);
+    }
+
+    #[test]
+    fn paged_out_after_most_of_the_file_left_memory() {
+        let mon = Monitor::default();
+        mon.set_file_residency(15 << 30);
+        assert_eq!(mon.paged_out(), None);
+        mon.set_file_residency(12 << 30);
+        assert_eq!(mon.paged_out(), None);
+        mon.set_file_residency(2 << 30);
+        assert_eq!(mon.paged_out(), Some((2 << 30, 15 << 30)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn counts_file_pages_in_memory() {
+        let dir = std::env::temp_dir().join(format!("lmm-mincore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.gguf");
+        std::fs::write(&p, vec![7u8; 256 * 1024]).unwrap();
+        // Just written, so in the file cache.
+        let n = file_bytes_in_memory(&p).unwrap();
+        assert!(n > 0 && n <= 256 * 1024, "{n}");
+        assert_eq!(file_bytes_in_memory(&dir.join("missing.gguf")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_file_backed_rss() {
+        let st = "Name:\tllama-server\nVmRSS:\t 15000000 kB\nRssAnon:\t  1100000 kB\nRssFile:\t 13900000 kB\n";
+        assert_eq!(rss_file_kib(st), Some(13_900_000));
+        assert_eq!(rss_file_kib("Name: x"), None);
+    }
+
+    #[test]
+    fn openai_stream_counts_chunks_and_reads_usage() {
+        let mon = Arc::new(Monitor::default());
+        let mut t = mon.begin("openai", "/v1/chat/completions", true);
+        assert_eq!(mon.active(), 1);
+        t.set_status(200);
+        let mut tap = BodyTap::new("text/event-stream");
+        let body = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\" there\"}}]}\n\n\
+                    data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+        // Split mid-line to check the line buffer.
+        let (a, b) = body.split_at(40);
+        tap.feed(a.as_bytes(), &mut t);
+        tap.feed(b.as_bytes(), &mut t);
+        tap.end(&mut t);
+        t.finish();
+        let v = mon.view(10);
+        assert_eq!(v.active, 0);
+        let r = v.last.unwrap();
+        assert_eq!((r.prompt_tokens, r.completion_tokens, r.approx_tokens), (Some(12), Some(2), false));
+        assert!(r.ttft_ms.is_some());
+        assert_eq!(v.totals.prompt_tokens, 12);
+        assert_eq!(v.totals.errors, 0);
+    }
+
+    #[test]
+    fn llama_timings_win_and_chunks_estimate_when_no_usage() {
+        let mon = Arc::new(Monitor::default());
+        let mut t = mon.begin("ollama", "/api/chat", true);
+        t.set_status(200);
+        for _ in 0..5 {
+            t.observe(&json!({"choices":[{"delta":{"content":"x"}}]}));
+        }
+        t.finish();
+        let r = mon.view(1).last.unwrap();
+        assert_eq!((r.completion_tokens, r.approx_tokens), (Some(5), true));
+
+        let mut t = mon.begin("openai", "/v1/chat/completions", false);
+        t.set_status(200);
+        let mut tap = BodyTap::new("application/json");
+        let body = json!({"usage":{"prompt_tokens":100,"completion_tokens":50},
+            "timings":{"prompt_n":100,"prompt_per_second":812.5,"predicted_n":50,"predicted_per_second":44.2}});
+        tap.feed(body.to_string().as_bytes(), &mut t);
+        tap.end(&mut t);
+        t.finish();
+        let r = mon.view(1).last.unwrap();
+        assert_eq!(r.gen_tps, Some(44.2));
+        assert_eq!(r.prompt_tps, Some(812.5));
+        assert_eq!(mon.view(10).totals.requests, 2);
+
+        let mut t = mon.begin("openai", "/v1/responses", false);
+        t.started -= Duration::from_secs(2);
+        t.set_status(200);
+        t.observe(&json!({"usage":{"input_tokens":1000,"output_tokens":8}}));
+        t.finish();
+        assert_eq!(mon.view(1).last.unwrap().gen_tps, None);
+    }
+
+    #[test]
+    fn responses_api_stream_is_counted() {
+        let mon = Arc::new(Monitor::default());
+        let mut t = mon.begin("openai", "/v1/responses", true);
+        t.estimate_prompt(
+            &json!({"instructions": "Be brief.", "input": [{"role": "user", "content": [{"type": "input_text", "text": "你好"}]}]}),
+        );
+        t.set_status(200);
+        let mut tap = BodyTap::new("text/event-stream");
+        let body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n\
+                    data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"hm\"}\n\n\
+                    data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n\
+                    data: {\"type\":\"response.output_text.delta\",\"delta\":\"!\"}\n\n\
+                    data: {\"type\":\"response.output_text.done\",\"text\":\"Hi!\"}\n\n\
+                    data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":90,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":13}},\"timings\":{\"prompt_n\":77,\"predicted_n\":3,\"predicted_per_second\":70.5}}}\n\n";
+        tap.feed(body.as_bytes(), &mut t);
+        tap.end(&mut t);
+        t.finish();
+        let r = mon.view(1).last.unwrap();
+        // The engine's usage wins over timings (prompt_n leaves out cached tokens) and the estimate.
+        assert_eq!((r.prompt_tokens, r.completion_tokens, r.approx_prompt, r.approx_tokens), (Some(90), Some(3), false, false));
+        assert_eq!(r.gen_tps, Some(70.5));
+        assert!(r.ttft_ms.is_some());
+    }
+
+    #[test]
+    fn anthropic_events_and_dropped_requests() {
+        let mon = Arc::new(Monitor::default());
+        let mut t = mon.begin("anthropic", "/v1/messages", true);
+        t.set_status(200);
+        t.observe(&json!({"type":"message_start","message":{"usage":{"input_tokens":30,"output_tokens":1}}}));
+        t.observe(&json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}));
+        t.observe(&json!({"type":"message_delta","usage":{"output_tokens":7}}));
+        t.finish();
+        let r = mon.view(1).last.unwrap();
+        assert_eq!((r.prompt_tokens, r.completion_tokens), (Some(30), Some(7)));
+
+        // Dropped before the end: the client stopped it, not an error.
+        let mut t = mon.begin("openai", "/v1/chat/completions", true);
+        t.estimate_prompt(&json!({"messages": [{"role": "user", "content": "abcdefgh"}, {"role": "user", "content": [{"type": "text", "text": "你好"}]}]}));
+        t.set_status(200);
+        t.observe(&json!({"choices":[{"delta":{"content":"x"}}]}));
+        drop(t);
+        let v = mon.view(5);
+        assert_eq!(v.active, 0);
+        let last = v.last.clone().unwrap();
+        assert!(last.aborted);
+        // 8 ASCII chars = 2, two CJK chars = 2 (1.2 rounded up), two messages = 8.
+        assert_eq!((last.prompt_tokens, last.approx_prompt), (Some(12), true));
+        assert_eq!((v.totals.errors, v.totals.aborted), (0, 1));
+
+        // The HTTP client can disconnect before the engine sends any headers.
+        drop(mon.begin("openai", "/v1/responses", false));
+        let totals = mon.view(1).totals;
+        assert_eq!((totals.aborted, totals.errors), (2, 0));
+
+        // Engine never answered.
+        let t = mon.begin("openai", "/v1/chat/completions", false);
+        t.finish();
+        assert_eq!(mon.view(5).totals.errors, 1);
+
+        // Engine error body.
+        let mut t = mon.begin("openai", "/v1/chat/completions", false);
+        t.set_status(400);
+        let mut tap = BodyTap::new("application/json");
+        tap.feed(br#"{"error":{"message":"context too long"}}"#, &mut t);
+        tap.end(&mut t);
+        t.finish();
+        assert_eq!(mon.view(1).last.unwrap().error.as_deref(), Some("context too long"));
+    }
+}

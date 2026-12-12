@@ -1,0 +1,27 @@
+[package]
+name = "local-model-manager-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop shell for Local Model Manager"
+
+[lib]
+name = "lmm_app"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "local-model-manager"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+lmm-core = { path = "../../crates/lmm-core" }
+tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
+tauri-plugin-dialog = "2"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+window-vibrancy = "0.6"

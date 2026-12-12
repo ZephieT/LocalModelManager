@@ -1,0 +1,40 @@
+# Preset for the "添加引擎" wizard: Apple's mlx-lm server (pip install mlx-lm).
+# Check the flags against `mlx_lm.server --help` on your machine.
+id = "mlx-lm"
+name = "MLX LM"
+executable = "mlx_lm.server"
+platforms = ["macos"]
+arch = ["aarch64"]
+formats = ["mlx"]
+priority = 5
+health_path = "/v1/models"
+version_args = ["--help"]
+help_args = ["--help"]
+api = ["openai"]
+args = ["--model", "{model_path}", "--host", "{host}", "--port", "{port}"]
+import_ignore = ["--model", "--host", "--port"]
+
+[draft]
+args = ["--draft-model", "{draft}"]
+requires = "--draft-model"
+accepts_dir = true
+
+[[params]]
+key = "max_tokens"
+label = "默认最大生成长度"
+type = "int"
+args = ["--max-tokens", "{value}"]
+requires = "--max-tokens"
+min = 1
+help = "客户端没有指定长度时，一次最多生成多少 token。"
+
+[[params]]
+key = "num_draft_tokens"
+label = "每次草稿 token 数"
+type = "int"
+args = ["--num-draft-tokens", "{value}"]
+requires = "--num-draft-tokens"
+needs_draft = true
+min = 1
+max = 16
+tune = [2, 3, 4, 6]

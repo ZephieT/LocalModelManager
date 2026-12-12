@@ -1,0 +1,2145 @@
+//! HTTP server: the client gateway (OpenAI, Anthropic and Ollama styles), the
+//! management API under /lmm, and the built-in web UI.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use crate::clients::{self, Action, Client};
+use crate::config::{LoadParams, ModelProfile};
+use crate::engine;
+use crate::manager::{InstanceState, LoadOptions, Manager, ModelBusy, ModelUnavailable, NotEnoughMemory, RequestLease};
+use crate::tune;
+use crate::{config, monitor, sharing};
+
+type Shared = Arc<Manager>;
+
+fn gateway(remote: bool) -> Router<Shared> {
+    Router::new()
+        .route("/v1/models", get(move |s| openai_models(s, remote)))
+        .route(
+            "/v1/chat/completions",
+            post(move |s: State<Shared>, h: HeaderMap, b: Bytes| forward(s, remote, h, b, "/chat/completions", true)),
+        )
+        .route("/v1/completions", post(move |s: State<Shared>, h: HeaderMap, b: Bytes| forward(s, remote, h, b, "/completions", true)))
+        .route("/v1/responses", post(move |s: State<Shared>, h: HeaderMap, b: Bytes| forward(s, remote, h, b, "/responses", false)))
+        .route("/v1/embeddings", post(move |s: State<Shared>, h: HeaderMap, b: Bytes| forward(s, remote, h, b, "/embeddings", false)))
+        .route("/v1/messages", post(move |s: State<Shared>, h: HeaderMap, b: Bytes| forward(s, remote, h, b, "/messages", true)))
+        .route(
+            "/v1/messages/count_tokens",
+            post(move |s: State<Shared>, h: HeaderMap, b: Bytes| forward(s, remote, h, b, "/messages/count_tokens", false)),
+        )
+        // Ollama-style endpoints, for tools that only speak Ollama.
+        .route("/api/version", get(|| async { Json(json!({"version": "0.12.0"})) }))
+        .route("/api/tags", get(move |s| ollama_tags(s, remote)))
+        .route("/api/ps", get(move |s| ollama_ps(s, remote)))
+        .route("/api/show", post(move |s, b| ollama_show(s, remote, b)))
+        .route("/api/chat", post(move |s: State<Shared>, b: Bytes| ollama_chat(s, remote, b, false)))
+        .route("/api/generate", post(move |s: State<Shared>, b: Bytes| ollama_chat(s, remote, b, true)))
+}
+
+pub(crate) fn lan_router(mgr: Shared) -> Router {
+    gateway(true).route_layer(middleware::from_fn_with_state(mgr.clone(), lan_guard)).with_state(mgr)
+}
+
+pub fn router(mgr: Shared) -> Router {
+    let manage = Router::new()
+        .route("/lmm/status", get(status))
+        .route("/lmm/sharing", get(sharing_get).put(sharing_put))
+        .route("/lmm/sharing/key/reveal", post(|s| sharing_key(s, false)))
+        .route("/lmm/sharing/key/rotate", post(|s| sharing_key(s, true)))
+        .route("/lmm/config/recover", post(config_recover))
+        .route("/lmm/config/open", post(config_open))
+        .route("/lmm/memory", get(system_memory))
+        .route("/lmm/rescan", post(rescan))
+        .route("/lmm/model-dirs", get(model_dirs).post(edit_model_dir))
+        .route("/lmm/settings", put(settings_put))
+        .route("/lmm/clients/compaction", get(compaction_get).put(compaction_put))
+        .route("/lmm/clients/{client}", get(client_get).put(client_put))
+        .route("/lmm/engines", get(engines_list).post(engine_install))
+        .route("/lmm/engines/validate", post(engine_validate))
+        .route("/lmm/engines/presets", get(engine_presets))
+        .route("/lmm/engines/compose", post(engine_compose))
+        .route("/lmm/engines/test", post(engine_test))
+        .route("/lmm/engines/{id}", axum::routing::delete(engine_delete))
+        .route("/lmm/engines/{id}/manifest", get(engine_manifest))
+        .route("/lmm/engines/{id}/path", put(builtin_path))
+        .route("/lmm/remotes", get(remotes_list).post(remote_add))
+        .route("/lmm/remotes/test", post(remote_test))
+        .route("/lmm/remotes/{name}", axum::routing::delete(remote_delete))
+        .route("/lmm/models", get(models_list))
+        .route("/lmm/models/{id}", get(model_get))
+        .route("/lmm/models/{id}/load", post(model_load))
+        .route("/lmm/models/{id}/unload", post(model_unload))
+        .route("/lmm/models/{id}/logs", get(model_logs))
+        .route("/lmm/models/{id}/monitor", get(model_monitor))
+        .route("/lmm/models/{id}/profile", get(profile_get).put(profile_put))
+        .route("/lmm/models/{id}/preview", post(model_preview))
+        .route("/lmm/models/{id}/import", post(model_import))
+        .route("/lmm/models/{id}/script", axum::routing::delete(model_forget_script))
+        .route("/lmm/models/{id}/bench", post(model_bench))
+        .route("/lmm/models/{id}/autotune", post(model_autotune))
+        .route("/lmm/jobs/{id}", get(job_get))
+        .route("/lmm/strays", get(strays_list))
+        .route("/lmm/strays/{pid}/stop", post(stray_stop));
+
+    let ui = Router::new()
+        .route("/", get(|| async { static_file("text/html; charset=utf-8", include_str!("../../../ui/index.html")) }))
+        .route("/app.js", get(|| async { static_file("text/javascript; charset=utf-8", include_str!("../../../ui/app.js")) }))
+        .route("/style.css", get(|| async { static_file("text/css; charset=utf-8", include_str!("../../../ui/style.css")) }))
+        .route(
+            "/logo.png",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "max-age=3600")],
+                    &include_bytes!("../../../ui/logo.png")[..],
+                )
+                    .into_response()
+            }),
+        );
+
+    gateway(false).merge(manage).merge(ui).layer(middleware::from_fn_with_state(mgr.clone(), guard)).with_state(mgr)
+}
+
+fn static_file(ct: &'static str, body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-store")], body).into_response()
+}
+
+fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+    let msg = msg.into();
+    (status, Json(json!({"error": {"message": msg, "type": "lmm_error"}}))).into_response()
+}
+
+fn same_origin(origin: &str, port: u16) -> bool {
+    [format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")].iter().any(|o| o == origin)
+}
+
+fn credentials(h: &HeaderMap) -> impl Iterator<Item = &str> {
+    let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    [bearer, h.get("x-api-key").and_then(|v| v.to_str().ok())].into_iter().flatten()
+}
+
+async fn lan_guard(State(mgr): State<Shared>, req: Request, next: Next) -> Response {
+    let Some(peer) = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !matches!(peer.0.ip(), std::net::IpAddr::V4(ip) if ip.is_private()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).map(str::to_owned);
+    if let Some(o) = &origin {
+        if !mgr.config.read().await.cors_origins.iter().any(|x| x == "*" || x == o) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if req.method() == Method::OPTIONS {
+            return cors(Response::new(Body::empty()), Some(o));
+        }
+    }
+    {
+        let mut sharing = mgr.sharing.lock().await;
+        if !credentials(req.headers()).any(|k| sharing.authenticate(k)) || !sharing.ready(&mgr.config_dir) {
+            return err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
+        }
+    }
+    cors(next.run(req).await, origin.as_deref())
+}
+
+/// API key, browser-origin and CORS checks for every request.
+async fn guard(State(mgr): State<Shared>, req: Request, next: Next) -> Response {
+    let cfg = mgr.config.read().await.clone();
+    let path = req.uri().path().to_string();
+    let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let is_ui = path == "/" || path == "/app.js" || path == "/style.css" || path == "/logo.png";
+    let is_manage = path.starts_with("/lmm/");
+    let allowed_cors = origin.as_deref().map(|o| cfg.cors_origins.iter().any(|c| c == "*" || c == o)).unwrap_or(false);
+
+    let local = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().is_some_and(|p| p.0.ip().is_loopback());
+    if !local {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if is_manage || is_ui {
+        let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !same_origin(&format!("http://{host}"), cfg.gateway_port) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    // Browsers may only drive the management API from the app's own page.
+    if is_manage {
+        if let Some(o) = &origin {
+            if !same_origin(o, cfg.gateway_port) {
+                return err(StatusCode::FORBIDDEN, "management API only accepts requests from this app");
+            }
+        }
+        if req.method() != Method::GET {
+            let ct = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            if !ct.starts_with("application/json") {
+                return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send JSON with Content-Type: application/json");
+            }
+        }
+    } else if !is_ui {
+        if let Some(o) = &origin {
+            if !same_origin(o, cfg.gateway_port) && !allowed_cors {
+                return err(StatusCode::FORBIDDEN, format!("origin {o} is not in cors_origins"));
+            }
+        }
+        if req.method() == Method::OPTIONS {
+            return cors(Response::new(Body::empty()), origin.as_deref());
+        }
+    }
+
+    if !is_ui && !is_manage {
+        if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
+            if !credentials(req.headers()).any(|v| v == key) {
+                return err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
+            }
+        }
+    }
+    let mut resp = next.run(req).await;
+    if is_ui || is_manage {
+        // The local UI has full management authority. Keep it out of third-party
+        // frames and prevent a stale bundle surviving an application upgrade.
+        let headers = resp.headers_mut();
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'none'; base-uri 'none'; object-src 'none'"),
+        );
+    } else if allowed_cors {
+        return cors(resp, origin.as_deref());
+    }
+    resp
+}
+
+fn cors(mut resp: Response, origin: Option<&str>) -> Response {
+    if let Some(o) = origin.and_then(|o| HeaderValue::from_str(o).ok()) {
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type, x-api-key, anthropic-version"),
+        );
+    }
+    resp
+}
+
+// ---------------------------------------------------------------- gateway
+
+async fn visible_models(mgr: &Manager, remote: bool) -> Vec<(String, String)> {
+    if remote {
+        sharing::visible(mgr).await
+    } else {
+        mgr.servable_models().await
+    }
+}
+
+async fn openai_models(State(mgr): State<Shared>, remote: bool) -> Response {
+    let data: Vec<Value> = visible_models(&mgr, remote)
+        .await
+        .into_iter()
+        .map(|(id, engine)| json!({"id": id, "object": "model", "created": 0, "owned_by": engine}))
+        .collect();
+    Json(json!({"object": "list", "data": data})).into_response()
+}
+
+fn request_error(e: anyhow::Error, remote: bool) -> Response {
+    if e.is::<ModelBusy>() {
+        return (StatusCode::CONFLICT, Json(json!({"error":{"type":"model_busy","message":"model is serving another request"}})))
+            .into_response();
+    }
+    if e.is::<ModelUnavailable>() {
+        return err(StatusCode::NOT_FOUND, "model not available");
+    }
+    err(StatusCode::SERVICE_UNAVAILABLE, if remote { "engine unavailable".to_string() } else { e.to_string() })
+}
+
+// Only request-level inference fields cross the LAN boundary. In particular,
+// exclude server-side commands, paths, templates, model loading and built-in tools.
+fn inference_fields(v: &Value) -> bool {
+    let Some(fields) = v.as_object() else { return false };
+    if !fields.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "model"
+                | "messages"
+                | "input"
+                | "instructions"
+                | "prompt"
+                | "suffix"
+                | "system"
+                | "stream"
+                | "stream_options"
+                | "max_tokens"
+                | "max_completion_tokens"
+                | "max_output_tokens"
+                | "temperature"
+                | "top_p"
+                | "top_k"
+                | "min_p"
+                | "frequency_penalty"
+                | "presence_penalty"
+                | "repeat_penalty"
+                | "stop"
+                | "stop_sequences"
+                | "seed"
+                | "n"
+                | "tools"
+                | "tool_choice"
+                | "parallel_tool_calls"
+                | "response_format"
+                | "text"
+                | "reasoning"
+                | "reasoning_effort"
+                | "thinking"
+                | "logprobs"
+                | "top_logprobs"
+                | "logit_bias"
+                | "user"
+                | "metadata"
+                | "store"
+                | "include"
+                | "service_tier"
+                | "encoding_format"
+                | "dimensions"
+                | "truncation"
+                | "previous_response_id"
+                | "options"
+                | "format"
+                | "images"
+                | "think"
+                | "keep_alive"
+        )
+    }) {
+        return false;
+    }
+    if let Some(tools) = fields.get("tools").and_then(Value::as_array) {
+        if tools.iter().any(|tool| !matches!(tool.get("type").and_then(Value::as_str), None | Some("function" | "custom"))) {
+            return false;
+        }
+    }
+    if let Some(options) = fields.get("options").and_then(Value::as_object) {
+        if !options
+            .keys()
+            .all(|k| matches!(k.as_str(), "temperature" | "top_p" | "top_k" | "min_p" | "seed" | "stop" | "num_predict" | "repeat_penalty"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn forward(
+    State(mgr): State<Shared>,
+    remote: bool,
+    headers: HeaderMap,
+    body: Bytes,
+    suffix: &'static str,
+    sampling: bool,
+) -> Response {
+    let mut v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
+    };
+    let Some(model) = v["model"].as_str().map(str::to_string) else {
+        return err(StatusCode::BAD_REQUEST, "request has no model");
+    };
+    if remote && !inference_fields(&v) {
+        return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
+    }
+    let inst = match mgr.instance_for(&model, remote).await {
+        Ok(i) => i,
+        Err(e) => return request_error(e, remote),
+    };
+    let anthropic = suffix.starts_with("/messages");
+    if anthropic && !inst.api.iter().any(|a| a == "anthropic") {
+        return err(StatusCode::BAD_REQUEST, format!("{} runs on {}, which has no Anthropic Messages API", inst.model_id, inst.engine_id));
+    }
+    if let Some(obj) = v.as_object_mut() {
+        if sampling && !anthropic {
+            mgr.profile(&inst.model_id).await.sampling.apply(obj);
+        }
+        obj.insert("model".into(), Value::String(inst.upstream_model.read().await.clone()));
+    }
+    let mut req = mgr.http.post(format!("{}{}", inst.base_url, suffix)).timeout(Duration::from_secs(3600)).json(&v);
+    for h in ["anthropic-version", "anthropic-beta"] {
+        if let Some(val) = headers.get(h) {
+            req = req.header(h, val);
+        }
+    }
+    if let Some(k) = &inst.api_key {
+        req = req.bearer_auth(k);
+    }
+    let stream = v["stream"].as_bool().unwrap_or(false);
+    let mut tracker = inst.monitor.begin(if anthropic { "anthropic" } else { "openai" }, &format!("/v1{suffix}"), stream);
+    tracker.estimate_prompt(&v);
+    tracker.set_log_mark(inst.logs.total());
+    relay(req, tracker, inst, remote).await
+}
+
+// Some engines send an error event after HTTP 200. Never proxy diagnostics
+// (which may include paths or command lines) through a successful response.
+fn engine_error(value: &Value) -> bool {
+    !value["error"].is_null()
+        || !value["response"]["error"].is_null()
+        || matches!(value["type"].as_str(), Some("error" | "response.failed"))
+}
+
+fn public_event(line: &[u8], output: &mut Vec<u8>) {
+    let Some(data) = line.strip_prefix(b"data:") else {
+        if line.starts_with(b"event:") || line.trim_ascii().is_empty() {
+            output.extend_from_slice(line);
+        }
+        return;
+    };
+    let data = data.trim_ascii();
+    if data == b"[DONE]" || serde_json::from_slice::<Value>(data).is_ok_and(|v| !engine_error(&v)) {
+        output.extend_from_slice(line);
+    } else {
+        output.extend_from_slice(b"data: {\"error\":{\"message\":\"inference request failed\"}}\n");
+    }
+}
+
+/// Passes the engine's answer through while the tracker reads speed and token counts from it.
+async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: RequestLease, remote: bool) -> Response {
+    match req.send().await {
+        Err(e) => {
+            t.fail(format!("engine did not answer: {e}"));
+            t.finish();
+            if remote {
+                err(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable")
+            } else {
+                err(StatusCode::BAD_GATEWAY, format!("engine did not answer: {e}"))
+            }
+        }
+        Ok(up) => {
+            let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            t.set_status(status.as_u16());
+            if remote && !status.is_success() {
+                t.fail("upstream rejected inference request");
+                t.finish();
+                return err(status, "inference request failed");
+            }
+            let ct = up
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok())
+                .unwrap_or(HeaderValue::from_static("application/json"));
+            let content_type = ct.to_str().unwrap_or("");
+            if remote && !content_type.contains("event-stream") {
+                let Ok(value) = up.json::<Value>().await else {
+                    t.fail("invalid engine response");
+                    t.finish();
+                    return err(StatusCode::SERVICE_UNAVAILABLE, "invalid engine response");
+                };
+                if engine_error(&value) {
+                    t.fail("inference request failed");
+                    t.finish();
+                    return err(StatusCode::SERVICE_UNAVAILABLE, "inference request failed");
+                }
+                t.observe(&value);
+                t.finish();
+                return (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response();
+            }
+            let mut tap = monitor::BodyTap::new(content_type);
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+            tokio::spawn(async move {
+                let mut s = up.bytes_stream();
+                let mut pending = Vec::new();
+                loop {
+                    let part = tokio::select! {
+                        _ = tx.closed() => return,
+                        part = s.next() => part,
+                    };
+                    let Some(part) = part else { break };
+                    match part {
+                        Ok(b) => {
+                            tap.feed(&b, &mut t);
+                            let b = if remote {
+                                let mut output = Vec::new();
+                                for part in b.split_inclusive(|byte| *byte == b'\n') {
+                                    pending.extend_from_slice(part);
+                                    if part.ends_with(b"\n") {
+                                        public_event(&pending, &mut output);
+                                        pending.clear();
+                                    }
+                                }
+                                if output.is_empty() {
+                                    continue;
+                                }
+                                Bytes::from(output)
+                            } else {
+                                b
+                            };
+                            // The client went away: dropping the tracker records the request as stopped.
+                            if tx.send(Ok(b)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            t.fail(format!("engine stream broke: {e}"));
+                            let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                            break;
+                        }
+                    }
+                }
+                if !pending.is_empty() {
+                    let mut output = Vec::new();
+                    public_event(&pending, &mut output);
+                    let _ = tx.send(Ok(output.into())).await;
+                }
+                tap.end(&mut t);
+                t.finish();
+            });
+            let mut resp = Response::new(Body::from_stream(response_stream(rx, lease)));
+            *resp.status_mut() = status;
+            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            resp
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Ollama style
+
+fn rfc3339_now() -> String {
+    let secs = crate::manager::now() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+async fn ollama_tags(State(mgr): State<Shared>, remote: bool) -> Response {
+    let catalog = mgr.catalog.read().await.clone();
+    let mut models = Vec::new();
+    for (id, _) in visible_models(&mgr, remote).await {
+        let e = catalog.iter().find(|e| e.id == id);
+        models.push(json!({
+            "name": id, "model": id, "modified_at": rfc3339_now(),
+            "size": e.map(|e| e.size_bytes).unwrap_or(0), "digest": "",
+            "details": {
+                "format": e.map(Manager::format_of).unwrap_or("unknown"),
+                "family": e.and_then(|e| e.gguf.as_ref()).and_then(|g| g.architecture.clone()).unwrap_or_default(),
+                "parameter_size": e.and_then(|e| e.gguf.as_ref()).and_then(|g| g.size_label.clone()).unwrap_or_default(),
+                "quantization_level": e.and_then(|e| e.quant.clone()).unwrap_or_default(),
+            }
+        }));
+    }
+    Json(json!({"models": models})).into_response()
+}
+
+async fn ollama_ps(State(mgr): State<Shared>, remote: bool) -> Response {
+    let visible = if remote { Some(sharing::visible(&mgr).await) } else { None };
+    let mut models = Vec::new();
+    for i in mgr.instances.read().await.values() {
+        if visible.as_ref().is_some_and(|list| !list.iter().any(|(id, _)| *id == i.model_id)) {
+            continue;
+        }
+        if *i.state.read().await == InstanceState::Ready {
+            let mut model = json!({"name": i.model_id, "model": i.model_id});
+            if !remote {
+                model["size"] = json!(i.est_memory_bytes);
+                model["size_vram"] = json!(i.est_memory_bytes);
+            }
+            models.push(model);
+        }
+    }
+    Json(json!({"models": models})).into_response()
+}
+
+async fn ollama_show(State(mgr): State<Shared>, remote: bool, Json(v): Json<Value>) -> Response {
+    let name = v["model"].as_str().or(v["name"].as_str()).unwrap_or_default();
+    if remote && !sharing::visible(&mgr).await.iter().any(|(id, _)| id == name) {
+        return err(StatusCode::NOT_FOUND, "model not available");
+    }
+    let e = mgr.entry(name).await;
+    if e.is_none() && !mgr.instances.read().await.contains_key(name) {
+        return err(StatusCode::NOT_FOUND, format!("model '{name}' not found"));
+    }
+    let ctx = e.as_ref().and_then(|e| e.gguf.as_ref()).and_then(|g| g.context_length);
+    Json(json!({
+        "modelfile": "", "parameters": "", "template": "",
+        "details": {"format": e.as_ref().map(Manager::format_of).unwrap_or("unknown")},
+        "model_info": {"general.context_length": ctx},
+        "capabilities": ["completion", "tools"]
+    }))
+    .into_response()
+}
+
+fn ollama_to_openai(v: &Value, generate: bool) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    if generate {
+        if let Some(s) = v["system"].as_str() {
+            messages.push(json!({"role": "system", "content": s}));
+        }
+        let mut content = vec![json!({"type": "text", "text": v["prompt"].as_str().unwrap_or("")})];
+        for img in v["images"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{img}")}}));
+        }
+        messages
+            .push(json!({"role": "user", "content": if content.len() == 1 { content[0]["text"].clone() } else { Value::Array(content) }}));
+    } else {
+        for m in v["messages"].as_array().into_iter().flatten() {
+            let mut out = m.clone();
+            if let Some(imgs) = m["images"].as_array() {
+                let mut parts = vec![json!({"type": "text", "text": m["content"].as_str().unwrap_or("")})];
+                for img in imgs.iter().filter_map(Value::as_str) {
+                    parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{img}")}}));
+                }
+                out["content"] = Value::Array(parts);
+                if let Some(o) = out.as_object_mut() {
+                    o.remove("images");
+                }
+            }
+            // Ollama sends tool-call arguments as objects; OpenAI wants strings.
+            if let Some(calls) = out["tool_calls"].as_array_mut() {
+                for (i, c) in calls.iter_mut().enumerate() {
+                    if c["function"]["arguments"].is_object() {
+                        c["function"]["arguments"] = Value::String(c["function"]["arguments"].to_string());
+                    }
+                    if c["id"].is_null() {
+                        c["id"] = json!(format!("call_{i}"));
+                    }
+                    c["type"] = json!("function");
+                }
+            }
+            messages.push(out);
+        }
+    }
+    let mut body = json!({
+        "model": v["model"],
+        "messages": messages,
+        "stream": v["stream"].as_bool().unwrap_or(true),
+    });
+    let o = &v["options"];
+    let map = [
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("top_k", "top_k"),
+        ("min_p", "min_p"),
+        ("seed", "seed"),
+        ("stop", "stop"),
+        ("num_predict", "max_tokens"),
+        ("repeat_penalty", "repeat_penalty"),
+    ];
+    for (from, to) in map {
+        if !o[from].is_null() {
+            body[to] = o[from].clone();
+        }
+    }
+    if !v["tools"].is_null() {
+        body["tools"] = v["tools"].clone();
+    }
+    match &v["format"] {
+        Value::String(s) if s == "json" => body["response_format"] = json!({"type": "json_object"}),
+        f @ Value::Object(_) => body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "output", "schema": f}}),
+        _ => {}
+    }
+    if body["stream"] == json!(true) {
+        body["stream_options"] = json!({"include_usage": true});
+    }
+    body
+}
+
+fn tool_calls_to_ollama(calls: &[Value]) -> Vec<Value> {
+    calls
+        .iter()
+        .map(|c| {
+            let args = c["function"]["arguments"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(json!({}));
+            json!({"function": {"name": c["function"]["name"], "arguments": args}})
+        })
+        .collect()
+}
+
+async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, generate: bool) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
+    };
+    let model = v["model"].as_str().unwrap_or_default().to_string();
+    if remote && !inference_fields(&v) {
+        return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
+    }
+    let inst = match mgr.instance_for(&model, remote).await {
+        Ok(i) => i,
+        Err(e) => return request_error(e, remote),
+    };
+    let mut oa = ollama_to_openai(&v, generate);
+    if let Some(obj) = oa.as_object_mut() {
+        mgr.profile(&inst.model_id).await.sampling.apply(obj);
+    }
+    oa["model"] = Value::String(inst.upstream_model.read().await.clone());
+    let stream = oa["stream"].as_bool().unwrap_or(true);
+    let mut req = mgr.http.post(format!("{}/chat/completions", inst.base_url)).timeout(Duration::from_secs(3600)).json(&oa);
+    if let Some(k) = &inst.api_key {
+        req = req.bearer_auth(k);
+    }
+    let started = Instant::now();
+    let mut t = inst.monitor.begin("ollama", if generate { "/api/generate" } else { "/api/chat" }, stream);
+    t.estimate_prompt(&oa);
+    t.set_log_mark(inst.logs.total());
+    let up = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            t.fail(format!("engine did not answer: {e}"));
+            t.finish();
+            if remote {
+                return err(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable");
+            }
+            return err(StatusCode::BAD_GATEWAY, format!("engine did not answer: {e}"));
+        }
+    };
+    t.set_status(up.status().as_u16());
+    if !up.status().is_success() {
+        let st = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let text = up.text().await.unwrap_or_default();
+        t.fail(monitor::error_text(serde_json::from_str(&text).ok().as_ref(), text.as_bytes()));
+        t.finish();
+        return err(st, if remote { "inference request failed".to_string() } else { text });
+    }
+    let field = if generate { "response" } else { "message" };
+    let wrap = move |text: &str| -> Value {
+        if generate {
+            Value::String(text.to_string())
+        } else {
+            json!({"role": "assistant", "content": text})
+        }
+    };
+
+    if !stream {
+        let r: Value = match up.json().await {
+            Ok(r) => r,
+            Err(e) => {
+                t.fail(format!("engine answer is not JSON: {e}"));
+                t.finish();
+                if remote {
+                    return err(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable");
+                }
+                return err(StatusCode::BAD_GATEWAY, e.to_string());
+            }
+        };
+        if remote && engine_error(&r) {
+            t.fail("inference request failed");
+            t.finish();
+            return err(StatusCode::SERVICE_UNAVAILABLE, "inference request failed");
+        }
+        t.observe(&r);
+        t.finish();
+        let msg = &r["choices"][0]["message"];
+        let mut out = json!({
+            "model": model, "created_at": rfc3339_now(), "done": true,
+            "done_reason": r["choices"][0]["finish_reason"].as_str().unwrap_or("stop"),
+            "total_duration": started.elapsed().as_nanos() as u64,
+            "prompt_eval_count": r["usage"]["prompt_tokens"], "eval_count": r["usage"]["completion_tokens"],
+        });
+        out[field] = wrap(msg["content"].as_str().unwrap_or(""));
+        if !generate {
+            if let Some(t) = msg["reasoning_content"].as_str() {
+                out["message"]["thinking"] = json!(t);
+            }
+            if let Some(calls) = msg["tool_calls"].as_array() {
+                out["message"]["tool_calls"] = Value::Array(tool_calls_to_ollama(calls));
+            }
+        }
+        return Json(out).into_response();
+    }
+
+    // Streaming: OpenAI server-sent events -> Ollama newline-delimited JSON.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    tokio::spawn(async move {
+        let mut s = up.bytes_stream();
+        let mut buf = Vec::new();
+        let mut usage = Value::Null;
+        let mut finish = "stop".to_string();
+        let mut calls: Vec<Value> = Vec::new();
+        let send = |v: Value| {
+            let mut line = v.to_string();
+            line.push('\n');
+            Ok::<Bytes, std::io::Error>(Bytes::from(line))
+        };
+        'outer: loop {
+            let part = tokio::select! {
+                _ = tx.closed() => return,
+                part = s.next() => part,
+            };
+            let Some(part) = part else { break };
+            let part = match part {
+                Ok(p) => p,
+                Err(e) => {
+                    t.fail(format!("engine stream broke: {e}"));
+                    break;
+                }
+            };
+            buf.extend_from_slice(&part);
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let Some(data) = line.trim_ascii().strip_prefix(b"data:") else { continue };
+                let data = data.trim_ascii();
+                if data == b"[DONE]" {
+                    break 'outer;
+                }
+                let Ok(ev) = serde_json::from_slice::<Value>(data) else { continue };
+                if engine_error(&ev) {
+                    t.fail("inference request failed");
+                    t.finish();
+                    let _ = tx.send(send(json!({"error":"inference request failed"}))).await;
+                    return;
+                }
+                t.observe(&ev);
+                if ev["usage"].is_object() {
+                    usage = ev["usage"].clone();
+                }
+                let ch = &ev["choices"][0];
+                if let Some(f) = ch["finish_reason"].as_str() {
+                    finish = f.to_string();
+                }
+                for tc in ch["delta"]["tool_calls"].as_array().into_iter().flatten() {
+                    let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                    while calls.len() <= idx {
+                        calls.push(json!({"function": {"name": "", "arguments": ""}}));
+                    }
+                    if let Some(n) = tc["function"]["name"].as_str() {
+                        calls[idx]["function"]["name"] = json!(n);
+                    }
+                    if let Some(a) = tc["function"]["arguments"].as_str() {
+                        let prev = calls[idx]["function"]["arguments"].as_str().unwrap_or("").to_string();
+                        calls[idx]["function"]["arguments"] = json!(prev + a);
+                    }
+                }
+                let text = ch["delta"]["content"].as_str().unwrap_or("");
+                let think = ch["delta"]["reasoning_content"].as_str().unwrap_or("");
+                if text.is_empty() && think.is_empty() {
+                    continue;
+                }
+                let mut out = json!({"model": model, "created_at": rfc3339_now(), "done": false});
+                out[field] = wrap(text);
+                if !generate && !think.is_empty() {
+                    out["message"]["thinking"] = json!(think);
+                }
+                if tx.send(send(out)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let mut last = json!({
+            "model": model, "created_at": rfc3339_now(), "done": true, "done_reason": finish,
+            "total_duration": started.elapsed().as_nanos() as u64,
+            "prompt_eval_count": usage["prompt_tokens"], "eval_count": usage["completion_tokens"],
+        });
+        last[field] = wrap("");
+        if !generate && !calls.is_empty() {
+            last["message"]["tool_calls"] = Value::Array(tool_calls_to_ollama(&calls));
+        }
+        let _ = tx.send(send(last)).await;
+        t.finish();
+    });
+    let stream = response_stream(rx, inst);
+    let mut resp = Response::new(Body::from_stream(stream));
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
+    resp
+}
+
+// Keep the reservation until the client drains or drops the response, including
+// bytes still queued after the upstream pump has finished.
+fn response_stream(
+    mut rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    lease: RequestLease,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    futures_util::stream::poll_fn(move |cx| {
+        let _keep_alive = &lease;
+        rx.poll_recv(cx)
+    })
+}
+
+// ---------------------------------------------------------------- management
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactionBody {
+    thresholds: std::collections::BTreeMap<String, Option<u64>>,
+}
+
+async fn compaction_get(State(mgr): State<Shared>) -> Response {
+    match clients::load_thresholds(&mgr) {
+        Ok(thresholds) => Json(json!({"thresholds":thresholds})).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn compaction_put(State(mgr): State<Shared>, Json(body): Json<CompactionBody>) -> Response {
+    match clients::update_thresholds(&mgr, body.thresholds).await {
+        Ok(data) => Json(data).into_response(),
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+    }
+}
+
+async fn client_get(State(mgr): State<Shared>, Path(client): Path<Client>) -> Response {
+    client_config(&mgr, client, Action::Preview).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientBody {
+    auto_sync: Option<bool>,
+}
+
+async fn client_put(State(mgr): State<Shared>, Path(client): Path<Client>, Json(body): Json<ClientBody>) -> Response {
+    let action = match body.auto_sync {
+        Some(true) => Action::Enable,
+        Some(false) => Action::Disable,
+        None => Action::Apply,
+    };
+    client_config(&mgr, client, action).await
+}
+
+async fn client_config(mgr: &Manager, client: Client, action: Action) -> Response {
+    match clients::configure(mgr, client, action).await {
+        Ok(data) if matches!(action, Action::Apply | Action::Enable) && data["state"] != "current" => {
+            err(StatusCode::CONFLICT, "client configuration cannot be updated safely")
+        }
+        Ok(data) => Json(data).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// The sidebar polls this more often than the full status and model catalog.
+async fn system_memory(State(mgr): State<Shared>) -> impl IntoResponse {
+    let total = mgr.hardware.total_memory_bytes;
+    let used = crate::detect::hardware::used_memory().filter(|&v| total > 0 && v <= total);
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "used_bytes": used, "total_bytes": total })))
+}
+
+async fn sharing_get(State(mgr): State<Shared>) -> Response {
+    let choices = sharing::candidates(&mgr).await;
+    let port = mgr.config.read().await.gateway_port;
+    let mut state = mgr.sharing.lock().await;
+    state.ready(&mgr.config_dir);
+    Json(state.status(&choices, port)).into_response()
+}
+
+async fn sharing_put(State(mgr): State<Shared>, Json(update): Json<sharing::Update>) -> Response {
+    let _guard = mgr.load_lock.lock().await;
+    let choices = sharing::candidates(&mgr).await;
+    let port = mgr.config.read().await.gateway_port;
+    let mut state = mgr.sharing.lock().await;
+    if state.update(&mgr.config_dir, update, &choices).is_err() {
+        return err(StatusCode::CONFLICT, "cannot update sharing; check selected models, key and configuration");
+    }
+    state.refresh(&mgr).await;
+    Json(state.status(&choices, port)).into_response()
+}
+
+async fn sharing_key(State(mgr): State<Shared>, rotate: bool) -> Response {
+    let response = match mgr.sharing.lock().await.reveal(&mgr.config_dir, rotate) {
+        Ok(key) => Json(json!({"key":key})).into_response(),
+        Err(_) => err(StatusCode::CONFLICT, "key unavailable"),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Recovery {
+    Restore,
+    Reset,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoverBody {
+    name: String,
+    action: Recovery,
+}
+
+async fn config_recover(State(mgr): State<Shared>, Json(body): Json<RecoverBody>) -> Response {
+    let _settings = mgr.settings_lock.lock().await;
+    let _clients = mgr.client_lock.lock().await;
+    let mut profiles = mgr.profiles.write().await;
+    let mut sharing = mgr.sharing.lock().await;
+    if let Err(e) = config::recover(&mgr.config_dir, &body.name, matches!(body.action, Recovery::Restore)) {
+        return err(StatusCode::CONFLICT, e.to_string());
+    }
+    if body.name == "sharing.json" {
+        *sharing = sharing::Sharing::read(&mgr.config_dir);
+    }
+    if let Err(e) = sharing.pause_after_repair(&mgr.config_dir) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    drop(sharing);
+    if body.name == "profiles.json" {
+        match config::load_profiles(&mgr.config_dir) {
+            Ok(p) => *profiles = p,
+            Err(e) => return err(StatusCode::CONFLICT, e.to_string()),
+        }
+    }
+    drop(profiles);
+    if body.name == "settings.json" {
+        if let Err(e) = mgr.reload_config().await {
+            return err(StatusCode::CONFLICT, e.to_string());
+        }
+        mgr.rescan().await;
+    }
+    status(State(mgr.clone())).await
+}
+
+// Fixed directory and executable, never a path supplied by the request.
+async fn config_open(State(mgr): State<Shared>) -> Response {
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(windows)]
+    let opener = "explorer.exe";
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let opener = "xdg-open";
+    match tokio::process::Command::new(opener).arg(&mgr.config_dir).status().await {
+        Ok(s) if s.success() => Json(json!({"ok":true})).into_response(),
+        _ => err(StatusCode::INTERNAL_SERVER_ERROR, "cannot open config directory"),
+    }
+}
+
+async fn status(State(mgr): State<Shared>) -> Response {
+    let cfg = mgr.config.read().await.clone();
+    let measured = mgr.memory_measured().await;
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "hardware": mgr.hardware,
+        "gateway": {
+            "openai_base_url": cfg.local_openai_url(),
+            "ollama_base_url": format!("http://127.0.0.1:{}", cfg.gateway_port),
+            "auth_required": cfg.api_key.as_deref().is_some_and(|k| !k.is_empty()),
+            "auto_load": cfg.auto_load,
+        },
+        "memory": {
+            "budget_bytes": mgr.memory_budget().await,
+            "in_use_bytes": mgr.memory_in_use().await,
+            "measured_bytes": measured.0,
+            "measured_models": measured.1,
+            "measured_mapped_bytes": measured.2,
+            "available_bytes": crate::detect::hardware::available_memory(),
+            "total_bytes": mgr.hardware.total_memory_bytes,
+        },
+        "max_loaded_models": cfg.max_loaded_models,
+        "auto_load": cfg.auto_load,
+        "warnings": mgr.system_warnings().await,
+        "engines": *mgr.engine_status.read().await,
+        "running_servers": *mgr.running_found.read().await,
+        "config_dir": mgr.config_dir,
+        "config_issues": config::issues(&mgr.config_dir),
+        "legacy_bind": !matches!(cfg.bind.as_str(),"127.0.0.1"|"localhost"|"::1"|"[::1]") && !mgr.config_dir.join("sharing.json").exists(),
+    }))
+    .into_response()
+}
+
+async fn rescan(State(mgr): State<Shared>) -> Response {
+    let _settings = mgr.settings_lock.lock().await;
+    mgr.rescan().await;
+    status(State(mgr.clone())).await
+}
+
+async fn model_dirs(State(mgr): State<Shared>) -> Response {
+    Json(json!({"folders": *mgr.folders.read().await})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FolderAction {
+    Add,
+    Remove,
+    Pause,
+    Resume,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FolderEdit {
+    action: FolderAction,
+    path: String,
+}
+
+fn folder_error(code: &str) -> Response {
+    let message = match code {
+        "absolute_path" => "Enter an absolute path or a path starting with ~/.",
+        "missing" => "The directory does not exist.",
+        "not_directory" => "The path is not a directory.",
+        "permission" => "Permission denied while reading the directory.",
+        "duplicate" => "This directory is already in the scan list.",
+        "in_use" => "Unload the affected models before changing the scan list.",
+        "stale" => "The scan list has changed. Refresh it and try again.",
+        "save_failed" => "Could not save settings.json.",
+        "repair_settings" => "Repair settings.json before changing the scan list.",
+        _ => "Could not read the directory.",
+    };
+    (StatusCode::CONFLICT, Json(json!({"error": {"type": "folder_error", "code": code, "message": message}}))).into_response()
+}
+
+async fn edit_model_dir(State(mgr): State<Shared>, Json(edit): Json<FolderEdit>) -> Response {
+    use crate::detect::models::folder_error as io_error;
+    use FolderAction::*;
+    let _settings = mgr.settings_lock.lock().await;
+    let Ok(mut settings) = config::load_settings(&mgr.config_dir) else {
+        return folder_error("repair_settings");
+    };
+    let mut cfg = mgr.config.read().await.clone();
+    let path = std::path::PathBuf::from(&edit.path);
+    let folders = &mut settings.folders;
+    match edit.action {
+        Add => {
+            let input = expand_home(&edit.path);
+            if !input.is_absolute() {
+                return folder_error("absolute_path");
+            }
+            let roots = mgr.folders.read().await.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                let canonical = input.canonicalize().map_err(|e| io_error(&e))?;
+                std::fs::read_dir(&canonical).map_err(|e| io_error(&e))?;
+                if roots.iter().any(|root| root.path.canonicalize().is_ok_and(|p| p == canonical)) {
+                    return Err("duplicate");
+                }
+                Ok(input)
+            })
+            .await;
+            match checked {
+                Ok(Ok(input)) => folders.added.push(input),
+                Ok(Err(code)) => return folder_error(code),
+                Err(_) => return folder_error("unreadable"),
+            }
+        }
+        Remove if folders.added.contains(&path) => folders.added.retain(|p| p != &path),
+        Pause if cfg.model_dirs.contains(&path) && !folders.paused.contains(&path) => folders.paused.push(path),
+        Resume if folders.paused.contains(&path) => folders.paused.retain(|p| p != &path),
+        _ => return folder_error("stale"),
+    }
+
+    // Scan before committing. A large folder must not block existing inference.
+    cfg.folders.clone_from(folders);
+    let engines = mgr.engines.read().await.clone();
+    let Ok((catalog, reports)) = Manager::scan_catalog(&cfg, &engines).await else {
+        return folder_error("unreadable");
+    };
+    {
+        let _load = mgr.load_lock.lock().await;
+        let active: Vec<_> = mgr.instances.read().await.values().filter(|i| i.managed).cloned().collect();
+        let mut current = mgr.catalog.write().await;
+        for instance in active {
+            let old = current.iter().find(|e| e.id == instance.model_id);
+            let next = catalog.iter().find(|e| e.id == instance.model_id);
+            if old.map(|e| &e.path) != next.map(|e| &e.path) {
+                return folder_error("in_use");
+            }
+        }
+        if config::save_settings(&mgr.config_dir, &settings).is_err() {
+            return folder_error("save_failed");
+        }
+        *current = catalog;
+        drop(current);
+        *mgr.folders.write().await = reports;
+        mgr.config.write().await.folders.clone_from(&cfg.folders);
+    }
+    let found = mgr.running_found.read().await.clone();
+    mgr.attach_external(&cfg, &found).await;
+    mgr.clients_changed.notify_one();
+    model_dirs(State(mgr.clone())).await
+}
+
+async fn engines_list(State(mgr): State<Shared>) -> Response {
+    let installed: Vec<Value> = mgr.engines.read().await.iter().map(|e| serde_json::to_value(e).unwrap_or(Value::Null)).collect();
+    Json(json!({"status": *mgr.engine_status.read().await, "installed": installed})).into_response()
+}
+
+#[derive(Deserialize)]
+struct ManifestBody {
+    toml: String,
+}
+
+async fn engine_validate(Json(b): Json<ManifestBody>) -> Response {
+    match engine::validate_manifest(&b.toml) {
+        Ok(m) => Json(json!({"ok": true, "manifest": m})).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+/// Body of the wizard's compose, test and save calls: a manifest as TOML text, or as JSON
+/// (the wizard's form), and optionally the program file the user picked.
+#[derive(Deserialize, Default)]
+struct WizardBody {
+    #[serde(default)]
+    toml: Option<String>,
+    #[serde(default)]
+    manifest: Option<Value>,
+    /// Program file. On save: a path sets it, "" clears it, absent keeps what was set.
+    #[serde(default)]
+    program_path: Option<String>,
+    /// Catalog id of a model to start in the test.
+    #[serde(default)]
+    model_id: Option<String>,
+    /// When editing: the id the engine had before (its old file is removed if the id changed).
+    #[serde(default)]
+    replaces: Option<String>,
+}
+
+impl WizardBody {
+    /// The manifest and the exact TOML text that would be saved.
+    fn resolve(&self) -> anyhow::Result<(engine::EngineManifest, String)> {
+        let text = match (&self.toml, &self.manifest) {
+            (Some(t), _) if !t.trim().is_empty() => t.clone(),
+            (_, Some(v)) => {
+                let m: engine::EngineManifest =
+                    serde_json::from_value(v.clone()).map_err(|e| anyhow::anyhow!("manifest fields are not valid: {e}"))?;
+                crate::wizard::manifest_toml(&m)?
+            }
+            _ => anyhow::bail!("send toml or manifest"),
+        };
+        let m = engine::validate_manifest(&text)?;
+        Ok((m, text))
+    }
+    fn program(&self) -> Option<std::path::PathBuf> {
+        self.program_path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(crate::engine::expand_home)
+    }
+}
+
+fn builtin_ids() -> Vec<String> {
+    engine::BUILTIN.iter().filter_map(|(_, t)| toml::from_str::<engine::EngineManifest>(t).ok()).map(|m| m.id).collect()
+}
+
+async fn engine_presets() -> Response {
+    Json(json!({"presets": crate::wizard::presets()})).into_response()
+}
+
+/// Turns the wizard's form into a manifest and checks it, without saving anything.
+async fn engine_compose(Json(b): Json<WizardBody>) -> Response {
+    match b.resolve() {
+        Ok((m, text)) => {
+            let program = b.program();
+            let notices = crate::wizard::notices(&m, program.as_deref(), &builtin_ids());
+            let found = crate::wizard::locate(&m, program.as_deref()).ok().map(|l| l.program);
+            Json(json!({"ok": true, "manifest": m, "toml": text, "notices": notices, "program_found": found})).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+/// Starts a test of an unsaved engine as a job (see wizard::test_engine).
+async fn engine_test(State(mgr): State<Shared>, Json(b): Json<WizardBody>) -> Response {
+    let (m, _) = match b.resolve() {
+        Ok(x) => x,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    let job = mgr.new_job("engine-test", b.model_id.as_deref().unwrap_or("")).await;
+    let (mm, j, program, model) = (mgr.clone(), job.clone(), b.program(), b.model_id.clone().filter(|s| !s.is_empty()));
+    tokio::spawn(async move {
+        let r = crate::wizard::test_engine(mm.clone(), j.clone(), m, program, model).await;
+        mm.job_finish(&j, r).await;
+    });
+    Json(json!({"job": job})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgramPath {
+    path: String,
+}
+
+/// A path preference must not shadow the built-in manifest with a user file.
+async fn builtin_path(State(mgr): State<Shared>, Path(id): Path<String>, Json(body): Json<ProgramPath>) -> Response {
+    let _settings = mgr.settings_lock.lock().await;
+    let Some((manifest, _)) =
+        engine::load_manifests(&mgr.config_dir).into_iter().find(|(m, source)| m.id == id && source == "builtin" && m.supported_here())
+    else {
+        return err(StatusCode::NOT_FOUND, "built-in engine unavailable");
+    };
+    let Ok(mut settings) = config::load_settings(&mgr.config_dir) else {
+        return err(StatusCode::CONFLICT, "settings.json needs repair");
+    };
+    if body.path.is_empty() {
+        settings.engine_paths.remove(&id);
+    } else {
+        let path = expand_home(&body.path);
+        let Some(located) = engine::locate_engine(&manifest, Some(&path)) else {
+            return err(StatusCode::BAD_REQUEST, "engine executable is missing");
+        };
+        if !path.is_absolute() || (located.runtime_dir.is_none() && path.file_stem() != Some(manifest.executable.as_ref())) {
+            return err(StatusCode::BAD_REQUEST, "unexpected engine program");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !located.program.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0) {
+                return err(StatusCode::BAD_REQUEST, "engine is not executable");
+            }
+        }
+        settings.engine_paths.insert(id, path);
+    }
+    if let Err(e) = config::save_settings(&mgr.config_dir, &settings) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = mgr.reload_config().await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    mgr.rescan().await;
+    Json(json!({"ok":true})).into_response()
+}
+
+/// Saves an engine manifest to <config dir>/engines/<id>.toml (and the program path
+/// to settings.json), then rescans.
+async fn engine_install(State(mgr): State<Shared>, Json(b): Json<WizardBody>) -> Response {
+    let (m, text) = match b.resolve() {
+        Ok(x) => x,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    if let Some(old) = b.replaces.as_deref().filter(|o| *o != m.id) {
+        if engine_in_use(&mgr, old).await {
+            return err(StatusCode::CONFLICT, format!("{old} is running a model; unload it first"));
+        }
+    }
+    let _settings = mgr.settings_lock.lock().await;
+    let mut s = match config::load_settings(&mgr.config_dir) {
+        Ok(s) => s,
+        Err(_) => return err(StatusCode::CONFLICT, "settings.json needs repair"),
+    };
+    let dir = mgr.config_dir.join("engines");
+    let target = dir.join(format!("{}.toml", m.id));
+    // Other files declaring this id (or the id being replaced) would shadow or duplicate it.
+    for (id, f) in engine::user_manifest_files(&mgr.config_dir) {
+        if f != target && (id == m.id || Some(id.as_str()) == b.replaces.as_deref()) {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, &text)) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Some(old) = b.replaces.as_deref().filter(|o| *o != m.id) {
+        // A renamed engine keeps its program unless the form set another.
+        if let Some(p) = s.engine_paths.remove(old) {
+            s.engine_paths.entry(m.id.clone()).or_insert(p);
+        }
+    }
+    match (&b.program_path, b.program()) {
+        (_, Some(p)) => {
+            s.engine_paths.insert(m.id.clone(), p);
+        }
+        (Some(_), None) => {
+            s.engine_paths.remove(&m.id);
+        }
+        (None, None) => {}
+    }
+    if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = mgr.reload_config().await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    }
+    mgr.rescan().await;
+    engines_list(State(mgr.clone())).await
+}
+
+async fn engine_in_use(mgr: &Shared, id: &str) -> bool {
+    mgr.instances.read().await.values().any(|i| i.managed && i.engine_id == id)
+}
+
+/// One engine's manifest for the wizard's edit view.
+async fn engine_manifest(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
+    let Some((m, source)) = engine::load_manifests(&mgr.config_dir).into_iter().find(|(m, _)| m.id == id) else {
+        return err(StatusCode::NOT_FOUND, format!("unknown engine {id}"));
+    };
+    let user_file = source != "builtin";
+    let text = if user_file { std::fs::read_to_string(&source).ok() } else { None };
+    let text = match text {
+        Some(t) => t,
+        None => engine::BUILTIN
+            .iter()
+            .find(|(_, t)| toml::from_str::<engine::EngineManifest>(t).map(|x| x.id == id).unwrap_or(false))
+            .map(|(_, t)| t.to_string())
+            .unwrap_or_default(),
+    };
+    let cfg = mgr.config.read().await;
+    Json(json!({
+        "id": id,
+        "source": source,
+        "user_file": user_file,
+        "overrides_builtin": user_file && builtin_ids().contains(&id),
+        "manifest": m,
+        "toml": text,
+        "program_path": cfg.engine_paths.get(&id),
+        "in_use": engine_in_use(&mgr, &id).await,
+    }))
+    .into_response()
+}
+
+/// Removes an engine the user added (or their override of a built-in one).
+async fn engine_delete(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
+    let files: Vec<_> = engine::user_manifest_files(&mgr.config_dir).into_iter().filter(|(i, _)| *i == id).collect();
+    if files.is_empty() {
+        return err(StatusCode::BAD_REQUEST, format!("{id} is built in and can't be removed"));
+    }
+    if engine_in_use(&mgr, &id).await {
+        return err(StatusCode::CONFLICT, format!("{id} is running a model; unload it first"));
+    }
+    let _settings = mgr.settings_lock.lock().await;
+    let mut s = match config::load_settings(&mgr.config_dir) {
+        Ok(s) => s,
+        Err(_) => return err(StatusCode::CONFLICT, "settings.json needs repair"),
+    };
+    for (_, f) in files {
+        if let Err(e) = std::fs::remove_file(&f) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot remove {}: {e}", f.display()));
+        }
+    }
+    if s.engine_paths.remove(&id).is_some() {
+        if let Err(e) = config::save_settings(&mgr.config_dir, &s) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+    if let Err(e) = mgr.reload_config().await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    }
+    mgr.rescan().await;
+    engines_list(State(mgr.clone())).await
+}
+
+#[derive(Deserialize)]
+struct RemoteBody {
+    #[serde(default)]
+    name: String,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+/// Servers the gateway forwards to: from config.toml and added in the app.
+async fn remotes_list(State(mgr): State<Shared>) -> Response {
+    let cfg = mgr.config.read().await.clone();
+    let mine = config::load_settings(&mgr.config_dir).unwrap_or_default().remote_servers;
+    let instances = mgr.instances.read().await.clone();
+    let rows: Vec<Value> = cfg
+        .remote_servers
+        .iter()
+        .map(|r| {
+            let base = r.base_url.trim_end_matches('/');
+            let models: Vec<&String> = instances.iter().filter(|(_, i)| !i.managed && i.base_url == base).map(|(id, _)| id).collect();
+            json!({
+                "name": r.name, "base_url": r.base_url, "has_key": r.api_key.as_deref().is_some_and(|k| !k.is_empty()),
+                "source": if mine.iter().any(|m| m.name == r.name) { "app" } else { "config" },
+                "models": models,
+            })
+        })
+        .collect();
+    Json(json!({"servers": rows, "found": *mgr.running_found.read().await})).into_response()
+}
+
+/// The gateway's own address would make it forward requests to itself.
+async fn is_own_address(mgr: &Shared, base_url: &str) -> bool {
+    let port = mgr.config.read().await.gateway_port;
+    let Ok(u) = reqwest::Url::parse(base_url.trim()) else { return false };
+    let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1" | "0.0.0.0"));
+    local && u.port_or_known_default() == Some(port)
+}
+
+async fn remote_test(State(mgr): State<Shared>, Json(b): Json<RemoteBody>) -> Response {
+    if is_own_address(&mgr, &b.base_url).await {
+        return err(StatusCode::BAD_REQUEST, "that is this app's own gateway address");
+    }
+    match crate::wizard::probe_remote(&mgr.http, &b.base_url, b.api_key.as_deref()).await {
+        Ok((base, models)) => Json(json!({"ok": true, "base_url": base, "models": models})).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+/// Adds (or replaces, by name) a server in settings.json after checking that it answers.
+async fn remote_add(State(mgr): State<Shared>, Json(b): Json<RemoteBody>) -> Response {
+    let name = b.name.trim().to_string();
+    if name.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "give the server a name");
+    }
+    if is_own_address(&mgr, &b.base_url).await {
+        return err(StatusCode::BAD_REQUEST, "that is this app's own gateway address");
+    }
+    let (base, models) = match crate::wizard::probe_remote(&mgr.http, &b.base_url, b.api_key.as_deref()).await {
+        Ok(x) => x,
+        Err(e) => return err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    };
+    let _settings = mgr.settings_lock.lock().await;
+    let mut s = match config::load_settings(&mgr.config_dir) {
+        Ok(s) => s,
+        Err(_) => return err(StatusCode::CONFLICT, "settings.json needs repair"),
+    };
+    s.remote_servers.retain(|r| r.name != name);
+    let api_key = b.api_key.filter(|k| !k.trim().is_empty());
+    s.remote_servers.push(crate::config::RemoteServer { name: name.clone(), base_url: base.clone(), api_key });
+    if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = mgr.reload_config().await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    }
+    mgr.rescan().await;
+    Json(json!({"ok": true, "name": name, "base_url": base, "models": models})).into_response()
+}
+
+async fn remote_delete(State(mgr): State<Shared>, Path(name): Path<String>) -> Response {
+    let _settings = mgr.settings_lock.lock().await;
+    let mut s = match config::load_settings(&mgr.config_dir) {
+        Ok(s) => s,
+        Err(_) => return err(StatusCode::CONFLICT, "settings.json needs repair"),
+    };
+    let before = s.remote_servers.len();
+    s.remote_servers.retain(|r| r.name != name);
+    if s.remote_servers.len() == before {
+        return err(StatusCode::BAD_REQUEST, format!("{name} wasn't added in the app; remove it from config.toml"));
+    }
+    if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = mgr.reload_config().await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    }
+    mgr.rescan().await;
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn model_rows(mgr: &Shared) -> Vec<Value> {
+    let catalog = mgr.catalog.read().await.clone();
+    let instances = mgr.instances.read().await.clone();
+    let mut rows = Vec::new();
+    for e in &catalog {
+        let inst = match instances.get(&e.id) {
+            Some(i) => Some(i.view().await),
+            None => None,
+        };
+        let mut row = serde_json::to_value(e).unwrap_or(Value::Null);
+        row["instance"] = serde_json::to_value(inst).unwrap_or(Value::Null);
+        rows.push(row);
+    }
+    for (id, i) in &instances {
+        if !catalog.iter().any(|e| &e.id == id) {
+            let view = i.view().await;
+            rows.push(json!({
+                "id": id, "display_name": i.upstream_model.read().await.clone(), "format": "remote",
+                "source": i.engine_id, "external": true, "size_bytes": 0, "is_draft": false,
+                "engines": [i.engine_id], "draft_candidates": [], "instance": view,
+            }));
+        }
+    }
+    rows
+}
+
+async fn models_list(State(mgr): State<Shared>) -> Response {
+    Json(json!({"models": model_rows(&mgr).await})).into_response()
+}
+
+async fn model_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
+    match model_rows(&mgr).await.into_iter().find(|r| r["id"] == json!(id)) {
+        Some(mut r) => {
+            r["profile"] = serde_json::to_value(mgr.profile(&id).await).unwrap_or(Value::Null);
+            // Parameter schema of each engine that can run this model, for the tuning page.
+            let engines = mgr.engines.read().await;
+            let schemas: Map<String, Value> = engines
+                .iter()
+                .filter(|e| r["engines"].as_array().is_some_and(|a| a.contains(&json!(e.id()))))
+                .map(|e| {
+                    let params: Vec<Value> = e
+                        .manifest
+                        .params
+                        .iter()
+                        .filter(|p| p.requires.as_deref().map(|f| e.supports(f)).unwrap_or(true))
+                        .map(|p| serde_json::to_value(p).unwrap_or(Value::Null))
+                        .collect();
+                    (e.id().to_string(), json!({"name": e.manifest.name, "params": params, "has_draft": e.manifest.draft.is_some()}))
+                })
+                .collect();
+            r["engine_params"] = Value::Object(schemas);
+            drop(engines);
+            r["effective"] = effective_view(&mgr, &id).await;
+            r["running"] = running_view(&mgr, &id).await;
+            Json(r).into_response()
+        }
+        None => err(StatusCode::NOT_FOUND, format!("unknown model {id}")),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct LoadBody {
+    #[serde(default)]
+    params: Option<LoadParams>,
+    #[serde(flatten)]
+    opts: LoadOptions,
+}
+
+async fn model_load(State(mgr): State<Shared>, Path(id): Path<String>, body: Option<Json<LoadBody>>) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_default();
+    match mgr.load(&id, b.params, b.opts).await {
+        Ok(o) => {
+            let mut v = serde_json::to_value(o.instance.view().await).unwrap_or(Value::Null);
+            v["unloaded"] = json!(o.unloaded);
+            Json(v).into_response()
+        }
+        Err(e) if e.is::<ModelBusy>() => request_error(e, false),
+        Err(e) => match e.downcast_ref::<NotEnoughMemory>() {
+            Some(n) => {
+                (StatusCode::CONFLICT, Json(json!({"error": {"message": n.to_string(), "type": "not_enough_memory", "details": n}})))
+                    .into_response()
+            }
+            None => err(StatusCode::CONFLICT, e.to_string()),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+struct SettingsBody {
+    max_loaded_models: Option<usize>,
+    auto_load: Option<bool>,
+}
+
+/// Settings the app can change; saved to settings.json beside config.toml.
+async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) -> Response {
+    let _settings = mgr.settings_lock.lock().await;
+    let mut s = match config::load_settings(&mgr.config_dir) {
+        Ok(s) => s,
+        Err(_) => return err(StatusCode::CONFLICT, "settings.json needs repair"),
+    };
+    if b.max_loaded_models.is_some() {
+        s.max_loaded_models = b.max_loaded_models;
+    }
+    if b.auto_load.is_some() {
+        s.auto_load = b.auto_load;
+    }
+    if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    s.apply(&mut *mgr.config.write().await);
+    mgr.clients_changed.notify_one();
+    status(State(mgr.clone())).await
+}
+
+#[derive(Deserialize, Default)]
+struct UnloadBody {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn model_unload(State(mgr): State<Shared>, Path(id): Path<String>, body: Bytes) -> Response {
+    let force = if body.is_empty() {
+        false
+    } else {
+        match serde_json::from_slice::<UnloadBody>(&body) {
+            Ok(body) => body.force,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "invalid unload options"),
+        }
+    };
+    match mgr.unload_with_confirmation(&id, force).await {
+        Err(e) if e.is::<ModelBusy>() => request_error(e, false),
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+/// Engine processes nobody manages (their manager is gone).
+async fn strays_list(State(mgr): State<Shared>) -> Response {
+    mgr.scan_strays().await;
+    Json(json!({"strays": mgr.strays()})).into_response()
+}
+
+/// Stops one, on the user's press. Refused unless the process still is a stray engine.
+async fn stray_stop(State(mgr): State<Shared>, Path(pid): Path<u32>) -> Response {
+    match mgr.stop_stray(pid).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct MonitorQuery {
+    /// Return log lines after this many (the `next` of the previous answer).
+    logs_since: Option<u64>,
+    /// How many recent requests to list (default 30, at most 60).
+    recent: Option<usize>,
+}
+
+/// Context length a ready llama.cpp-style engine reports in /props (asked once per instance).
+async fn engine_context(mgr: &Shared, i: &crate::manager::Instance) -> Option<u64> {
+    if let Some(known) = i.monitor.engine_context() {
+        return known;
+    }
+    if !matches!(*i.state.read().await, crate::manager::InstanceState::Ready) {
+        return None;
+    }
+    let base = i.base_url.trim_end_matches('/').trim_end_matches("/v1");
+    let mut req = mgr.http.get(format!("{base}/props")).timeout(Duration::from_secs(2));
+    if let Some(k) = i.api_key.as_deref().filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(k);
+    }
+    let mut n = match req.send().await {
+        Ok(r) if r.status().is_success() => r
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| v.pointer("/default_generation_settings/n_ctx").or_else(|| v.get("n_ctx")).and_then(Value::as_u64)),
+        _ => None,
+    };
+    // Engines without llama.cpp's /props (MLX servers, vLLM, splash…) often list the
+    // context length with the model in /v1/models.
+    if n.is_none() {
+        let mut req = mgr.http.get(format!("{base}/v1/models")).timeout(Duration::from_secs(2));
+        if let Some(k) = i.api_key.as_deref().filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(k);
+        }
+        if let Ok(r) = req.send().await {
+            if r.status().is_success() {
+                if let Ok(v) = r.json::<Value>().await {
+                    n = context_from_model_list(&v, &i.model_id);
+                }
+            }
+        }
+    }
+    i.monitor.set_engine_context(n);
+    n
+}
+
+/// The running context length from an OpenAI-style model list. Prefers the entry whose
+/// id matches, else the only (or first) entry. Fields that give the model's training
+/// maximum (n_ctx_train, max_position_embeddings) are left out on purpose.
+fn context_from_model_list(v: &Value, model_id: &str) -> Option<u64> {
+    const KEYS: [&str; 8] = [
+        "loaded_context_length",
+        "context_length",
+        "max_model_len",
+        "max_context_length",
+        "context_window",
+        "n_ctx",
+        "ctx_size",
+        "context_size",
+    ];
+    let list = v.get("data").and_then(Value::as_array)?;
+    let entry = list.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(model_id)).or_else(|| list.first())?;
+    let find = |o: &Value| KEYS.iter().find_map(|k| o.get(*k).and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok())));
+    find(entry).or_else(|| ["meta", "status", "args", "details"].iter().find_map(|k| entry.get(*k).and_then(find))).filter(|n| *n > 0)
+}
+
+/// Live state of a loaded model, for the monitoring page (polled about once a second).
+async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(q): Query<MonitorQuery>) -> Response {
+    let Some(i) = mgr.instances.read().await.get(&id).cloned() else {
+        return err(StatusCode::NOT_FOUND, format!("{id} is not loaded"));
+    };
+    let v = i.monitor.view(q.recent.unwrap_or(30).min(60));
+    let model_ctx = mgr.entry(&id).await.and_then(|e| e.gguf.and_then(|g| g.context_length));
+    let engine_ctx = engine_context(&mgr, &i).await;
+    let context_size = engine_ctx.or(i.context).or(model_ctx);
+    let last_tokens = v.last.as_ref().map(|r| r.prompt_tokens.unwrap_or(0) + r.completion_tokens.unwrap_or(0)).filter(|n| *n > 0);
+    let process = v.resources.last().copied();
+    // Requests under way; the oldest one still reading its prompt gets llama.cpp's progress.
+    let now = crate::monitor::now_ms();
+    let mut progress_used = false;
+    let live: Vec<crate::monitor::LiveView> = i
+        .monitor
+        .live()
+        .iter()
+        .map(|l| {
+            let mut lv = l.view(now);
+            // Log lines aren't tagged with a request, so only the oldest request gets them.
+            if !progress_used {
+                progress_used = true;
+                let (lines, _) = i.logs.since(l.log_mark());
+                if let Some((done, total)) = crate::monitor::prompt_progress(&lines) {
+                    lv.prompt_done = Some(done);
+                    lv.prompt_total = Some(total);
+                }
+            }
+            lv
+        })
+        .collect();
+    let paged = i.monitor.paged_out();
+    let mut out = json!({
+        "model_id": id,
+        "engine": i.engine_id,
+        "managed": i.managed,
+        "state": *i.state.read().await,
+        "started_at": i.started_at,
+        "uptime_s": crate::manager::now().saturating_sub(i.started_at),
+        "est_memory_bytes": i.est_memory_bytes,
+        "active": v.active,
+        "live": live,
+        "paged_out": paged.map(|(now, peak)| json!({"in_memory_bytes": now, "peak_bytes": peak})),
+        "slots": i.slots,
+        "queued": i.slots.map(|s| v.active.saturating_sub(s)),
+        "totals": v.totals,
+        "last": v.last,
+        "recent": v.recent,
+        "process": process.map(|p| json!({"pid": i.proc_.as_ref().and_then(|p| p.pid), "memory_bytes": p.memory_bytes, "mapped_bytes": p.mapped_bytes, "cpu_percent": p.cpu_percent})),
+        "resources": v.resources,
+        "context": {
+            "size": context_size,
+            "source": i.context_source,
+            "set": i.context,
+            "engine_reported": engine_ctx,
+            "model_max": model_ctx,
+            "last_tokens": last_tokens,
+        },
+    });
+    if let Some(since) = q.logs_since {
+        let (lines, next) = i.logs.since(since);
+        out["logs"] = json!({"lines": lines, "next": next});
+    }
+    Json(out).into_response()
+}
+
+async fn model_logs(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
+    match mgr.instances.read().await.get(&id) {
+        Some(i) => Json(json!({"lines": i.logs.tail(500)})).into_response(),
+        None => err(StatusCode::NOT_FOUND, format!("{id} is not loaded")),
+    }
+}
+
+async fn profile_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
+    Json(mgr.profile(&id).await).into_response()
+}
+
+async fn profile_put(State(mgr): State<Shared>, Path(id): Path<String>, Json(p): Json<ModelProfile>) -> Response {
+    match mgr.set_profile(&id, p).await {
+        Ok(()) => Json(mgr.profile(&id).await).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Turns parsed arguments into the tuning page's shape, mapping a draft path back to a catalog id.
+async fn parsed_view(mgr: &Manager, engine_id: &str, p: engine::ParsedArgs) -> Value {
+    let mut draft = p.draft.clone();
+    if let Some(d) = &draft {
+        let catalog = mgr.catalog.read().await;
+        if let Some(e) =
+            catalog.iter().find(|e| e.path.as_ref().is_some_and(|x| x.display().to_string() == *d) || e.model_ref.as_deref() == Some(d))
+        {
+            draft = Some(e.id.clone());
+        }
+    }
+    // `read` counts what was actually read out; `matched` also counts flags whose value was unreadable.
+    let read = p.values.len() + usize::from(draft.is_some());
+    json!({"engine": engine_id, "values": p.values, "draft_model": draft, "extra_args": p.extra_args, "read": read, "matched": p.matched, "unresolved": p.unresolved})
+}
+
+/// What a load with the saved settings would pass to the engine, with where each value comes from.
+async fn effective_view(mgr: &Manager, id: &str) -> Value {
+    let saved = mgr.profile(id).await.load;
+    let params = mgr.effective_params(id, None).await;
+    let Ok((spec, _, _)) = mgr.plan_launch(id, &params, 0).await else { return Value::Null };
+    let engines = mgr.engines.read().await;
+    let Some(eng) = engines.iter().find(|e| e.id() == spec.engine_id) else { return Value::Null };
+    let parsed = engine::params_from_args(&eng.manifest, &spec.args);
+    let script_info = mgr.script_values(id).await;
+    let script_path = script_info.as_ref().map(|(_, p, _)| p.display().to_string());
+    let script = script_info.map(|(_, _, p)| p.values).unwrap_or_default();
+    let sources: Map<String, Value> = parsed
+        .values
+        .keys()
+        .map(|k| {
+            let s = if saved.values.contains_key(k) {
+                "saved"
+            } else if script.contains_key(k) {
+                "script"
+            } else {
+                "auto"
+            };
+            (k.clone(), json!(s))
+        })
+        .collect();
+    drop(engines);
+    let mut v = parsed_view(mgr, &spec.engine_id, parsed).await;
+    v["sources"] = Value::Object(sources);
+    v["script_path"] = json!(script_path);
+    v["context_source"] = json!(mgr.context_origin(id, &spec).await);
+    v
+}
+
+/// Stops reading a model's values from the start script it was imported from.
+async fn model_forget_script(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
+    let _settings = mgr.settings_lock.lock().await;
+    let mut s = match config::load_settings(&mgr.config_dir) {
+        Ok(s) => s,
+        Err(_) => return err(StatusCode::CONFLICT, "settings.json needs repair"),
+    };
+    if s.launch_scripts.remove(&id).is_some() {
+        if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        mgr.clients_changed.notify_one();
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+/// What the running instance was actually started with.
+async fn running_view(mgr: &Manager, id: &str) -> Value {
+    let (engine_id, cmd) = match mgr.instances.read().await.get(id) {
+        // Only a process that is up (or starting) counts as running.
+        Some(i) if !i.command_line.is_empty() && matches!(*i.state.read().await, InstanceState::Ready | InstanceState::Loading) => {
+            (i.engine_id.clone(), i.command_line.clone())
+        }
+        _ => return Value::Null,
+    };
+    let engines = mgr.engines.read().await;
+    let Some(eng) = engines.iter().find(|e| e.id() == engine_id) else { return Value::Null };
+    let Some(p) = engine::import_command(&eng.manifest, &cmd, &engine::ShellContext::default()) else { return Value::Null };
+    drop(engines);
+    parsed_view(mgr, &engine_id, p).await
+}
+
+#[derive(Deserialize, Default)]
+struct ImportBody {
+    /// A launch command or a whole start script.
+    #[serde(default)]
+    command: Option<String>,
+    /// Path of a start script on this computer.
+    #[serde(default)]
+    path: Option<String>,
+    /// Look for a running process that serves this model instead.
+    #[serde(default)]
+    scan: bool,
+}
+
+fn expand_home(p: &str) -> std::path::PathBuf {
+    match (p.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(h)) => h.join(rest),
+        _ => std::path::PathBuf::from(p),
+    }
+}
+
+/// Command lines of running processes that mention this model's files.
+fn processes_for(entry: &crate::detect::CatalogEntry) -> Vec<String> {
+    let mut needles: Vec<String> = Vec::new();
+    if let Some(p) = &entry.path {
+        needles.push(p.display().to_string());
+        if let Some(n) = p.file_name() {
+            needles.push(n.to_string_lossy().to_string());
+        }
+    }
+    if let Some(r) = &entry.model_ref {
+        needles.push(r.clone());
+    }
+    needles.retain(|n| n.len() > 3);
+    if needles.is_empty() {
+        return vec![];
+    }
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+    );
+    let me = std::process::id();
+    sys.processes()
+        .values()
+        .filter(|p| p.pid().as_u32() != me)
+        .map(|p| {
+            p.cmd()
+                .iter()
+                .map(|a| {
+                    let a = a.to_string_lossy();
+                    if a.contains(char::is_whitespace) {
+                        format!("'{a}'")
+                    } else {
+                        a.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|c| needles.iter().any(|n| c.contains(n.as_str())))
+        .collect()
+}
+
+/// Reads parameter values out of a launch command, a start script or a running process.
+/// Nothing is saved: the page shows the values and the user saves them.
+async fn model_import(State(mgr): State<Shared>, Path(id): Path<String>, Json(b): Json<ImportBody>) -> Response {
+    let Some(entry) = mgr.entry(&id).await else { return err(StatusCode::NOT_FOUND, format!("unknown model {id}")) };
+    let mut ctx = engine::ShellContext { script_path: None, read_sourced: true };
+    let texts: Vec<(String, String)> = if b.scan {
+        ctx.read_sourced = false;
+        processes_for(&entry).into_iter().map(|c| ("process".to_string(), c)).collect()
+    } else if let Some(path) = b.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        // A script on this computer: reading it from disk lets `$0` and sourced env files resolve.
+        let path = expand_home(path);
+        let small = std::fs::metadata(&path).map(|m| m.is_file() && m.len() < 1024 * 1024).unwrap_or(false);
+        if !small {
+            return err(StatusCode::BAD_REQUEST, format!("{} is not a readable script file", path.display()));
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(t) => {
+                ctx.script_path = Some(path);
+                vec![("script".to_string(), t)]
+            }
+            Err(e) => return err(StatusCode::BAD_REQUEST, format!("can't read {}: {e}", path.display())),
+        }
+    } else {
+        match b.command.filter(|c| !c.trim().is_empty()) {
+            Some(c) => vec![("text".to_string(), c)],
+            None => return err(StatusCode::BAD_REQUEST, "send a command, a script path or set scan"),
+        }
+    };
+    let mut best: Option<(String, String, engine::ParsedArgs)> = None;
+    {
+        let engines = mgr.engines.read().await;
+        for (src, text) in &texts {
+            for e in engines.iter().filter(|e| entry.engines.contains(&e.id().to_string())) {
+                if let Some(p) = engine::import_command(&e.manifest, text, &ctx) {
+                    if best.as_ref().is_none_or(|(_, _, b)| p.matched > b.matched) {
+                        best = Some((e.id().to_string(), src.clone(), p));
+                    }
+                }
+            }
+        }
+    }
+    match best {
+        Some((eng, src, p)) => {
+            // Remember the script, so values the user doesn't save still come from it at load.
+            let remembered = match &ctx.script_path {
+                Some(path) if src == "script" => {
+                    let _settings = mgr.settings_lock.lock().await;
+                    let mut s = match config::load_settings(&mgr.config_dir) {
+                        Ok(s) => s,
+                        Err(_) => return err(StatusCode::CONFLICT, "settings.json needs repair"),
+                    };
+                    s.launch_scripts.insert(id.clone(), path.clone());
+                    if let Err(e) = config::save_settings(&mgr.config_dir, &s) {
+                        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if remembered {
+                mgr.clients_changed.notify_one();
+            }
+            let mut v = parsed_view(&mgr, &eng, p).await;
+            v["source"] = json!(src);
+            v["remembered"] = json!(remembered);
+            Json(v).into_response()
+        }
+        None if b.scan => err(StatusCode::NOT_FOUND, "no running process for this model was found"),
+        None => err(StatusCode::UNPROCESSABLE_ENTITY, "no parameters this engine knows were found in that text"),
+    }
+}
+
+/// Shows the command line and memory estimate for given parameters without starting anything.
+async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: Option<Json<LoadBody>>) -> Response {
+    let overrides = body.and_then(|j| j.0.params);
+    let params = mgr.effective_params(&id, overrides).await;
+    let budget = mgr.admission_budget().await;
+    match mgr.plan_for_limit(&id, &params, 0, budget).await {
+        Ok((spec, est, _)) => Json(json!({
+            "engine": spec.engine_id, "command_line": spec.command_line(),
+            "est_memory_bytes": est, "required_bytes": spec.required_bytes(), "budget_bytes": budget,
+            "pressure_limited": budget < mgr.memory_budget().await,
+            "in_use_bytes": mgr.memory_in_use().await,
+            "kv_bytes": spec.kv_bytes, "projector_bytes": spec.projector_bytes,
+            "memory_warning": mgr.launch_warning(&spec, est),
+        }))
+        .into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn model_bench(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
+    let job = mgr.new_job("bench", &id).await;
+    let (m, j) = (mgr.clone(), job.clone());
+    tokio::spawn(async move {
+        let r = tune::bench_loaded(&m, &id).await.map(|b| serde_json::to_value(b).unwrap_or(Value::Null));
+        m.job_finish(&j, r).await;
+    });
+    Json(json!({"job": job})).into_response()
+}
+
+async fn model_autotune(State(mgr): State<Shared>, Path(id): Path<String>, Json(req): Json<tune::TuneRequest>) -> Response {
+    let job = mgr.new_job("autotune", &id).await;
+    let (m, j) = (mgr.clone(), job.clone());
+    tokio::spawn(async move {
+        let r = tune::autotune(m.clone(), j.clone(), id, req).await;
+        m.job_finish(&j, r).await;
+    });
+    Json(json!({"job": job})).into_response()
+}
+
+async fn job_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
+    match mgr.jobs.read().await.get(&id) {
+        Some(j) => Json(j).into_response(),
+        None => err(StatusCode::NOT_FOUND, "unknown job"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_errors_do_not_disclose_engine_diagnostics() {
+        let mut output = Vec::new();
+        public_event(b"event: error\n", &mut output);
+        public_event(b"data: {\"type\":\"error\",\"error\":{\"message\":\"/private/model\"}}\n", &mut output);
+        public_event(b"\n", &mut output);
+        public_event(b"data: [DONE]\n", &mut output);
+        let text = String::from_utf8(output).unwrap();
+        assert!(!text.contains("/private"));
+        assert!(text.contains("inference request failed"));
+        assert!(text.ends_with("\n\ndata: [DONE]\n"));
+    }
+
+    #[test]
+    fn context_from_a_model_list() {
+        let v = json!({"data": [{"id": "other", "context_length": 4096}, {"id": "qwen4", "max_model_len": 81920}]});
+        assert_eq!(context_from_model_list(&v, "qwen4"), Some(81920));
+        let v = json!({"data": [{"id": "x", "meta": {"n_ctx_train": 1048576, "n_ctx": 32768}}]});
+        assert_eq!(context_from_model_list(&v, "qwen4"), Some(32768));
+        let v = json!({"data": [{"id": "x", "meta": {"n_ctx_train": 1048576}}]});
+        assert_eq!(context_from_model_list(&v, "x"), None);
+    }
+
+    #[test]
+    fn ollama_chat_maps_options_and_images() {
+        let v = json!({
+            "model": "m", "stream": false,
+            "messages": [{"role": "user", "content": "hi", "images": ["AAAA"]}],
+            "options": {"temperature": 0.2, "num_predict": 64},
+            "format": "json"
+        });
+        let o = ollama_to_openai(&v, false);
+        assert_eq!(o["temperature"], 0.2);
+        assert_eq!(o["max_tokens"], 64);
+        assert_eq!(o["stream"], false);
+        assert_eq!(o["response_format"]["type"], "json_object");
+        assert_eq!(o["messages"][0]["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn ollama_generate_builds_messages() {
+        let v = json!({"model": "m", "prompt": "2+2?", "system": "be brief"});
+        let o = ollama_to_openai(&v, true);
+        assert_eq!(o["messages"][0]["role"], "system");
+        assert_eq!(o["messages"][1]["content"], "2+2?");
+        assert_eq!(o["stream"], true);
+        assert_eq!(o["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn time_format() {
+        let t = rfc3339_now();
+        assert_eq!(t.len(), 20);
+        assert!(t.starts_with("20"));
+    }
+}

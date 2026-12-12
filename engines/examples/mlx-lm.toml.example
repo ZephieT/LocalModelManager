@@ -1,0 +1,23 @@
+# Example: adding a new engine with no code changes.
+# Rename to mlx-lm.toml and put it in <config dir>/engines/, then restart modeld.
+# Check the flags against `mlx_lm.server --help` on your machine first.
+
+id = "mlx-lm"
+name = "mlx-lm"
+executable = "mlx_lm.server"
+platforms = ["macos"]
+arch = ["aarch64"]
+formats = ["mlx"]
+priority = 1
+health_path = "/v1/models"
+version_args = ["--help"]
+help_args = ["--help"]
+api = ["openai"]
+
+args = ["--model", "{model_path}", "--host", "{host}", "--port", "{port}"]
+
+[[params]]
+key = "max_tokens"
+label = "默认最大生成长度"
+type = "int"
+args = ["--max-tokens", "{value}"]

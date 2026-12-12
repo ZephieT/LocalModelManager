@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local Model Manager 家庭共享测试</title>
+<style>
+  :root { color-scheme: light dark; font: 18px system-ui; }
+  body { max-width: 32rem; margin: 12vh auto; padding: 0 6vw; }
+</style>
+<h2>Local Model Manager</h2>
+<p id="progress">正在查询共享模型…</p>
+<script>
+const progress = document.querySelector("#progress");
+const gateway = "GATEWAY_URL";
+const headers = { Authorization: "Bearer TEMP_KEY", "Content-Type": "application/json" };
+
+async function check() {
+  const list = await fetch(gateway + "/v1/models", { headers });
+  if (!list.ok) throw Error("模型查询失败 " + list.status);
+  const { data } = await list.json();
+  if (data.length !== 1 || data[0].id !== "MODEL_ID") throw Error("共享列表不符");
+  const reply = await fetch(gateway + "/v1/chat/completions", {
+    method: "POST", headers,
+    body: JSON.stringify({
+      model: data[0].id, messages: [{ role: "user", content: "hi" }], stream: true, max_tokens: 20
+    })
+  });
+  if (!reply.ok) throw Error("推理请求失败 " + reply.status);
+  const reader = reply.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "", chunks = 0;
+  while (true) {
+    const part = await reader.read();
+    if (part.done) break;
+    text += decoder.decode(part.value, { stream: true });
+    progress.textContent = "共享列表正确，已收到 " + (++chunks) + " 个数据块。";
+  }
+  if (!text.includes("[DONE]") || !text.includes("tok19")) throw Error("流式回复不完整");
+  await fetch(location.pathname + "/pass", { method: "POST" });
+  progress.textContent = "共享模型列表和流式推理验证通过，可以关闭此页面。";
+}
+check().catch(error => { progress.textContent = "检查失败，请重试。" + error.message; });
+</script>
+</html>

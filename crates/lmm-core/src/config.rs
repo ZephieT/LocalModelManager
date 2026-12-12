@@ -1,0 +1,463 @@
+//! Persistent settings: `config.toml` (user-editable) and `profiles.json`
+//! (per-model load and sampling parameters, written by the app).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Default port of the OpenAI-compatible gateway and the management API.
+pub const DEFAULT_GATEWAY_PORT: u16 = 11500;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Legacy setting retained to show the migration notice. Management always uses loopback.
+    pub bind: String,
+    pub gateway_port: u16,
+    /// Optional key that local inference clients must send (`Authorization: Bearer ...` or `x-api-key`).
+    pub api_key: Option<String>,
+    /// Optional path for a local Open WebUI installation outside the usual data directories.
+    pub open_webui_db: Option<PathBuf>,
+    /// First port handed to backend processes; each loaded model takes the next free one.
+    pub backend_port_start: u16,
+    /// When true, `/v1/models` lists every known model and a request loads it on demand.
+    pub auto_load: bool,
+    /// Extra folders to scan for GGUF files or MLX model folders.
+    pub model_dirs: Vec<PathBuf>,
+    #[serde(skip)]
+    pub folders: FolderSettings,
+    /// Explicit executable path per engine id, e.g. `llamacpp = "/opt/llama/bin/llama-server"`.
+    pub engine_paths: BTreeMap<String, PathBuf>,
+    /// OpenAI-compatible servers you run yourself (Ollama, LM Studio, vLLM, another machine).
+    /// Their models are forwarded through the gateway; this app doesn't start or stop them.
+    pub remote_servers: Vec<RemoteServer>,
+    /// Browser origins allowed to call the gateway directly (for web clients that
+    /// run in a browser tab). "*" allows any origin. Never applies to /lmm.
+    pub cors_origins: Vec<String>,
+    /// Ports probed at start-up for OpenAI-compatible servers that are already running.
+    pub probe_ports: Vec<u16>,
+    /// Seconds to wait for a backend to become ready after it starts.
+    pub load_timeout_secs: u64,
+    /// Fraction of total memory the app plans to use for models (0.0 to 1.0).
+    pub memory_budget_fraction: f64,
+    /// How many models this app keeps loaded at once. 1 (the default) unloads the
+    /// current model when another one is loaded; 0 means no limit.
+    pub max_loaded_models: usize,
+    /// Models that are not files on disk, e.g. a Hugging Face reference that splash downloads itself.
+    pub custom_models: Vec<CustomModel>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1".into(),
+            gateway_port: DEFAULT_GATEWAY_PORT,
+            api_key: None,
+            open_webui_db: None,
+            backend_port_start: 18100,
+            auto_load: true,
+            model_dirs: Vec::new(),
+            folders: FolderSettings::default(),
+            engine_paths: BTreeMap::new(),
+            remote_servers: Vec::new(),
+            cors_origins: Vec::new(),
+            probe_ports: vec![8000, 8080, 1234, 11434, 10000],
+            load_timeout_secs: 600,
+            memory_budget_fraction: 0.85,
+            max_loaded_models: 1,
+            custom_models: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn local_openai_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.gateway_port)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomModel {
+    /// Model id shown to clients, e.g. "qwen4-35b-a3b".
+    pub id: String,
+    /// Engine id from an engine manifest, e.g. "splash".
+    pub engine: String,
+    /// Passed to the engine as `{model_name}`. For splash: `OWNER/REPO:VARIANT`.
+    pub model_ref: String,
+    #[serde(default)]
+    pub draft_model: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteServer {
+    pub name: String,
+    /// Base URL including /v1, e.g. "http://127.0.0.1:11434/v1".
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// Load-time parameters. Changing these requires restarting the engine process.
+/// Keys in `values` are the `key`s of the engine manifest's `[[params]]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LoadParams {
+    /// Force an engine id; otherwise the best installed engine for the format.
+    pub engine: Option<String>,
+    /// Catalog id, path or reference of a draft model. "none" turns drafting off.
+    pub draft_model: Option<String>,
+    /// Extra command-line arguments appended verbatim.
+    pub extra_args: Vec<String>,
+    #[serde(flatten)]
+    pub values: BTreeMap<String, serde_json::Value>,
+}
+
+impl LoadParams {
+    pub fn int(&self, key: &str) -> Option<u64> {
+        self.values.get(key).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+    }
+    pub fn str(&self, key: &str) -> Option<String> {
+        self.values.get(key).and_then(|v| v.as_str().map(str::to_string))
+    }
+}
+
+/// Default sampling values the gateway adds to requests that don't set them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SamplingDefaults {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f64>,
+    pub repeat_penalty: Option<f64>,
+    pub max_tokens: Option<u32>,
+}
+
+impl SamplingDefaults {
+    /// Inserts each set value into `body` unless the client already sent that key.
+    pub fn apply(&self, body: &mut serde_json::Map<String, serde_json::Value>) {
+        let has_mct = body.contains_key("max_completion_tokens");
+        let mut put = |k: &str, v: serde_json::Value| {
+            if !body.contains_key(k) {
+                body.insert(k.to_string(), v);
+            }
+        };
+        if let Some(v) = self.temperature {
+            put("temperature", v.into());
+        }
+        if let Some(v) = self.top_p {
+            put("top_p", v.into());
+        }
+        if let Some(v) = self.top_k {
+            put("top_k", v.into());
+        }
+        if let Some(v) = self.min_p {
+            put("min_p", v.into());
+        }
+        if let Some(v) = self.repeat_penalty {
+            put("repeat_penalty", v.into());
+        }
+        if let Some(v) = self.max_tokens {
+            if !has_mct {
+                put("max_tokens", v.into());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ModelProfile {
+    pub load: LoadParams,
+    pub sampling: SamplingDefaults,
+    /// Unload after this many idle minutes (None = never).
+    pub idle_unload_minutes: Option<u64>,
+}
+
+pub type Profiles = BTreeMap<String, ModelProfile>;
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("LMM_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("local-model-manager")
+}
+
+pub fn load_config(dir: &Path) -> Result<AppConfig> {
+    let path = dir.join("config.toml");
+    if !path.try_exists()? {
+        let defaults = toml::to_string_pretty(&AppConfig::default())?;
+        atomic_write(&path, defaults.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let mut cfg: AppConfig = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    match load_settings(dir) {
+        Ok(settings) => settings.apply(&mut cfg),
+        Err(e) => {
+            tracing::warn!("Cannot load settings.json: {e}");
+            cfg.auto_load = false;
+        }
+    }
+    Ok(cfg)
+}
+
+/// Keep UI changes separate from the hand-edited model_dirs in config.toml.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FolderSettings {
+    pub added: Vec<PathBuf>,
+    pub paused: Vec<PathBuf>,
+}
+
+impl FolderSettings {
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.paused.is_empty()
+    }
+}
+
+/// Settings changed from the app. Kept in `settings.json` so config.toml and its
+/// comments stay as the user wrote them; these win over config.toml.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    #[serde(skip_serializing_if = "FolderSettings::is_empty")]
+    pub folders: FolderSettings,
+    pub max_loaded_models: Option<usize>,
+    /// List every model to clients and load one when a client asks for it.
+    pub auto_load: Option<bool>,
+    /// Program paths for engines, set in the add-engine wizard (win over config.toml).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub engine_paths: BTreeMap<String, PathBuf>,
+    /// Servers added in the app; one with the same name as in config.toml replaces it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remote_servers: Vec<RemoteServer>,
+    /// Start script each model's parameters were last imported from. Values the user
+    /// hasn't saved are read from it at every load, in place of automatic values.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub launch_scripts: BTreeMap<String, PathBuf>,
+}
+
+impl AppSettings {
+    /// Applies the settings over config.toml. Safe to call again on an already applied config.
+    pub fn apply(&self, cfg: &mut AppConfig) {
+        cfg.folders.clone_from(&self.folders);
+        if let Some(n) = self.max_loaded_models {
+            cfg.max_loaded_models = n;
+        }
+        // On unless switched off in the app. config.toml's old default (false) was written
+        // out automatically, so it can't tell us what the user wants.
+        cfg.auto_load = self.auto_load.unwrap_or(true);
+        for (k, v) in &self.engine_paths {
+            cfg.engine_paths.insert(k.clone(), v.clone());
+        }
+        for r in &self.remote_servers {
+            cfg.remote_servers.retain(|x| x.name != r.name);
+            cfg.remote_servers.push(r.clone());
+        }
+    }
+}
+
+pub fn load_settings(dir: &Path) -> Result<AppSettings> {
+    Ok(read_json(&dir.join("settings.json"))?.unwrap_or_default())
+}
+
+pub fn load_profiles(dir: &Path) -> Result<Profiles> {
+    Ok(read_json(&dir.join("profiles.json"))?.unwrap_or_default())
+}
+
+pub fn save_settings(dir: &Path, settings: &AppSettings) -> Result<()> {
+    save_json(&dir.join("settings.json"), settings)
+}
+
+pub fn save_profiles(dir: &Path, profiles: &Profiles) -> Result<()> {
+    save_json(&dir.join("profiles.json"), profiles)
+}
+
+// Serde also accepts positional arrays for named structs, including [] for
+// settings with defaults. Only objects are valid LMM configuration files.
+fn parse_config<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    anyhow::ensure!(bytes.trim_ascii_start().starts_with(b"{"), "expected a JSON object");
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(parse_config(&std::fs::read(path)?)?))
+}
+
+/// Temporary files are private (0600 on Unix) and on the destination volume.
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().context("missing configuration directory")?;
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+/// The caller holds the lock covering the entire read/modify/write. Never
+/// overwrite a damaged file, even if it changed after the application started.
+pub(crate) fn save_json<T: Serialize + serde::de::DeserializeOwned>(path: &Path, value: &T) -> Result<()> {
+    let new = serde_json::to_vec_pretty(value)?;
+    if path.try_exists()? {
+        let old = std::fs::read(path)?;
+        parse_config::<T>(&old)?;
+        if old == new {
+            return Ok(());
+        }
+        atomic_write(&path.with_extension("json.bak"), &old)?;
+    }
+    atomic_write(path, &new)
+}
+
+const FILES: &[&str] = &["settings.json", "profiles.json", "compaction.json", "open-webui-sync.json", "opencode-sync.json", "sharing.json"];
+
+fn validate(name: &str, bytes: &[u8]) -> Result<()> {
+    match name {
+        "settings.json" => {
+            parse_config::<AppSettings>(bytes)?;
+        }
+        "profiles.json" => {
+            parse_config::<Profiles>(bytes)?;
+        }
+        "compaction.json" => {
+            parse_config::<crate::clients::Thresholds>(bytes)?;
+        }
+        "open-webui-sync.json" | "opencode-sync.json" => {
+            parse_config::<crate::clients::Link>(bytes)?;
+        }
+        "sharing.json" => {
+            parse_config::<crate::sharing::Preferences>(bytes)?;
+        }
+        _ => anyhow::bail!("unknown configuration file"),
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(crate) struct FileIssue {
+    pub name: &'static str,
+    pub reason: &'static str,
+    pub backup: bool,
+}
+
+pub(crate) fn issues(dir: &Path) -> Vec<FileIssue> {
+    FILES
+        .iter()
+        .filter_map(|&name| {
+            let path = dir.join(name);
+            let reason = match std::fs::read(&path) {
+                Ok(bytes) if validate(name, &bytes).is_ok() => return None,
+                Ok(_) => "invalid",
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(_) => "unreadable",
+            };
+            let backup = std::fs::read(path.with_extension("json.bak")).is_ok_and(|b| validate(name, &b).is_ok());
+            Some(FileIssue { name, reason, backup })
+        })
+        .collect()
+}
+
+pub(crate) fn recover(dir: &Path, name: &str, restore: bool) -> Result<()> {
+    anyhow::ensure!(issues(dir).iter().any(|i| i.name == name), "file is not damaged");
+    let path = dir.join(name);
+    let old = std::fs::read(&path)?;
+    anyhow::ensure!(validate(name, &old).is_err(), "file is now valid");
+    let replacement = if restore {
+        let bytes = std::fs::read(path.with_extension("json.bak"))?;
+        validate(name, &bytes)?;
+        Some(bytes)
+    } else {
+        None
+    };
+    atomic_write(&path.with_extension(format!("json.damaged-{}", uuid::Uuid::new_v4())), &old)?;
+    match replacement {
+        Some(bytes) => atomic_write(&path, &bytes)?,
+        None => std::fs::remove_file(&path)?,
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampling_defaults_do_not_override_client() {
+        let d = SamplingDefaults { temperature: Some(0.6), top_p: Some(0.95), max_tokens: Some(512), ..Default::default() };
+        let mut body = serde_json::json!({"temperature": 1.0, "max_completion_tokens": 9}).as_object().unwrap().clone();
+        d.apply(&mut body);
+        assert_eq!(body["temperature"], 1.0);
+        assert_eq!(body["top_p"], 0.95);
+        assert!(!body.contains_key("max_tokens"));
+    }
+
+    #[test]
+    fn load_params_flatten() {
+        let p: LoadParams = serde_json::from_str(r#"{"engine":"llamacpp","ctx_size":4096,"flash_attn":"on"}"#).unwrap();
+        assert_eq!(p.engine.as_deref(), Some("llamacpp"));
+        assert_eq!(p.int("ctx_size"), Some(4096));
+        assert_eq!(p.str("flash_attn").as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn settings_override_config() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_config(dir.path()).unwrap().max_loaded_models, 1);
+        save_settings(dir.path(), &AppSettings { max_loaded_models: Some(0), ..Default::default() }).unwrap();
+        assert_eq!(load_config(dir.path()).unwrap().max_loaded_models, 0);
+    }
+
+    #[test]
+    fn default_config_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = load_config(dir.path()).unwrap();
+        let b = load_config(dir.path()).unwrap();
+        assert_eq!(a.gateway_port, b.gateway_port);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_files_are_never_replaced_by_a_normal_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("settings.json");
+        let expected = AppSettings { auto_load: Some(false), ..Default::default() };
+        save_settings(dir, &expected).unwrap();
+        save_settings(dir, &AppSettings::default()).unwrap();
+        std::fs::write(&path, b"[]").unwrap();
+        assert!(load_settings(dir).is_err());
+        assert!(save_settings(dir, &AppSettings::default()).is_err());
+        std::fs::write(&path, b"{").unwrap();
+        assert!(load_settings(dir).is_err());
+        assert!(save_settings(dir, &AppSettings::default()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        assert!(issues(dir)[0].backup);
+        recover(dir, "settings.json", true).unwrap();
+        assert_eq!(load_settings(dir).unwrap().auto_load, Some(false));
+        assert!(dir
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|f| f.file_name().to_string_lossy().starts_with("settings.json.damaged-") && std::fs::read(f.path()).unwrap() == b"{"));
+        assert!(recover(dir, "settings.json", false).is_err());
+
+        std::fs::write(dir.join("profiles.json"), "[]").unwrap();
+        assert!(save_profiles(dir, &Profiles::default()).is_err());
+        assert!(recover(dir, "profiles.json", true).is_err());
+        recover(dir, "profiles.json", false).unwrap();
+        assert!(issues(dir).is_empty());
+    }
+}

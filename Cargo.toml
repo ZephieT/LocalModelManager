@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/lmm-core", "crates/modeld", "app/src-tauri"]
+# The Tauri shell needs system WebView libraries; build it explicitly with
+# `cargo build -p local-model-manager-app` (see README).
+default-members = ["crates/lmm-core", "crates/modeld"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8"
+bytes = "1"
+dirs = "6"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.37"
+tokio = { version = "1", features = ["full"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

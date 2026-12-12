@@ -1,0 +1,180 @@
+# Engine manifest: splash (incoai/splash), Apple silicon Macs only.
+# Copy this file to <config dir>/engines/ and edit it to change flags without rebuilding.
+#
+# splash is found either as a `splash` command in PATH, or as a bundled runtime folder
+# (python/bin/python3 + install/launcher.py). To point at a runtime folder yourself, set
+#   [engine_paths]
+#   splash = "/path/to/splash-1.7.7-arm64-macos26"
+# in config.toml.
+#
+# Draft "auto" (the default) uses a paired local DFlash2 draft folder when one is found,
+# and then adds --offline so splash doesn't look the draft up online. With draft "none",
+# or when no local draft is found, splash fetches the matching DFlash2 draft by itself
+# (needs network the first time).
+#
+# Memory: --max-memory defaults to the memory budget still free when the model loads,
+# and the app counts exactly that much for splash. Lower it on the tuning page to leave
+# room for another model.
+
+id = "splash"
+name = "splash"
+executable = "splash"
+platforms = ["macos"]
+arch = ["aarch64"]
+formats = ["gguf", "mlx", "remote"]
+priority = 5
+health_path = "/ready"
+version_args = ["--version"]
+help_args = ["serve", "--help"]
+api = ["openai", "anthropic"]
+
+# {model_repo} is the Hugging Face reference for remote models, else "local/<model id>".
+# splash requires --model even with --model-dir; it becomes the API model name.
+args = ["serve", "--model", "{model_repo}", "--host", "{host}", "--port", "{port}"]
+# Added for local models. Split (sharded) GGUF models are passed as their folder.
+path_args = ["--model-dir", "{model_dir_or_file}"]
+
+# A health check can pass before these show up; the app then marks the model as failed.
+# Flags the app sets itself; dropped when importing a start script.
+import_ignore = ["--served-model-name", "--announce-served-name"]
+fatal_logs = ["runtime bootstrap failed", "not enough free memory to start"]
+
+# Bundled runtimes, e.g. one shipped inside another app's data folder. Newest version wins.
+[[runtimes]]
+glob = "~/Library/Application Support/*/runtime/splash/splash-*"
+program = "python/bin/python3"
+prefix_args = ["{runtime}/install/launcher.py"]
+# DFlash2 draft folders are often kept next to the runtime.
+model_dirs = ["{runtime}/.."]
+
+[[runtimes]]
+glob = "~/Library/Application Support/*/splash-*"
+program = "python/bin/python3"
+prefix_args = ["{runtime}/install/launcher.py"]
+model_dirs = ["{runtime}/.."]
+
+[draft]
+args = ["--draft-model", "{draft}"]
+local_args = ["--offline"]
+accepts_dir = true
+auto = true
+
+[[params]]
+key = "max_context"
+label = "上下文上限"
+type = "int"
+args = ["--max-context", "{value}"]
+min = 1024
+tune = [8192, 16384, 32768, 65536, 131072]
+tune_role = "context"
+help = "留空由 splash 决定。Gemma4 GGUF 默认使用 51,200 个 token。"
+[params.auto]
+context_by_arch = { gemma4 = 51200 }
+
+[[params]]
+key = "expert_memory"
+label = "专家权重内存"
+type = "string"
+args = ["--expert-memory", "{value}"]
+requires = "--expert-memory"
+default = "auto"
+help = "MoE 专家权重常驻内存的上限，例如 9216M。auto：内存 48 GB 及以下的机器取总内存的 37.5% 和有效总内存上限一半中较小的，至少 2053 MiB，更大的机器交给 splash"
+[params.auto]
+max_ram_gb = 48
+ram_fraction = 0.375
+free_fraction = 0.5
+min_bytes = 2152726528
+
+[[params]]
+key = "ple_memory"
+label = "PLE 内存"
+type = "string"
+args = ["--ple-memory", "{value}"]
+requires = "--ple-memory"
+default = "auto"
+help = "例如 128M。auto：内存 48 GB 及以下的机器用 128M"
+[params.auto]
+max_ram_gb = 48
+value = "128M"
+
+[[params]]
+key = "max_memory"
+label = "总内存上限"
+type = "string"
+args = ["--max-memory", "{value}"]
+requires = "--max-memory"
+default = "auto"
+memory_limit = true
+help = "例如 18G。auto：加载时剩余的内存预算。想和别的模型同时加载时，把这里调小"
+[params.auto]
+free_fraction = 1.0
+
+[[params]]
+key = "offline"
+label = "离线模式"
+type = "bool"
+args = ["--offline"]
+requires = "--offline"
+help = "不联网下载。使用本地草稿时会自动打开"
+
+[[params]]
+key = "kv_format"
+label = "KV 缓存格式"
+type = "choice"
+choices = ["int8", "bf16"]
+args = ["--kv-format", "{value}"]
+requires = "--kv-format"
+tune = ["int8", "bf16"]
+
+[[params]]
+key = "max_concurrent_requests"
+label = "同时处理的请求数"
+type = "int"
+args = ["--max-concurrent-requests", "{value}"]
+requires = "--max-concurrent-requests"
+min = 1
+
+[[params]]
+key = "default_reasoning_effort"
+label = "默认思考强度"
+type = "string"
+args = ["--default-reasoning-effort", "{value}"]
+requires = "--default-reasoning-effort"
+help = "例如 high"
+
+[[params]]
+key = "disable_ane"
+label = "不用神经引擎 (ANE)"
+type = "bool"
+args = ["--disable-ane"]
+requires = "--disable-ane"
+
+[[params]]
+key = "idle_release"
+label = "空闲释放"
+type = "string"
+args = ["--idle-release", "{value}"]
+default = "off"
+help = "由本 app 统一管理卸载，所以默认 off"
+
+[[params]]
+key = "max_cache_disk"
+label = "SSD 缓存上限"
+type = "string"
+args = ["--max-cache-disk", "{value}"]
+requires = "--max-cache-disk"
+help = "例如 16G；0 表示关闭"
+
+[[params]]
+key = "persistent_cache"
+label = "重启后保留缓存"
+type = "bool"
+args = ["--persistent-cache"]
+requires = "--persistent-cache"
+
+[[params]]
+key = "mmproj"
+label = "视觉投影"
+type = "mmproj"
+args = ["--mmproj", "{value}"]
+help = "填 auto 使用同目录的 mmproj 文件（需要本地模型）"

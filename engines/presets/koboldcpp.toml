@@ -1,0 +1,47 @@
+# Preset for the "添加引擎" wizard: KoboldCpp (single-file build of llama.cpp with its own UI).
+# Check the flags against `koboldcpp --help` on your machine.
+id = "koboldcpp"
+name = "KoboldCpp"
+executable = "koboldcpp"
+platforms = ["macos", "windows", "linux"]
+formats = ["gguf"]
+priority = 3
+health_path = "/v1/models"
+version_args = ["--version"]
+help_args = ["--help"]
+api = ["openai"]
+args = ["--model", "{model_path}", "--host", "{host}", "--port", "{port}"]
+import_ignore = ["--model", "--host", "--port"]
+maps_model_file = true
+no_mmap_flags = ["--nommap"]
+
+[[params]]
+key = "contextsize"
+label = "上下文长度"
+type = "int"
+args = ["--contextsize", "{value}"]
+default = 4096
+min = 512
+tune = [4096, 8192, 16384, 32768]
+tune_role = "context"
+
+[[params]]
+key = "gpulayers"
+label = "放到显卡的层数"
+type = "int"
+args = ["--gpulayers", "{value}"]
+help = "-1 表示自动；Mac 上一般全部放到 GPU。"
+
+[[params]]
+key = "threads"
+label = "CPU 线程数"
+type = "int"
+args = ["--threads", "{value}"]
+min = 1
+
+[[params]]
+key = "flashattention"
+label = "Flash Attention"
+type = "bool"
+args = ["--flashattention"]
+requires = "--flashattention"

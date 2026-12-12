@@ -1,0 +1,197 @@
+# Engine manifest: llama.cpp's llama-server.
+# Copy this file to <config dir>/engines/ and edit it to change flags without rebuilding.
+# Placeholders: {model_path} {model_name} {model_id} {port} {host} {draft} {value}
+
+id = "llamacpp"
+name = "llama.cpp"
+executable = "llama-server"
+platforms = ["macos", "windows", "linux"]
+formats = ["gguf"]
+priority = 10                     # higher wins when several engines can run a model
+health_path = "/health"
+version_args = ["--version"]
+help_args = ["--help"]
+api = ["openai", "anthropic"]     # client APIs the engine serves natively
+
+# {model_path} is always a file: a folder named like "x.gguf" is resolved to the model inside it.
+args = ["-m", "{model_path}", "--host", "{host}", "--port", "{port}", "--alias", "{model_id}"]
+
+# A health check can pass before these show up; the app then marks the model as failed.
+# Flags the app sets itself, under other spellings; dropped when importing a start script.
+import_ignore = ["--model", "--host", "--port", "--alias"]
+fatal_logs = ["kIOGPUCommandBufferCallbackErrorOutOfMemory", "Insufficient Memory", "CUDA error: out of memory"]
+# llama-server maps the model file into memory: count the file's pages in memory as the model's memory.
+maps_model_file = true
+no_mmap_flags = ["--no-mmap"]
+
+# Keep the full 1120-token image budget without allocating a larger physical batch.
+# The context ceiling is handled separately by the context auto-fit rule below.
+[model_defaults.gemma4]
+os = "macos"
+arch = "aarch64"
+[model_defaults.gemma4.values]
+flash_attn = "on"
+cache_type = "q8_0"
+batch_size = 1120
+ubatch_size = 1120
+ctx_checkpoints = 1
+cache_ram = 0
+
+# Bundled builds, e.g. inside another app's data folder. Newest build number wins.
+[[runtimes]]
+glob = "~/Library/Application Support/*/runtime/llama/llama-*"
+program = "llama-server"
+
+[[runtimes]]
+glob = "~/AppData/Local/*/runtime/llama/llama-*"
+program = "llama-server"
+
+[draft]
+args = ["--spec-draft-model", "{draft}"]
+requires = "--spec-draft-model"
+fallback_args = ["-md", "{draft}"]
+
+[[params]]
+key = "ctx_size"
+aliases = ["--ctx-size"]
+label = "上下文长度"
+type = "int"
+args = ["-c", "{value}"]
+min = 512
+tune = [8192, 16384, 32768, 65536, 131072, 262144]
+tune_role = "context"
+default = "auto"
+help = "自动按内存预算选取上下文，Gemma4 默认最多 51,200 个 token。手动填写会覆盖默认值。"
+[params.auto]
+fit = true
+context_by_arch = { gemma4 = 51200 }
+max_ram_gb = 48
+value = 8192
+value_above = 32768
+
+[[params]]
+key = "parallel"
+aliases = ["--parallel"]
+label = "并行槽位"
+type = "int"
+args = ["-np", "{value}"]
+requires = "--parallel"
+min = 1
+default = 1
+help = "同时处理的请求数。每个槽位各占一份上下文"
+
+[[params]]
+key = "gpu_layers"
+aliases = ["--gpu-layers", "--n-gpu-layers"]
+label = "GPU 层数"
+type = "string"
+args = ["-ngl", "{value}"]
+help = "数字，或 all（全部放到 GPU）；99 也表示全部"
+
+[[params]]
+key = "flash_attn"
+aliases = ["--flash-attn"]
+label = "Flash Attention"
+type = "choice"
+choices = ["on", "off", "auto"]
+args = ["-fa", "{value}"]
+tune = ["on", "off"]
+
+[[params]]
+key = "batch_size"
+aliases = ["--batch-size"]
+label = "批大小"
+type = "int"
+args = ["-b", "{value}"]
+
+[[params]]
+key = "ubatch_size"
+aliases = ["--ubatch-size"]
+label = "物理批大小"
+type = "int"
+args = ["-ub", "{value}"]
+tune = [512, 1024, 2048]
+
+[[params]]
+key = "cache_type"
+label = "KV 缓存类型"
+type = "choice"
+choices = ["f16", "q8_0", "q4_0"]
+args = ["--cache-type-k", "{value}", "--cache-type-v", "{value}"]
+tune = ["f16", "q8_0"]
+
+[[params]]
+key = "ctx_checkpoints"
+aliases = ["-ctxcp", "--swa-checkpoints"]
+label = "每槽上下文检查点"
+type = "int"
+args = ["--ctx-checkpoints", "{value}"]
+requires = "--ctx-checkpoints"
+min = 0
+help = "保留检查点可以复用长对话的前缀。设为 0 可节省内存，修改历史时可能需要重新处理整个提示。"
+
+[[params]]
+key = "cache_ram"
+aliases = ["-cram"]
+label = "提示缓存上限（MiB）"
+type = "int"
+args = ["--cache-ram", "{value}"]
+requires = "--cache-ram"
+min = -1
+help = "0 关闭额外的提示缓存，-1 表示不限制。"
+
+[[params]]
+key = "threads"
+aliases = ["--threads"]
+label = "CPU 线程"
+type = "int"
+args = ["-t", "{value}"]
+
+[[params]]
+key = "n_cpu_moe"
+label = "MoE 专家放 CPU 的层数"
+type = "int"
+args = ["--n-cpu-moe", "{value}"]
+requires = "--n-cpu-moe"
+
+[[params]]
+key = "draft_max"
+aliases = ["--draft-max", "--draft-n-max"]
+label = "起草长度上限"
+type = "int"
+args = ["--spec-draft-n-max", "{value}"]
+requires = "--spec-draft-n-max"
+needs_draft = true
+tune = [4, 8, 16]
+
+[[params]]
+key = "draft_min"
+aliases = ["--draft-min", "--draft-n-min"]
+label = "起草长度下限"
+type = "int"
+args = ["--spec-draft-n-min", "{value}"]
+requires = "--spec-draft-n-min"
+needs_draft = true
+
+[[params]]
+key = "mmproj"
+label = "视觉投影"
+type = "mmproj"
+args = ["--mmproj", "{value}"]
+help = "填 auto 使用模型目录中的视觉投影，也可以指定兼容的 mmproj 文件路径。"
+
+[[params]]
+key = "mmproj_cpu"
+label = "视觉投影用 CPU"
+type = "bool"
+args = ["--no-mmproj-offload"]
+requires = "--no-mmproj-offload"
+help = "长文本时如果频繁换页，可以让 CPU 处理视觉投影，给主模型留出 GPU 内存。图片处理会明显变慢。"
+
+[[params]]
+key = "metrics"
+label = "Prometheus 指标"
+type = "bool"
+args = ["--metrics"]
+requires = "--metrics"
+default = true

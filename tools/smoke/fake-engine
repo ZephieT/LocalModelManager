@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+import sys, json, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+args = sys.argv[1:]
+if "--version" in args or "--help" in args:
+    print("Smoke test engine")
+    sys.exit(0)
+if "--host" in args:
+    assert args[args.index("--host") + 1] == "127.0.0.1"
+port = int(args[args.index("--port")+1])
+model = args[0]
+print("fake engine args:", args, flush=True)
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def j(self, code, obj):
+        b = json.dumps(obj).encode(); self.send_response(code)
+        self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        if self.path == "/health": return self.j(200, {"status":"ok"})
+        if self.path == "/v1/models": return self.j(200, {"data":[{"id":"fake-upstream"}]})
+        self.j(404, {})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1/messages":
+            return self.j(200, {"type":"message","model":body["model"],"content":[{"type":"text","text":"anthropic ok"}]})
+        if self.path == "/v1/chat/completions":
+            if body.get("stream"):
+                self.send_response(200); self.send_header("Content-Type","text/event-stream"); self.end_headers()
+                # About 25 tokens a second after a short "prefill", like a small real model.
+                n = int(body.get("max_tokens") or 24)
+                # "fake_prefill": seconds to spend reading the prompt, printing progress like llama.cpp.
+                pre = float(body.get("fake_prefill") or 0.15)
+                steps = max(1, int(pre / 0.25))
+                for k in range(steps):
+                    time.sleep(pre / steps)
+                    print("slot print_timing: id  0 | task 0 | prompt processing, n_tokens = %6d, progress = %.2f, t = %.2f s" % ((k + 1) * 1000, (k + 1) / steps, (k + 1) * pre / steps), flush=True)
+                try:
+                    for i in range(n):
+                        self.wfile.write(("data: "+json.dumps({"choices":[{"delta":{"content":"tok%d "%i}}]})+"\n\n").encode()); self.wfile.flush(); time.sleep(0.04)
+                except BrokenPipeError:
+                    print("client stopped the stream", flush=True); return
+                prompt = sum(len(str(m.get("content",""))) for m in body.get("messages",[])) // 4 + 5
+                print("served %d tokens" % n, flush=True)
+                self.wfile.write(("data: "+json.dumps({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":prompt,"completion_tokens":n}})+"\n\n").encode())
+                self.wfile.write(b"data: [DONE]\n\n"); return
+            return self.j(200, {"choices":[{"message":{"role":"assistant","content":"echo model=%s temp=%s"%(body["model"],body.get("temperature"))},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4}})
+        if self.path == "/v1/responses":
+            # The Responses API stream, as Open WebUI uses it.
+            n = int(body.get("max_output_tokens") or 12)
+            if not body.get("stream"):
+                return self.j(200, {"object":"response","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":9,"output_tokens":1}})
+            self.send_response(200); self.send_header("Content-Type","text/event-stream"); self.end_headers()
+            ev = lambda d: self.wfile.write(("event: "+d["type"]+"\ndata: "+json.dumps(d)+"\n\n").encode())
+            ev({"type":"response.created","response":{"status":"in_progress"}}); time.sleep(0.15)
+            for i in range(n):
+                ev({"type":"response.output_text.delta","delta":"tok%d "%i}); self.wfile.flush(); time.sleep(0.04)
+            ev({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":9,"output_tokens":n}}}); return
+        self.j(404, {})
+ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()

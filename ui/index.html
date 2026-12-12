@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本地模型管理器</title>
+<link rel="stylesheet" href="/style.css">
+<script>
+  // Apply the saved theme before the page draws, so it doesn't flash.
+  try { const t = localStorage.getItem("theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+</script>
+</head>
+<body>
+<div class="backdrop" aria-hidden="true"><i></i><i></i><i></i></div>
+<div class="dragstrip" data-tauri-drag-region></div>
+<div class="app">
+  <aside class="sidebar glass">
+    <div class="brand" data-tauri-drag-region><img class="logo" src="/logo.png" alt="" draggable="false"><b>本地模型管理器</b></div>
+    <nav>
+      <a href="#models" data-view="models">模型</a>
+      <a href="#folders" data-view="folders">模型目录</a>
+      <a href="#connect" data-view="connect">连接客户端</a>
+      <a href="#engines" data-view="engines">推理引擎</a>
+      <a href="#system" data-view="system">本机状态</a>
+    </nav>
+    <div class="mem glass-inset">
+      <div class="mem-label"><span>系统内存</span><span id="mem-percent"></span></div>
+      <div class="bar" aria-hidden="true"><div id="mem-bar"></div></div>
+      <div id="mem-text">正在读取…</div>
+    </div>
+    <div class="theme-row">
+      <div class="seg glass-inset" id="theme" role="radiogroup" aria-label="外观">
+        <button type="button" data-theme="light">明</button>
+        <button type="button" data-theme="dark">暗</button>
+        <button type="button" data-theme="system">跟随系统</button>
+      </div>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar" data-tauri-drag-region>
+      <h1 id="title" data-tauri-drag-region>模型</h1>
+      <div class="actions">
+        <input id="search" class="glass-input" placeholder="搜索模型" autocomplete="off">
+        <button id="add-engine" class="btn primary hidden">添加引擎</button>
+        <button id="rescan" class="btn">重新检测</button>
+      </div>
+    </header>
+
+    <section id="view-models" class="view">
+      <div id="sys-warn" class="glass card warnbox hidden"></div>
+      <div id="models" class="grid"></div>
+      <div id="models-empty" class="hidden"></div>
+    </section>
+
+    <section id="view-folders" class="view hidden">
+      <div class="glass card folder-card">
+        <h3>添加模型目录</h3>
+        <form id="folder-form">
+          <input class="glass-input" id="folder-path" placeholder="输入完整路径，例如 ~/模型" aria-label="模型目录路径" autocomplete="off" required>
+          <button class="btn hidden" type="button" id="folder-pick">选择文件夹…</button>
+          <button class="btn primary" type="submit">添加并扫描</button>
+        </form>
+        <p id="folder-feedback" role="status">扫描 GGUF 文件和 MLX 模型文件夹，模型保留在原位置。</p>
+      </div>
+      <div id="folder-list"></div>
+      <details class="glass card folder-card" id="auto-folders">
+        <summary>自动检测的位置</summary>
+        <div id="folder-defaults"></div>
+      </details>
+    </section>
+
+    <section id="view-connect" class="view hidden">
+      <div class="cards" id="connect"></div>
+    </section>
+
+    <section id="view-engines" class="view hidden">
+      <div id="engines" class="list"></div>
+      <h3>外部服务</h3>
+      <div id="remotes" class="list"></div>
+    </section>
+
+    <section id="view-system" class="view hidden">
+      <div class="cards" id="system"></div>
+    </section>
+  </main>
+</div>
+
+<div id="drawer" class="drawer hidden">
+  <div class="drawer-panel glass" id="drawer-panel">
+    <header><h2 id="d-title"></h2><button class="btn ghost" id="d-close">关闭</button></header>
+    <div class="tabs"><button data-tab="monitor">监控</button><button data-tab="params" class="on">调参</button><button data-tab="tune">自动调参</button><button data-tab="logs">日志</button></div>
+    <div id="d-body"></div>
+  </div>
+</div>
+<div id="wizard" class="modal hidden"><div class="glass modal-box" id="wizard-box" role="dialog" aria-modal="true"></div></div>
+<div id="toast" class="toast hidden"></div>
+<div id="ask" class="ask hidden"><div class="glass card ask-box"><p id="ask-text"></p><div id="ask-buttons" class="row"></div></div></div>
+<script src="/app.js"></script>
+</body>
+</html>

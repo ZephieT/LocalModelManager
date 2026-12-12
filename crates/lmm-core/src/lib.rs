@@ -1,0 +1,86 @@
+//! Core of Local Model Manager: model and engine detection, process management,
+//! the unified gateway and the management API.
+
+mod clients;
+pub mod config;
+pub mod detect;
+pub mod engine;
+pub mod manager;
+pub mod monitor;
+mod open_webui;
+mod opencode;
+pub mod orphans;
+pub mod process;
+pub mod server;
+mod sharing;
+pub mod tune;
+pub mod wizard;
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+
+pub use manager::Manager;
+
+/// Starts the manager, scans the machine and serves the gateway until `shutdown`
+/// resolves. Unloads every managed model before returning.
+pub async fn run(shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> Result<()> {
+    let mgr = Manager::new(config::config_dir()).await?;
+    serve(mgr, shutdown).await
+}
+
+pub async fn serve(mgr: Arc<Manager>, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> Result<()> {
+    let listener = bind(&mgr).await?;
+    serve_on(listener, mgr, shutdown).await
+}
+
+/// The shell can reuse a daemon from this release with the same config.
+pub async fn compatible_gateway(mgr: &Manager) -> bool {
+    let port = mgr.config.read().await.gateway_port;
+    let url = format!("http://127.0.0.1:{port}/lmm/status");
+    let Ok(response) = mgr.http.get(&url).timeout(std::time::Duration::from_secs(2)).send().await else {
+        return false;
+    };
+    if response.url().as_str() != url || !response.status().is_success() {
+        return false;
+    }
+    let Ok(status) = response.json::<serde_json::Value>().await else {
+        return false;
+    };
+    status["version"] == env!("CARGO_PKG_VERSION") && status["config_dir"].as_str() == mgr.config_dir.to_str()
+}
+
+/// Opens the gateway's listening socket.
+pub async fn bind(mgr: &Manager) -> Result<tokio::net::TcpListener> {
+    let bind = "127.0.0.1";
+    let port = mgr.config.read().await.gateway_port;
+    tokio::net::TcpListener::bind((bind, port)).await.with_context(|| format!("cannot listen on {bind}:{port}; is another copy running?"))
+}
+
+pub async fn serve_on(
+    listener: tokio::net::TcpListener,
+    mgr: Arc<Manager>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let addr = listener.local_addr()?;
+    anyhow::ensure!(addr.ip().is_loopback(), "management listener must use loopback");
+    mgr.config.write().await.gateway_port = addr.port();
+    let (bind, port) = (addr.ip(), addr.port());
+    tracing::info!("gateway on http://{bind}:{port}  (OpenAI: /v1, Ollama: /api, UI: /)");
+    tokio::spawn(manager::Manager::idle_sweeper(mgr.clone()));
+    tokio::spawn(monitor::sampler(mgr.clone()));
+    tokio::spawn(manager::Manager::stray_watch(mgr.clone()));
+    tokio::spawn(clients::watch(mgr.clone()));
+    let lan = tokio::spawn(sharing::watch(mgr.clone()));
+    let app = server::router(mgr.clone());
+    let mgr_for_shutdown = mgr.clone();
+    let stop = async move {
+        shutdown.await;
+        lan.abort();
+        mgr_for_shutdown.sharing.lock().await.shutdown();
+    };
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(stop).await?;
+    tracing::info!("stopping models");
+    mgr.unload_all().await;
+    Ok(())
+}

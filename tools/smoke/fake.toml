@@ -1,0 +1,20 @@
+id = "fake"
+name = "Fake engine"
+executable = "fake-engine"
+platforms = ["linux", "macos", "windows"]
+formats = ["gguf"]
+priority = 50
+health_path = "/health"
+api = ["openai", "anthropic"]
+maps_model_file = true
+no_mmap_flags = ["--no-mmap"]
+args = ["{model_path}", "--port", "{port}"]
+
+[[params]]
+key = "ctx_size"
+label = "Context"
+type = "int"
+args = ["-c", "{value}"]
+default = 4096
+tune = [1024, 2048, 8192]
+tune_role = "context"

@@ -1,0 +1,160 @@
+# 架构
+
+本文给接手开发的人（或 Claude Code 会话）一张地图：每块代码负责什么、请求怎么走、改某个功能该去哪里。
+
+## 总体
+
+```
+ Open WebUI / OpenCode / 脚本
+                │  OpenAI · Anthropic · Ollama 接口
+                ▼
+ ┌──────────── lmm-core（一个进程）────────────┐
+ │ server.rs   网关 + /lmm 管理接口 + 内置界面 │
+ │ manager.rs  模型目录、运行实例、加载/卸载    │
+ │ engine.rs   引擎描述文件、拼命令、导入参数   │
+ │ process.rs  启动/健康检查/停止引擎进程       │
+ │ tune.rs     测速和自动调参                   │
+ │ detect/     硬件、模型文件、已运行的服务     │
+ └───────────────┬──────────────────────────────┘
+                 │ 每个模型一个子进程，端口从 backend_port_start 起分配
+                 ▼
+     llama-server / splash / 其他引擎（127.0.0.1:181xx）
+```
+
+- 外壳有两个，核心相同：
+  - `crates/modeld`：无界面后台程序，`lmm_core::run()`，用浏览器打开 `http://127.0.0.1:11500/`
+  - `app/src-tauri`：Tauri 2 桌面程序。启动时在进程内跑同一个核心；端口被占用时只复用版本及配置目录匹配的 modeld。窗口加载的是 `http://127.0.0.1:{port}/?shell=tauri`，所以界面只有一份（`ui/`）
+- 界面是纯 HTML/CSS/JS，没有构建步骤，用 `include_str!` / `include_bytes!` 编进二进制
+
+## 模型目录
+
+`detect/models.rs` 在一次遍历中生成目录报告和模型列表。按扫描顺序对文件去重，主模型和草稿分开计数。界面新增的目录排在已有扫描来源之后。管理器缓存最近一次结果，打开“模型目录”时直接读取。
+
+界面的目录增删和暂停设置分别保存在 `settings.json` 的 `folders.added` 和 `folders.paused` 中，保留原始 `config.toml`。变更与其他设置写入共用 `settings_lock`。先在阻塞线程扫描候选目录，再持有 `load_lock` 检查已加载模型的 ID 和路径。保存成功后才替换列表、重新关联外部服务，通知已开启同步的本机客户端。内置引擎单独设置程序路径只更新 `engine_paths`，不会生成覆盖内置引擎的用户描述文件。
+
+## 一次加载的流程
+
+1. 界面调用 `POST /lmm/models/{id}/load`（`server.rs` → `Manager::load`）
+2. `Manager::effective_params`：保存的参数（`profiles.json`）+ 这次请求的覆盖值
+3. `Manager::plan_launch`：选引擎、配草稿模型（`resolve_draft`）、按引擎描述文件拼出命令（`engine::build_launch`），估算内存
+4. 在加载锁内检查待卸载实例、参数和内存预算。忙时返回 409 `model_busy`，超过预算返回 409 `not_enough_memory`。预检通过后才停止待替换实例。
+5. `process.rs` 启动子进程，轮询 `health_path`；日志里出现 `fatal_logs` 时标为失败并停止进程（行首是 warning 的不算）
+6. 就绪后，网关按请求里的 `model` 字段转发到对应端口（`Manager::instance_for`；`auto_load = true` 时会自动加载）
+
+网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。远程加载、切换及其状态变化不发出客户端配置同步通知。
+
+## 参数的三种来源
+
+调参页“当前参数”卡片显示的值来自：
+
+| 来源 | 代码 | 何时用 |
+| --- | --- | --- |
+| 运行中 | `server.rs` `running_view`：解析实例进程的命令行 | 模型状态是 Ready 或 Loading |
+| 已保存 / 启动脚本 / 自动 | `effective_view`：`plan_launch` 拼出的命令再解析回来 | 没在运行时。优先级：保存的值 > 记住的启动脚本（`Manager::script_values`，每次加载重新读）> 自动值。脚本里表单没有的参数（额外参数）和草稿模型也会带上，除非保存的设置里有自己的 |
+| 导入 | `POST /lmm/models/{id}/import` → `engine::import_command` | 用户从脚本、粘贴文本或进程导入；只填表单，不保存 |
+
+`engine::params_from_args` 是 `build_launch` 的反函数，靠引擎描述文件里的 `args`、`aliases`、`import_ignore` 识别参数。`split_shell` 是一个够用的 shell 解析器：变量、`${N:-默认}`、`$(dirname "$0")`、`. 配置文件`、续行。读不出的变量进 `unresolved`，不会当成值。
+
+## 实时监控
+
+`monitor.rs`：每个实例有一个 `Monitor`。网关转发时（`server.rs` 的 `forward`、`ollama_chat`）用 `Tracker` 记一次请求：
+首字时间、token 数（优先用引擎回报的 `usage` 和 llama.cpp 的 `timings`，没有就按流式片段数估）、生成和读提示速度、
+出错、客户端中途断开。中途断开时引擎不报输入 token，就按请求文字长度估一个（`approx_prompt`；英文约 4 个字符一个 token，中文等约每字 0.6 个）。
+`sampler` 每 2 秒用 sysinfo 量一次引擎进程及其子进程的内存和 CPU。内存是进程实际占着的物理内存：macOS 上取
+`phys_footprint` 和常驻内存中较大的一个，Linux 上是常驻内存。两者之差（Linux 上是 `RssFile`）记为 `mapped_bytes`：
+llama.cpp 默认把模型文件映射进内存，这部分是真占着内存的，但活动监视器把它算在“已缓存文件”里，不算在进程的“内存”列，
+所以那一列会比本程序显示的少这么多。引擎描述文件写了 `maps_model_file = true`（llama.cpp）时，还会用 mincore(2)
+直接问系统模型文件（含分片和草稿）有多少页在内存里，比进程常驻内存多就用它：Apple Silicon 上 GPU 直接读映射的文件，
+这些页有时不算进进程的常驻内存，刚加载时会显示得很小。侧栏内存条的悬停提示保留了模型占用、估算值、映射部分和预算。
+
+窗口可见时，侧栏每秒从 `/lmm/memory` 读取整机已用物理内存和总量。macOS 通过 `host_statistics64` 统计匿名页减去可清除页，
+再加上固定页和压缩器实际占用的页。其他平台读取 `sysinfo` 的 `used_memory()`。模型文件缓存不额外叠加到整机读数上。
+
+请求统计认得 OpenAI Chat Completions、Responses API（Open WebUI 用的 `/v1/responses`：`response.*.delta` 事件和
+`response.completed` 里的 `usage`）、Anthropic Messages、Ollama 和 llama.cpp 的 `timings`。引擎回报的 `usage` 优先于
+`timings`（`prompt_n` 不含缓存命中的部分）。
+
+引擎报告的上下文长度先问 llama.cpp 的 `/props`，没有再从 `/v1/models` 里找（`server.rs` 的 `context_from_model_list`，
+不认 `n_ctx_train` 这类模型上限字段）。
+
+进行中的请求（`Monitor::live`）：`Tracker` 开始时登记，结束时移除，流式片段到达时更新 token 数和时间，
+所以长请求在结束前就能看到生成速度。读提示的进度从开始后新增的引擎日志里找 llama.cpp 的
+`prompt processing ... progress = ` 行（`prompt_progress`）。日志不分请求，所以只给最早的那个请求。
+
+换页风险提示 `model_paged_out` 只用于驻留峰值达到 1 GiB 的映射文件。驻留量不足峰值的六成时直接提示。
+文件页也可能刚被换出就被读回，因此还有第二个判断条件。流式请求首字后已过 5 秒，最近速度不超过 1 tok/s，
+引擎进程在生成阶段连续两个采样间隔各读盘至少 512 MiB/s。这条提示在请求结束或读盘恢复后消失。
+读盘量来自引擎进程的累计计数，无法逐页归因。采样失败不会把模型驻留量当成零。
+
+## 内存估算
+
+`engine::build_launch` 对主模型、实际选用的草稿与视觉投影、KV 缓存求和，预留 8% 运行开销。
+自动上下文另留 1 GiB。设置进程内存上限后，占用估算按上限计算，启动所需预算至少为未封顶估算的一半。预览、加载和自动调参都通过 `LaunchSpec::required_bytes` 判断。
+Apple 芯片上，系统报告内存压力警告或严重压力时，可用内存加受管理进程可回收的非映射内存，再扣除 1 GiB，作为临时预算上限。单模型模式在警告级别切换时，原模型会先退出，沿用配置预算。严重压力下切换仍受限。客户端公布的容量不随压力读数来回变化。
+系统可以回收缓存，预估也无法覆盖所有计算缓冲区的峰值。
+
+GGUF 同时给出每层的 KV 头数和滑动窗口标记时，按层分组求和，分别使用全局层和窗口层的 K/V 维度。
+窗口缓存还要容纳物理批次。单槽、1,024 窗口、1,152 物理批次时，实测分配 2,304 个窗口位置。
+具体对齐、缓存和临时缓冲区大小取决于引擎版本。
+
+## 引擎不会比管理器活得久
+
+`orphans.rs`。管理器（app 或 modeld）意外结束时，引擎不能留下来占着内存：
+
+1. **跟着管理器一起退出**：macOS 和 Linux 上，每个引擎启动时另外起一个很小的 shell 监视进程（`WATCHER_SCRIPT`，
+   自己一个进程组，忽略 Ctrl+C 和挂断），每秒看一次管理器还在不在；不在了就对引擎的进程组发 Ctrl+C，10 秒后强制结束，
+   引擎结束时它自己也退出。所以 `kill -9`、崩溃也不会留下引擎。Windows 上所有引擎放进一个设了
+   `KILL_ON_JOB_CLOSE` 的作业对象，管理器一退出系统就关掉它、结束里面的进程
+2. **记录**：配置目录里的 `running.json` 记下当前运行的引擎（pid、启动时间、程序、端口）和管理器自己的 pid、启动时间，
+   每次加载、卸载后更新，正常退出时删除。新的管理器启动时（`Manager::new`，在扫描之前）对每条记录：
+   写它的管理器还在运行就不动；否则 pid 还在、启动时间对得上（防止 pid 被别的进程重用）、程序对得上的，就停掉。
+   停了的显示 10 分钟 `stale_engines_stopped`
+3. **提示**：每 10 秒找一次是已安装引擎的程序、父进程已经不在、又不是本程序在管的进程，报 `stray_engine`，带内存。
+   界面上有“停止它”按钮，按了才停，停之前服务端会再确认一次。用 python 之类共用解释器的引擎（splash）要命令行里
+   有它的启动脚本才算
+
+app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸载模型；卸载是同时进行的（每个最多 15 秒），
+退出前最多等 30 秒。app 的日志另外写到配置目录的 `logs/app.log`（超过 5 MB 时把旧的改名为 `app.log.1`），
+包括启动、退出原因和崩溃信息，程序意外重启后可以在这里查原因。
+
+## 改什么去哪里
+
+| 想做的事 | 改哪里 |
+| --- | --- |
+| 支持新的推理引擎 | 只写 `engines/*.toml`（格式见 [ENGINES.md](ENGINES.md)），通常不用改 Rust |
+| 新参数、默认值、自动规则 | 对应引擎的 TOML：`[[params]]`、`auto`、`memory_limit` |
+| 新的客户端接口 | `server.rs` 的 `gateway` 路由 |
+| 管理接口 | `server.rs` 的 `/lmm` 路由，同时更新 [API.md](API.md) |
+| 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
+| 内存估算 | `engine::kv_cache_bytes`、`engine::estimate_bytes`、引擎 TOML 的 `memory_limit` |
+| 自动调参 | `tune.rs` |
+| 界面 | `ui/index.html`、`ui/app.js`、`ui/style.css` |
+| 窗口、托盘、毛玻璃、权限 | `app/src-tauri/src/lib.rs`、`tauri.conf.json`、`capabilities/main.json` |
+| 图标 | `app/src-tauri/icons/make_icon.py` 生成全部尺寸；`ui/logo.png` 是侧栏用的小图 |
+
+## 配置和数据文件
+
+都在配置目录（macOS `~/Library/Application Support/local-model-manager/`，可用 `LMM_CONFIG_DIR` 改）：
+
+| 文件 | 内容 | 谁写 |
+| --- | --- | --- |
+| `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
+| `settings.json` | 界面里改的设置：允许多模型、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
+| `compaction.json` | 按网关模型 ID 保存客户端压缩阈值，独立于引擎加载参数 | app，在连接页保存时 |
+| `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 另存上次生成的服务商配置，Open WebUI 记录上次同步的阈值，用于识别手动修改。两份记录均不含密钥 | app，关闭对应开关时移除 |
+| `profiles.json` | 每个模型保存的参数和调参结果 | app，用户点“保存”时 |
+| `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
+| `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径 | 本机确认后保存 |
+| `sharing.key` | 独立 256 位共享密钥，Unix 文件权限 0600 | 首次启用或重新生成 |
+| `running.json` | 当前运行的引擎，用来在意外退出后清理（见上文） | 管理器自己，正常退出时删除 |
+| `logs/app.log` | app 的日志 | app |
+
+## 安全
+
+- 本机路由仅在 `127.0.0.1` 注册，`api_key` 仅控制本机推理。旧版 `bind` 只用于提示迁移。
+- `sharing.rs` 每五秒核对私有 IPv4 接口。各地址使用单独的推理路由和共享密钥，复用同一管理器。请求按实际连接来源做检查。模型文件和内置引擎身份必须与授权记录一致。
+- 设置写入、模型参数写入和客户端同步分别串行化。已验证的旧 JSON 保存为 `.json.bak`，新内容通过同目录临时文件原子替换。损坏的配置须在本机修复，原件保存在带唯一后缀的 `.json.damaged-…` 文件中。
+- `/lmm` 管理接口拒绝跨源请求，写操作要求 `Content-Type: application/json`，防止网页偷偷加载模型
+- Tauri 权限只开放给 `127.0.0.1` / `localhost` 上的页面，只有拖动窗口、最大化、设置主题、打开文件选择框几项
+- 向导的“试启动”会运行用户填的程序，所以和其他写操作一样只接受本程序页面发来的 JSON 请求；测试进程用完就停
+- 外部服务的 API 密钥明文存在 settings.json 里，只在这台电脑上
