@@ -214,11 +214,11 @@ mod tests {
     #[test]
     fn warnings_quoting_a_fatal_phrase_are_not_fatal() {
         let logs = LogBuffer::default();
-        logs.push("Ready · serving local/qwen on port 8000".into());
-        logs.push("Warning · The decode pipelines of 4 lanes were not created at the start: not enough free memory to start (1978 MiB reclaimable, 2048 MiB protected for macOS)".into());
+        logs.push("Ready \u{00b7} serving local/qwen on port 8000".into());
+        logs.push("Warning \u{00b7} The decode pipelines of 4 lanes were not created at the start: not enough free memory to start (1978 MiB reclaimable, 2048 MiB protected for macOS)".into());
         let pats = vec!["not enough free memory to start".to_string()];
         assert_eq!(find_fatal(&logs, &pats, 0).0, None);
-        logs.push("Error · not enough free memory to start the model".into());
+        logs.push("Error \u{00b7} not enough free memory to start the model".into());
         assert!(find_fatal(&logs, &pats, 0).0.is_some());
     }
 }

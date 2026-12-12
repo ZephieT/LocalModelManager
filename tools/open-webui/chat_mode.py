@@ -29,7 +29,7 @@ def public_controls(controls):
             continue
         control = controls[key]
         for option, item in control["options"].items():
-            item["label"] = item["label"].removesuffix(f" · {option}")
+            item["label"] = item["label"].removesuffix(f" \N{MIDDLE DOT} {option}")
         if control.get("display") != "slider":
             default = control["options"].get(control.pop("default", None))
             if default:

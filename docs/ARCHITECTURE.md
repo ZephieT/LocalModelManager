@@ -6,17 +6,20 @@
 
 ```
  Open WebUI / OpenCode / 脚本
-                │  OpenAI · Anthropic · Ollama 接口
+                │  OpenAI、Anthropic、Ollama 接口
                 ▼
- ┌──────────── lmm-core（一个进程）────────────┐
- │ server.rs   网关 + /lmm 管理接口 + 内置界面 │
+ ┌──────────── lmm-core（一个进程）─────────────┐
+ │ server.rs   网关 + /lmm 管理接口 + 内置界面  │
  │ manager.rs  模型目录、运行实例、加载/卸载    │
+ │ sharing.rs  家庭共享授权和局域网监听         │
+ │ remote.rs   接收端外部服务目录和自动刷新     │
+ │ clients.rs  模型能力和本机客户端同步         │
  │ engine.rs   引擎描述文件、拼命令、导入参数   │
  │ process.rs  启动/健康检查/停止引擎进程       │
  │ tune.rs     测速和自动调参                   │
  │ detect/     硬件、模型文件、已运行的服务     │
  └───────────────┬──────────────────────────────┘
-                 │ 每个模型一个子进程，端口从 backend_port_start 起分配
+                 │ 本地模型按实例启动子进程，外部模型转发到已配置的服务
                  ▼
      llama-server / splash / 其他引擎（127.0.0.1:181xx）
 ```
@@ -32,6 +35,16 @@
 
 界面的目录增删和暂停设置分别保存在 `settings.json` 的 `folders.added` 和 `folders.paused` 中，保留原始 `config.toml`。变更与其他设置写入共用 `settings_lock`。先在阻塞线程扫描候选目录，再持有 `load_lock` 检查已加载模型的 ID 和路径。保存成功后才替换列表、重新关联外部服务，通知已开启同步的本机客户端。内置引擎单独设置程序路径只更新 `engine_paths`，不会生成覆盖内置引擎的用户描述文件。
 
+## 远程客户端
+
+`clients.rs` 从当前实例或启动计划生成 `ClientModel`，`reasoning.rs` 按 GGUF 模板和引擎参数识别选项。`sharing.rs` 只保存用户授权的模型和引擎身份。发现时重新检查授权，按请求时的实际容量和参数返回能力。`server.rs` 在同一套数据上提供 OpenAI、LiteLLM 和 Ollama 兼容查询。局域网聊天请求在加载锁内校验所选模型的推理选项，网关只重建已识别的参数。
+
+`server.rs` 在 `lan_router` 中将同一个路由挂到 `/variants/v1` 和 `/opencode/v1`。前者供只有模型选择器的 Chat Completions 客户端使用，后者供 OpenCode 内置 LiteLLM 直连。OpenCode 2.5.1 的[发现逻辑](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/litellm.ts)只识别一个上下文窗口和推理布尔值。`variant_catalog` 将压缩建议换算为输入窗口，把每个可选档位列为 `模型ID:档位`。`variant_chat` 将后缀还原为待校验的 `reasoning_effort`，沿用 `checked_instance_for` 的授权和参数校验。档位不进入模型注册表、实例表或普通模型目录。
+
+可选的 `tools/opencode/lmm-remote.js` 随应用编译，由本机管理接口导出。插件只使用 OpenCode 中当前连接的地址和凭据，定时读取共享端的 `/v1/model/info`，在目录变化时重载服务商。配置文件、凭据和其他服务商都由 OpenCode 管理。
+
+接收端运行管理器时，`remote.rs` 只对已识别的管理器定时刷新 `/v1/models`。通过界面添加连接时，管理器把 `lmm_catalog` 标记保存在 `settings.json`。即使接收端启动时共享端离线，接收端也会继续重试。保存或删除连接后，旧请求不能覆盖新设置。目录更新复用未变化的外部实例，并通知已开启同步的客户端。接收端根据枚举值生成本地请求参数，忽略远端提供的任意请求体和程序配置。外部实例无法再次共享。
+
 ## 一次加载的流程
 
 1. 界面调用 `POST /lmm/models/{id}/load`（`server.rs` → `Manager::load`）
@@ -41,7 +54,7 @@
 5. `process.rs` 启动子进程，轮询 `health_path`；日志里出现 `fatal_logs` 时标为失败并停止进程（行首是 warning 的不算）
 6. 就绪后，网关按请求里的 `model` 字段转发到对应端口（`Manager::instance_for`；`auto_load = true` 时会自动加载）
 
-网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。远程加载、切换及其状态变化不发出客户端配置同步通知。
+网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
 
 ## 参数的三种来源
 
@@ -66,6 +79,10 @@ llama.cpp 默认把模型文件映射进内存，这部分是真占着内存的�
 所以那一列会比本程序显示的少这么多。引擎描述文件写了 `maps_model_file = true`（llama.cpp）时，还会用 mincore(2)
 直接问系统模型文件（含分片和草稿）有多少页在内存里，比进程常驻内存多就用它：Apple Silicon 上 GPU 直接读映射的文件，
 这些页有时不算进进程的常驻内存，刚加载时会显示得很小。侧栏内存条的悬停提示保留了模型占用、估算值、映射部分和预算。
+
+Windows 上，`monitor/vram.rs` 每轮采样用 PDH 读取一次 `\GPU Process Memory(*)\Dedicated Usage`。
+先按 PID 合并多张显卡的计数，再按内存采样使用的进程树汇总。计数器缺失时保留空值，图表在缺口处断开。
+显存数据只用于监控，不影响加载预算。Apple 芯片的 Mac 沿用统一内存的统计方式。
 
 窗口可见时，侧栏每秒从 `/lmm/memory` 读取整机已用物理内存和总量。macOS 通过 `host_statistics64` 统计匿名页减去可清除页，
 再加上固定页和压缩器实际占用的页。其他平台读取 `sysinfo` 的 `used_memory()`。模型文件缓存不额外叠加到整机读数上。
@@ -123,6 +140,9 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | --- | --- |
 | 支持新的推理引擎 | 只写 `engines/*.toml`（格式见 [ENGINES.md](ENGINES.md)），通常不用改 Rust |
 | 新参数、默认值、自动规则 | 对应引擎的 TOML：`[[params]]`、`auto`、`memory_limit` |
+| 共享模型能力与推理参数 | `clients.rs`、`reasoning.rs`、`sharing.rs`、`server.rs` |
+| 接收端目录刷新和客户端配置 | `remote.rs`、`manager.rs`、`opencode.rs`、`open_webui.rs` |
+| OpenCode 直连插件 | [插件源码](../tools/opencode/lmm-remote.js) 和 [客户端联调](../tools/smoke/opencode_remote.py) |
 | 新的客户端接口 | `server.rs` 的 `gateway` 路由 |
 | 管理接口 | `server.rs` 的 `/lmm` 路由，同时更新 [API.md](API.md) |
 | 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
@@ -134,18 +154,18 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 
 ## 配置和数据文件
 
-都在配置目录（macOS `~/Library/Application Support/local-model-manager/`，可用 `LMM_CONFIG_DIR` 改）：
+下表列出管理器的本机文件。各平台的默认路径见[配置文件](../README.md#配置文件)，可用 `LMM_CONFIG_DIR` 指定其他目录。
 
 | 文件 | 内容 | 谁写 |
 | --- | --- | --- |
 | `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
 | `settings.json` | 界面里改的设置：允许多模型、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
 | `compaction.json` | 按网关模型 ID 保存客户端压缩阈值，独立于引擎加载参数 | app，在连接页保存时 |
-| `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 另存上次生成的服务商配置，Open WebUI 记录上次同步的阈值，用于识别手动修改。两份记录均不含密钥 | app，关闭对应开关时移除 |
+| `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
 | `profiles.json` | 每个模型保存的参数和调参结果 | app，用户点“保存”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
 | `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径 | 本机确认后保存 |
-| `sharing.key` | 独立 256 位共享密钥，Unix 文件权限 0600 | 首次启用或重新生成 |
+| `sharing.key` | 共享端的独立 256 位密钥。Unix 文件权限为 0600，Windows 使用当前用户的 DPAPI 保护 | 首次启用或重新生成 |
 | `running.json` | 当前运行的引擎，用来在意外退出后清理（见上文） | 管理器自己，正常退出时删除 |
 | `logs/app.log` | app 的日志 | app |
 
@@ -157,4 +177,4 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 - `/lmm` 管理接口拒绝跨源请求，写操作要求 `Content-Type: application/json`，防止网页偷偷加载模型
 - Tauri 权限只开放给 `127.0.0.1` / `localhost` 上的页面，只有拖动窗口、最大化、设置主题、打开文件选择框几项
 - 向导的“试启动”会运行用户填的程序，所以和其他写操作一样只接受本程序页面发来的 JSON 请求；测试进程用完就停
-- 外部服务的 API 密钥明文存在 settings.json 里，只在这台电脑上
+- 通过界面添加外部服务时，接收端将密钥明文保存在 `settings.json`。使用 OpenCode 直连插件时，凭据由 OpenCode 保存。导出的插件不包含用户凭据。

@@ -10,11 +10,14 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::config::{self, AppConfig, LoadParams, ModelProfile, Profiles};
+use crate::clients::ClientModel;
+use crate::config::{self, AppConfig, LoadParams, ModelProfile, Profiles, RemoteServer};
 use crate::detect::models::FolderReport;
+use crate::detect::running::probe_ports;
 use crate::detect::{self, CatalogEntry, Hardware, ModelFormat, RunningServer};
 use crate::engine::{self, EngineStatus, InstalledEngine, LaunchSpec};
 use crate::process::{self, LogBuffer, ProcHandle};
+use crate::remote::Catalog;
 use crate::sharing::{SharedModel, Sharing};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -35,6 +38,7 @@ pub struct Instance {
     /// APIs the upstream serves natively ("openai", "anthropic").
     pub api: Vec<String>,
     pub managed: bool,
+    pub(crate) client_model: Option<ClientModel>,
     pub(crate) shared_model: Option<SharedModel>,
     remote_load: bool,
     in_use: AtomicU64,
@@ -288,9 +292,11 @@ pub struct Manager {
     pub hardware: Hardware,
     pub engines: RwLock<Vec<InstalledEngine>>,
     pub engine_status: RwLock<Vec<EngineStatus>>,
+    pub(crate) discovered: RwLock<Vec<detect::programs::Discovery>>,
     pub catalog: RwLock<Vec<CatalogEntry>>,
     pub(crate) folders: RwLock<Vec<FolderReport>>,
     pub running_found: RwLock<Vec<RunningServer>>,
+    pub(crate) remotes: RwLock<HashMap<String, Catalog>>,
     pub profiles: RwLock<Profiles>,
     pub instances: RwLock<HashMap<String, Arc<Instance>>>,
     pub jobs: RwLock<HashMap<String, Job>>,
@@ -332,9 +338,11 @@ impl Manager {
             config_dir,
             engines: RwLock::new(vec![]),
             engine_status: RwLock::new(vec![]),
+            discovered: RwLock::new(vec![]),
             catalog: RwLock::new(vec![]),
             folders: RwLock::new(vec![]),
             running_found: RwLock::new(vec![]),
+            remotes: RwLock::new(HashMap::new()),
             profiles: RwLock::new(profiles),
             instances: RwLock::new(HashMap::new()),
             jobs: RwLock::new(HashMap::new()),
@@ -385,13 +393,25 @@ impl Manager {
     pub async fn rescan(&self) {
         let cfg = self.config.read().await.clone();
         let (installed, status) = engine::detect_engines(&cfg, &self.config_dir).await;
+        let discovery = tokio::task::spawn_blocking(detect::programs::discover);
         let Ok((catalog, folders)) = Self::scan_catalog(&cfg, &installed).await else {
             tracing::warn!("Model directory scan failed; keeping the previous catalog");
             return;
         };
         let mut skip: Vec<u16> = vec![cfg.gateway_port];
         skip.extend(self.instances.read().await.values().filter_map(|i| i.port));
-        let found = detect::probe_running(&cfg.probe_ports, &skip).await;
+        let (found, probes) = probe_ports(&cfg.probe_ports, &skip).await;
+        let mut discovered = discovery.await.unwrap_or_else(|err| {
+            tracing::warn!("Optional engine discovery failed: {err}");
+            Vec::new()
+        });
+        discovered.retain(|p| !status.iter().any(|e| e.id == p.id || e.path.as_ref() == Some(&p.path)));
+        for program in &mut discovered {
+            if let Some(status) = program.base_url.as_ref().and_then(|url| probes.get(url)) {
+                program.service_status = Some(*status);
+            }
+        }
+        *self.discovered.write().await = discovered;
         *self.engines.write().await = installed;
         *self.engine_status.write().await = status;
         *self.catalog.write().await = catalog;
@@ -403,31 +423,61 @@ impl Manager {
 
     /// Registers models of servers we didn't start, so the gateway can forward to them.
     pub(crate) async fn attach_external(&self, cfg: &AppConfig, found: &[RunningServer]) {
-        let mut sources: Vec<(String, String, Option<String>, Vec<String>)> =
-            found.iter().map(|s| (s.kind.clone(), s.base_url.clone(), None, s.models.clone())).collect();
-        for r in &cfg.remote_servers {
-            let models = list_remote_models(&self.http, &r.base_url, r.api_key.as_deref()).await;
-            sources.push((r.name.clone(), r.base_url.trim_end_matches('/').to_string(), r.api_key.clone(), models));
+        let mut remotes = HashMap::new();
+        for server in &cfg.remote_servers {
+            let known = self.remotes.read().await.get(&server.name).is_some_and(|c| c.manager);
+            remotes.insert(server.name.clone(), Catalog::fetch(self, server, known).await);
         }
-        let catalog_ids: Vec<String> = self.catalog.read().await.iter().map(|e| e.id.clone()).collect();
+        self.register_external(&cfg.remote_servers, found, &remotes).await;
+        *self.remotes.write().await = remotes;
+    }
+
+    pub(crate) async fn register_external(&self, servers: &[RemoteServer], found: &[RunningServer], remotes: &HashMap<String, Catalog>) {
+        let detected = found.iter().filter(|s| !servers.iter().any(|r| r.base_url.trim_end_matches('/') == s.base_url)).map(|s| {
+            let models = s.models.iter().map(|id| (id.clone(), None)).collect::<Vec<_>>();
+            (&s.kind, s.base_url.as_str(), None, models)
+        });
+        let configured = servers.iter().filter_map(|r| {
+            let models = remotes.get(&r.name)?.models.clone();
+            Some((&r.name, r.base_url.trim_end_matches('/'), r.api_key.clone(), models))
+        });
+        let mut used: std::collections::HashSet<_> = self.catalog.read().await.iter().map(|e| e.id.clone()).collect();
         let mut inst = self.instances.write().await;
-        inst.retain(|_, i| i.managed);
-        for (kind, base, key, models) in sources {
-            for m in models {
+        let mut external = std::collections::HashSet::new();
+        for (kind, base, key, models) in detected.chain(configured) {
+            for (m, remote_model) in models {
                 let mut id = detect::models::slugify(&m);
-                if catalog_ids.contains(&id) || inst.contains_key(&id) {
-                    id = format!("{id}@{}", detect::models::slugify(&kind));
+                if !used.insert(id.clone()) {
+                    id = format!("{id}@{}", detect::models::slugify(kind));
+                    if !used.insert(id.clone()) {
+                        continue;
+                    }
                 }
+                external.insert(id.clone());
+                let engine_id = format!("external:{kind}");
+                if let Some(existing) = inst.get(&id) {
+                    if existing.managed
+                        || (existing.base_url == base
+                            && existing.api_key == key
+                            && existing.engine_id == engine_id
+                            && existing.client_model == remote_model
+                            && *existing.upstream_model.read().await == m)
+                    {
+                        continue;
+                    }
+                }
+                let context = remote_model.as_ref().and_then(|info| info.context);
                 inst.insert(
                     id.clone(),
                     Arc::new(Instance {
                         model_id: id,
-                        engine_id: format!("external:{kind}"),
+                        engine_id,
                         port: None,
-                        base_url: base.clone(),
+                        base_url: base.to_owned(),
                         api_key: key.clone(),
                         api: vec!["openai".into()],
                         managed: false,
+                        client_model: remote_model,
                         in_use: AtomicU64::new(0),
                         shared_model: None,
                         remote_load: false,
@@ -443,7 +493,7 @@ impl Manager {
                         last_used: AtomicU64::new(0),
                         requests: AtomicU64::new(0),
                         warnings: vec![],
-                        context: None,
+                        context,
                         context_source: "engine",
                         slots: None,
                         mapped_files: vec![],
@@ -452,6 +502,7 @@ impl Manager {
                 );
             }
         }
+        inst.retain(|id, i| i.managed || external.contains(id));
     }
 
     pub async fn entry(&self, id: &str) -> Option<CatalogEntry> {
@@ -944,6 +995,7 @@ impl Manager {
             api_key: None,
             api,
             managed: true,
+            client_model: Some(ClientModel::new(&entry, spec.context, &spec.engine_id, &spec.args)),
             in_use: AtomicU64::new(0),
             shared_model: spec.shared_model.clone(),
             remote_load: remote,
@@ -1281,13 +1333,22 @@ impl Manager {
 
     /// Finds the instance for a request, loading it if auto_load allows.
     pub async fn instance_for(self: &Arc<Self>, model: &str, remote: bool) -> Result<RequestLease> {
+        self.checked_instance_for(model, remote, |_| Ok(())).await
+    }
+
+    /// Check per-model LAN options against the very plan that authorized the
+    /// request, before the request can start or evict an engine.
+    pub(crate) async fn checked_instance_for(
+        self: &Arc<Self>,
+        model: &str,
+        remote: bool,
+        check: impl FnOnce(&ClientModel) -> Result<()>,
+    ) -> Result<RequestLease> {
         let lease = {
             let _guard = self.load_lock.lock().await;
             let shared = if remote {
-                let approved = self.sharing.lock().await.authorized(model).ok_or(ModelUnavailable)?;
-                if crate::sharing::candidate(self, model).await.as_ref() != Some(&approved) {
-                    return Err(ModelUnavailable.into());
-                }
+                let (approved, info) = crate::sharing::approved(self, model).await.ok_or(ModelUnavailable)?;
+                check(&info)?;
                 Some(approved)
             } else {
                 None
@@ -1327,14 +1388,4 @@ impl Manager {
             ModelFormat::Remote => "remote",
         }
     }
-}
-
-async fn list_remote_models(http: &reqwest::Client, base: &str, key: Option<&str>) -> Vec<String> {
-    let mut req = http.get(format!("{}/models", base.trim_end_matches('/'))).timeout(Duration::from_secs(3));
-    if let Some(k) = key {
-        req = req.bearer_auth(k);
-    }
-    let Ok(resp) = req.send().await else { return vec![] };
-    let Ok(v) = resp.json::<serde_json::Value>().await else { return vec![] };
-    v["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()).unwrap_or_default()
 }

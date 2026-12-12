@@ -5,7 +5,8 @@
 
 ## 放在哪里
 
-- 内置：仓库的 `engines/*.toml`，编译进程序
+- 内置引擎使用 `engines/llamacpp.toml` 和 `engines/splash.toml`，编译进程序
+- `engines/discovery.toml` 单独列出可发现的程序。每条 `[[program]]` 规则用 `commands` 匹配命令，可指定应用内程序路径 `mac_app`、`windows_app` 或额外目录 `search_dirs`。无 `port` 时使用同 ID 的添加引擎预设和平台限制。有 `port` 时只为外部服务向导提供建议地址，不追加探测端口。规则随编译生效，发现的程序不参与自动选引擎
 - 自己加的：`<配置目录>/engines/*.toml`。`id` 和内置的相同时会覆盖内置的，所以不用重新编译就能改 splash 或 llama.cpp 的参数
 - 也可以在界面“推理引擎”页点“添加引擎”：选类型（另一份 llama.cpp、MLX LM、KoboldCpp、已经在运行的服务、自定义）→ 填写 → 试启动 → 保存。表单下的“高级”里能直接改 TOML。现成的类型在 `engines/presets/`
 - 自己加的引擎可以在列表里“修改”或“删除”；修改内置引擎会在配置目录写一份同 id 的文件，删除它就恢复内置的

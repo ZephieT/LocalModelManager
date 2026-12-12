@@ -14,8 +14,9 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
-use crate::clients::{self, Action, Client};
+use crate::clients::{self, Action, Client, ClientModel};
 use crate::config::{LoadParams, ModelProfile};
 use crate::engine;
 use crate::manager::{InstanceState, LoadOptions, Manager, ModelBusy, ModelUnavailable, NotEnoughMemory, RequestLease};
@@ -27,6 +28,8 @@ type Shared = Arc<Manager>;
 fn gateway(remote: bool) -> Router<Shared> {
     Router::new()
         .route("/v1/models", get(move |s| openai_models(s, remote)))
+        .route("/v1/models/{id}", get(move |s, id| model_detail(s, id, remote, false)))
+        .route("/v1/model/info", get(move |s| model_info(s, remote)))
         .route(
             "/v1/chat/completions",
             post(move |s: State<Shared>, h: HeaderMap, b: Bytes| forward(s, remote, h, b, "/chat/completions", true)),
@@ -49,7 +52,20 @@ fn gateway(remote: bool) -> Router<Shared> {
 }
 
 pub(crate) fn lan_router(mgr: Shared) -> Router {
-    gateway(true).route_layer(middleware::from_fn_with_state(mgr.clone(), lan_guard)).with_state(mgr)
+    // Clients that only offer a model picker can select an effort by ID.
+    let variants = Router::new()
+        .route("/model/info", get(|s| variant_catalog(s, false)))
+        .route("/models", get(|s| variant_catalog(s, true)))
+        .route("/models/{id}", get(|s, id| model_detail(s, id, true, true)))
+        .route("/chat/completions", post(variant_chat));
+    gateway(true)
+        .nest("/variants/v1", variants.clone())
+        .nest("/opencode/v1", variants)
+        // OpenCode uses the configured baseURL verbatim for chat, even though
+        // its LiteLLM discovery adds /v1 to the same URL.
+        .route("/opencode/chat/completions", post(variant_chat))
+        .route_layer(middleware::from_fn_with_state(mgr.clone(), lan_guard))
+        .with_state(mgr)
 }
 
 pub fn router(mgr: Shared) -> Router {
@@ -65,6 +81,7 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/model-dirs", get(model_dirs).post(edit_model_dir))
         .route("/lmm/settings", put(settings_put))
         .route("/lmm/clients/compaction", get(compaction_get).put(compaction_put))
+        .route("/lmm/clients/opencode/export-plugin", post(export_plugin))
         .route("/lmm/clients/{client}", get(client_get).put(client_put))
         .route("/lmm/engines", get(engines_list).post(engine_install))
         .route("/lmm/engines/validate", post(engine_validate))
@@ -237,24 +254,138 @@ fn cors(mut resp: Response, origin: Option<&str>) -> Response {
 
 // ---------------------------------------------------------------- gateway
 
-async fn visible_models(mgr: &Manager, remote: bool) -> Vec<(String, String)> {
+async fn visible_models(mgr: &Manager, remote: bool) -> Vec<(String, String, ClientModel)> {
     if remote {
-        sharing::visible(mgr).await
-    } else {
-        mgr.servable_models().await
+        return sharing::visible(mgr).await;
     }
+    let mut models = Vec::new();
+    for (id, engine) in mgr.servable_models().await {
+        let info = clients::local_model(mgr, &id, &engine, Client::OpenCode).await;
+        models.push((id, engine, info));
+    }
+    models
+}
+
+// Only send public capabilities, never a launch spec or a profile.
+fn capabilities(model: &ClientModel, threshold: Option<u64>, fixed_effort: bool) -> Value {
+    let threshold = threshold.or(model.remote_threshold);
+    let input = model.context.zip(threshold).and_then(|(size, target)| crate::opencode::input_window(size, target, &Value::Null).1);
+    let mut info = json!({
+        "mode":"chat", "supports_function_calling":true,
+        "supports_reasoning":!fixed_effort && model.reasoning.is_some()
+    });
+    info["lmm"] = json!({"name":model.name, "threshold":threshold, "input":input});
+    if !fixed_effort {
+        info["supported_reasoning_efforts"] = json!(model.efforts());
+        info["lmm"]["reasoning"] = json!(model.reasoning);
+    }
+    if let Some(context) = model.context.filter(|&n| n > 0) {
+        info["context_length"] = json!(context);
+        info["max_input_tokens"] = json!(if fixed_effort { input.unwrap_or(context) } else { context });
+    }
+    if let Some(vision) = model.vision {
+        info["supports_vision"] = json!(vision);
+    }
+    info
+}
+
+fn listed_model(id: &str, engine: &str, mut info: Value, level: Option<&str>) -> Value {
+    info["name"] = match level {
+        Some(level) => json!(format!("{}:{level}", info["lmm"]["name"].as_str().unwrap_or(id))),
+        None => info["lmm"]["name"].clone(),
+    };
+    info["id"] = json!(id);
+    info["object"] = json!("model");
+    info["created"] = json!(0);
+    info["owned_by"] = json!(engine);
+    info
+}
+
+async fn model_detail(State(mgr): State<Shared>, Path(name): Path<String>, remote: bool, variants: bool) -> Response {
+    let (id, level) = match name.split_once(':') {
+        Some((id, level)) if variants => (id, Some(level)),
+        _ => (name.as_str(), None),
+    };
+    let missing = || err(StatusCode::NOT_FOUND, "model not available");
+    let (engine, model) = if remote {
+        let Some((approved, model)) = sharing::approved(&mgr, id).await else { return missing() };
+        (approved.engine, model)
+    } else {
+        let Some((_, engine)) = mgr.servable_models().await.into_iter().find(|(key, _)| key == id) else { return missing() };
+        let model = clients::local_model(&mgr, id, &engine, Client::OpenCode).await;
+        (engine, model)
+    };
+    if level.is_some_and(|level| !model.efforts().contains(&level)) {
+        return missing();
+    }
+    let thresholds = clients::load_thresholds(&mgr).unwrap_or_default();
+    let info = capabilities(&model, thresholds.get(id).copied(), variants);
+    ([(header::CACHE_CONTROL, "no-store")], Json(listed_model(&name, &engine, info, level))).into_response()
 }
 
 async fn openai_models(State(mgr): State<Shared>, remote: bool) -> Response {
+    let thresholds = clients::load_thresholds(&mgr).unwrap_or_default();
     let data: Vec<Value> = visible_models(&mgr, remote)
         .await
         .into_iter()
-        .map(|(id, engine)| json!({"id": id, "object": "model", "created": 0, "owned_by": engine}))
+        .map(|(id, engine, model)| listed_model(&id, &engine, capabilities(&model, thresholds.get(&id).copied(), false), None))
         .collect();
-    Json(json!({"object": "list", "data": data})).into_response()
+    let mut list = json!({"object": "list", "data": data});
+    if remote {
+        list["lmm_catalog"] = json!(1);
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(list)).into_response()
+}
+
+async fn model_info(State(mgr): State<Shared>, remote: bool) -> Response {
+    let thresholds = clients::load_thresholds(&mgr).unwrap_or_default();
+    let mut data = Vec::new();
+    for (id, _, model) in visible_models(&mgr, remote).await {
+        let info = capabilities(&model, thresholds.get(&id).copied(), false);
+        data.push(json!({"model_name":id, "model_info":info}));
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({"data":data}))).into_response()
+}
+
+// OpenCode 2.5's built-in LiteLLM provider reads one context limit and
+// invents low/medium/high for supports_reasoning. Offer the actual choices
+// as separate IDs only on this endpoint. The bare ID keeps engine defaults.
+async fn variant_catalog(State(mgr): State<Shared>, listed: bool) -> Response {
+    let thresholds = clients::load_thresholds(&mgr).unwrap_or_default();
+    let mut data = Vec::new();
+    for (id, engine, model) in sharing::visible(&mgr).await {
+        let info = capabilities(&model, thresholds.get(&id).copied(), true);
+        for level in std::iter::once(None).chain(model.efforts().into_iter().map(Some)) {
+            let name = level.map_or_else(|| id.clone(), |level| format!("{id}:{level}"));
+            if listed {
+                data.push(listed_model(&name, &engine, info.clone(), level));
+            } else {
+                data.push(json!({"model_name":name, "model_info":info}));
+            }
+        }
+    }
+    let catalog = if listed { json!({"object":"list", "data":data}) } else { json!({"data":data}) };
+    ([(header::CACHE_CONTROL, "no-store")], Json(catalog)).into_response()
+}
+
+async fn variant_chat(State(mgr): State<Shared>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
+    // Local model IDs are slugs without ':'. Turn the suffix into an
+    // untrusted effort; chat_instance validates it under the load lock.
+    if let Some((id, level)) = body["model"].as_str().and_then(|name| name.split_once(':')) {
+        if ["reasoning_effort", "chat_template_kwargs", "reasoning", "thinking"].iter().any(|key| body.get(key).is_some()) {
+            return err(StatusCode::BAD_REQUEST, "model selection already specifies reasoning");
+        }
+        let (id, level) = (id.to_owned(), level.to_owned());
+        body["model"] = Value::String(id);
+        body["reasoning_effort"] = Value::String(level);
+    }
+    forward_json(mgr, true, headers, body, "/chat/completions", true).await
 }
 
 fn request_error(e: anyhow::Error, remote: bool) -> Response {
+    if e.is::<InvalidReasoning>() {
+        return err(StatusCode::BAD_REQUEST, InvalidReasoning.to_string());
+    }
     if e.is::<ModelBusy>() {
         return (StatusCode::CONFLICT, Json(json!({"error":{"type":"model_busy","message":"model is serving another request"}})))
             .into_response();
@@ -267,9 +398,13 @@ fn request_error(e: anyhow::Error, remote: bool) -> Response {
 
 // Only request-level inference fields cross the LAN boundary. In particular,
 // exclude server-side commands, paths, templates, model loading and built-in tools.
-fn inference_fields(v: &Value) -> bool {
+fn inference_fields(v: &Value, chat: bool) -> bool {
     let Some(fields) = v.as_object() else { return false };
     if !fields.keys().all(|k| {
+        if k == "chat_template_kwargs" {
+            // Checked and reconstructed by apply_reasoning before loading.
+            return chat;
+        }
         matches!(
             k.as_str(),
             "model"
@@ -318,7 +453,6 @@ fn inference_fields(v: &Value) -> bool {
                 | "options"
                 | "format"
                 | "images"
-                | "think"
                 | "keep_alive"
         )
     }) {
@@ -340,6 +474,53 @@ fn inference_fields(v: &Value) -> bool {
     true
 }
 
+#[derive(Debug)]
+struct InvalidReasoning;
+
+impl std::fmt::Display for InvalidReasoning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported reasoning option for this model")
+    }
+}
+
+impl std::error::Error for InvalidReasoning {}
+
+fn apply_reasoning(model: &ClientModel, body: &mut Value, ollama: bool) -> Result<(), InvalidReasoning> {
+    let fields = body.as_object_mut().ok_or(InvalidReasoning)?;
+    let effort = fields.remove("reasoning_effort");
+    let effort = effort.as_ref().map(|v| v.as_str().ok_or(InvalidReasoning)).transpose()?;
+    let enabled = match fields.remove("chat_template_kwargs") {
+        None => None,
+        Some(Value::Object(options)) if options.len() == 1 => {
+            Some(options.get("enable_thinking").and_then(Value::as_bool).ok_or(InvalidReasoning)?)
+        }
+        _ => return Err(InvalidReasoning),
+    };
+    // Some Ollama clients always send think=false, even for plain chat.
+    if ollama && model.reasoning.is_none() && effort.is_none() && enabled == Some(false) {
+        return Ok(());
+    }
+    let controls = model.reasoning.as_ref().ok_or(InvalidReasoning)?;
+    let Some(Value::Object(options)) = controls.request(effort, enabled) else {
+        return Err(InvalidReasoning);
+    };
+    fields.extend(options);
+    Ok(())
+}
+
+async fn chat_instance(mgr: &Shared, id: &str, remote: bool, body: &mut Value, ollama: bool) -> anyhow::Result<RequestLease> {
+    if body.get("reasoning_effort").is_some() || body.get("chat_template_kwargs").is_some() {
+        if remote {
+            return mgr.checked_instance_for(id, true, |model| Ok(apply_reasoning(model, body, ollama)?)).await;
+        }
+        if ollama {
+            let model = clients::local_model(mgr, id, "", Client::OpenCode).await;
+            apply_reasoning(&model, body, true)?;
+        }
+    }
+    mgr.instance_for(id, remote).await
+}
+
 async fn forward(
     State(mgr): State<Shared>,
     remote: bool,
@@ -348,17 +529,23 @@ async fn forward(
     suffix: &'static str,
     sampling: bool,
 ) -> Response {
-    let mut v: Value = match serde_json::from_slice(&body) {
+    let v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
     };
+    forward_json(mgr, remote, headers, v, suffix, sampling).await
+}
+
+async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Value, suffix: &'static str, sampling: bool) -> Response {
     let Some(model) = v["model"].as_str().map(str::to_string) else {
         return err(StatusCode::BAD_REQUEST, "request has no model");
     };
-    if remote && !inference_fields(&v) {
+    let chat = suffix == "/chat/completions";
+    if remote && !inference_fields(&v, chat) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
     }
-    let inst = match mgr.instance_for(&model, remote).await {
+    let lease = if chat { chat_instance(&mgr, &model, remote, &mut v, false).await } else { mgr.instance_for(&model, remote).await };
+    let inst = match lease {
         Ok(i) => i,
         Err(e) => return request_error(e, remote),
     };
@@ -531,30 +718,40 @@ fn rfc3339_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+fn ollama_details(entry: Option<&crate::detect::CatalogEntry>) -> Value {
+    let gguf = entry.and_then(|e| e.gguf.as_ref());
+    json!({
+        "format": entry.map(Manager::format_of).unwrap_or("unknown"),
+        "family": gguf.and_then(|g| g.architecture.as_deref()).unwrap_or_default(),
+        "parameter_size": gguf.and_then(|g| g.size_label.as_deref()).unwrap_or_default(),
+        "quantization_level": entry.and_then(|e| e.quant.as_deref()).unwrap_or_default(),
+    })
+}
+
 async fn ollama_tags(State(mgr): State<Shared>, remote: bool) -> Response {
     let catalog = mgr.catalog.read().await.clone();
     let mut models = Vec::new();
-    for (id, _) in visible_models(&mgr, remote).await {
+    for (id, _, model) in visible_models(&mgr, remote).await {
         let e = catalog.iter().find(|e| e.id == id);
+        let details = ollama_details(e);
+        // Clients cache /api/show by digest. Invalidate it on a context or
+        // template change without reading the model weights during discovery.
+        let metadata = json!([id, details, model.context, model.reasoning, model.vision]);
+        let digest: String = Sha256::digest(metadata.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         models.push(json!({
             "name": id, "model": id, "modified_at": rfc3339_now(),
-            "size": e.map(|e| e.size_bytes).unwrap_or(0), "digest": "",
-            "details": {
-                "format": e.map(Manager::format_of).unwrap_or("unknown"),
-                "family": e.and_then(|e| e.gguf.as_ref()).and_then(|g| g.architecture.clone()).unwrap_or_default(),
-                "parameter_size": e.and_then(|e| e.gguf.as_ref()).and_then(|g| g.size_label.clone()).unwrap_or_default(),
-                "quantization_level": e.and_then(|e| e.quant.clone()).unwrap_or_default(),
-            }
+            "size": e.map(|e| e.size_bytes).unwrap_or(0), "digest": digest,
+            "details": details
         }));
     }
-    Json(json!({"models": models})).into_response()
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({"models": models}))).into_response()
 }
 
 async fn ollama_ps(State(mgr): State<Shared>, remote: bool) -> Response {
     let visible = if remote { Some(sharing::visible(&mgr).await) } else { None };
     let mut models = Vec::new();
     for i in mgr.instances.read().await.values() {
-        if visible.as_ref().is_some_and(|list| !list.iter().any(|(id, _)| *id == i.model_id)) {
+        if visible.as_ref().is_some_and(|list| !list.iter().any(|(id, _, _)| *id == i.model_id)) {
             continue;
         }
         if *i.state.read().await == InstanceState::Ready {
@@ -571,21 +768,38 @@ async fn ollama_ps(State(mgr): State<Shared>, remote: bool) -> Response {
 
 async fn ollama_show(State(mgr): State<Shared>, remote: bool, Json(v): Json<Value>) -> Response {
     let name = v["model"].as_str().or(v["name"].as_str()).unwrap_or_default();
-    if remote && !sharing::visible(&mgr).await.iter().any(|(id, _)| id == name) {
-        return err(StatusCode::NOT_FOUND, "model not available");
+    let model = if remote {
+        let Some((_, model)) = sharing::approved(&mgr, name).await else {
+            return err(StatusCode::NOT_FOUND, "model not available");
+        };
+        model
+    } else {
+        if mgr.entry(name).await.is_none() && !mgr.instances.read().await.contains_key(name) {
+            return err(StatusCode::NOT_FOUND, format!("model '{name}' not found"));
+        }
+        clients::local_model(&mgr, name, "", Client::OpenCode).await
+    };
+    let mut capabilities = vec!["completion", "tools"];
+    if model.vision == Some(true) {
+        capabilities.push("vision");
     }
-    let e = mgr.entry(name).await;
-    if e.is_none() && !mgr.instances.read().await.contains_key(name) {
-        return err(StatusCode::NOT_FOUND, format!("model '{name}' not found"));
+    if model.reasoning.is_some() {
+        capabilities.push("thinking");
     }
-    let ctx = e.as_ref().and_then(|e| e.gguf.as_ref()).and_then(|g| g.context_length);
-    Json(json!({
+    let mut info = json!({});
+    if let Some(context) = model.context.filter(|&n| n > 0) {
+        info["general.context_length"] = json!(context);
+    }
+    let mut show = json!({
         "modelfile": "", "parameters": "", "template": "",
-        "details": {"format": e.as_ref().map(Manager::format_of).unwrap_or("unknown")},
-        "model_info": {"general.context_length": ctx},
-        "capabilities": ["completion", "tools"]
-    }))
-    .into_response()
+        "details": ollama_details(mgr.entry(name).await.as_ref()),
+        "model_info": info,
+        "capabilities": capabilities
+    });
+    if let Some(thinking) = model.reasoning.as_ref().and_then(|r| r.ollama_thinking()) {
+        show["thinking"] = thinking;
+    }
+    Json(show).into_response()
 }
 
 fn ollama_to_openai(v: &Value, generate: bool) -> Value {
@@ -674,19 +888,26 @@ fn tool_calls_to_ollama(calls: &[Value]) -> Vec<Value> {
 }
 
 async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, generate: bool) -> Response {
-    let v: Value = match serde_json::from_slice(&body) {
+    let mut v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
     };
     let model = v["model"].as_str().unwrap_or_default().to_string();
-    if remote && !inference_fields(&v) {
+    let think = v.as_object_mut().and_then(|o| o.remove("think"));
+    if remote && !inference_fields(&v, false) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
     }
-    let inst = match mgr.instance_for(&model, remote).await {
+    let mut oa = ollama_to_openai(&v, generate);
+    match think {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(on)) => oa["chat_template_kwargs"] = json!({"enable_thinking":on}),
+        Some(Value::String(level)) => oa["reasoning_effort"] = Value::String(level),
+        Some(_) => return err(StatusCode::BAD_REQUEST, "invalid think option"),
+    }
+    let inst = match chat_instance(&mgr, &model, remote, &mut oa, true).await {
         Ok(i) => i,
         Err(e) => return request_error(e, remote),
     };
-    let mut oa = ollama_to_openai(&v, generate);
     if let Some(obj) = oa.as_object_mut() {
         mgr.profile(&inst.model_id).await.sampling.apply(obj);
     }
@@ -755,10 +976,11 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
             "prompt_eval_count": r["usage"]["prompt_tokens"], "eval_count": r["usage"]["completion_tokens"],
         });
         out[field] = wrap(msg["content"].as_str().unwrap_or(""));
+        if let Some(t) = msg["reasoning_content"].as_str() {
+            let target = if generate { &mut out } else { &mut out["message"] };
+            target["thinking"] = json!(t);
+        }
         if !generate {
-            if let Some(t) = msg["reasoning_content"].as_str() {
-                out["message"]["thinking"] = json!(t);
-            }
             if let Some(calls) = msg["tool_calls"].as_array() {
                 out["message"]["tool_calls"] = Value::Array(tool_calls_to_ollama(calls));
             }
@@ -835,8 +1057,9 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
                 }
                 let mut out = json!({"model": model, "created_at": rfc3339_now(), "done": false});
                 out[field] = wrap(text);
-                if !generate && !think.is_empty() {
-                    out["message"]["thinking"] = json!(think);
+                if !think.is_empty() {
+                    let target = if generate { &mut out } else { &mut out["message"] };
+                    target["thinking"] = json!(think);
                 }
                 if tx.send(send(out)).await.is_err() {
                     return;
@@ -897,6 +1120,13 @@ async fn compaction_put(State(mgr): State<Shared>, Json(body): Json<CompactionBo
 
 async fn client_get(State(mgr): State<Shared>, Path(client): Path<Client>) -> Response {
     client_config(&mgr, client, Action::Preview).await
+}
+
+async fn export_plugin() -> Response {
+    match crate::opencode::export_plugin() {
+        Ok(path) => Json(json!({"path":path})).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e.to_string()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1043,6 +1273,7 @@ async fn status(State(mgr): State<Shared>) -> Response {
         "auto_load": cfg.auto_load,
         "warnings": mgr.system_warnings().await,
         "engines": *mgr.engine_status.read().await,
+        "discovered": *mgr.discovered.read().await,
         "running_servers": *mgr.running_found.read().await,
         "config_dir": mgr.config_dir,
         "config_issues": config::issues(&mgr.config_dir),
@@ -1164,7 +1395,12 @@ async fn edit_model_dir(State(mgr): State<Shared>, Json(edit): Json<FolderEdit>)
 
 async fn engines_list(State(mgr): State<Shared>) -> Response {
     let installed: Vec<Value> = mgr.engines.read().await.iter().map(|e| serde_json::to_value(e).unwrap_or(Value::Null)).collect();
-    Json(json!({"status": *mgr.engine_status.read().await, "installed": installed})).into_response()
+    Json(json!({
+        "status": *mgr.engine_status.read().await,
+        "installed": installed,
+        "discovered": *mgr.discovered.read().await,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1431,14 +1667,17 @@ async fn remotes_list(State(mgr): State<Shared>) -> Response {
     let cfg = mgr.config.read().await.clone();
     let mine = config::load_settings(&mgr.config_dir).unwrap_or_default().remote_servers;
     let instances = mgr.instances.read().await.clone();
+    let remotes = mgr.remotes.read().await;
     let rows: Vec<Value> = cfg
         .remote_servers
         .iter()
         .map(|r| {
             let base = r.base_url.trim_end_matches('/');
-            let models: Vec<&String> = instances.iter().filter(|(_, i)| !i.managed && i.base_url == base).map(|(id, _)| id).collect();
+            let mut models: Vec<&String> = instances.iter().filter(|(_, i)| !i.managed && i.base_url == base).map(|(id, _)| id).collect();
+            models.sort();
             json!({
-                "name": r.name, "base_url": r.base_url, "has_key": r.api_key.as_deref().is_some_and(|k| !k.is_empty()),
+                "name": r.name, "base_url": r.base_url, "service_status": remotes.get(&r.name).map(|c| c.status),
+                "lmm_catalog": remotes.get(&r.name).is_some_and(|c| c.manager), "has_key": r.api_key.as_deref().is_some_and(|k| !k.is_empty()),
                 "source": if mine.iter().any(|m| m.name == r.name) { "app" } else { "config" },
                 "models": models,
             })
@@ -1460,7 +1699,9 @@ async fn remote_test(State(mgr): State<Shared>, Json(b): Json<RemoteBody>) -> Re
         return err(StatusCode::BAD_REQUEST, "that is this app's own gateway address");
     }
     match crate::wizard::probe_remote(&mgr.http, &b.base_url, b.api_key.as_deref()).await {
-        Ok((base, models)) => Json(json!({"ok": true, "base_url": base, "models": models})).into_response(),
+        Ok((base, models, lmm_catalog)) => {
+            Json(json!({"ok": true, "base_url": base, "models": models,"lmm_catalog":lmm_catalog})).into_response()
+        }
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
     }
 }
@@ -1474,7 +1715,7 @@ async fn remote_add(State(mgr): State<Shared>, Json(b): Json<RemoteBody>) -> Res
     if is_own_address(&mgr, &b.base_url).await {
         return err(StatusCode::BAD_REQUEST, "that is this app's own gateway address");
     }
-    let (base, models) = match crate::wizard::probe_remote(&mgr.http, &b.base_url, b.api_key.as_deref()).await {
+    let (base, models, lmm_catalog) = match crate::wizard::probe_remote(&mgr.http, &b.base_url, b.api_key.as_deref()).await {
         Ok(x) => x,
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
     };
@@ -1485,7 +1726,7 @@ async fn remote_add(State(mgr): State<Shared>, Json(b): Json<RemoteBody>) -> Res
     };
     s.remote_servers.retain(|r| r.name != name);
     let api_key = b.api_key.filter(|k| !k.trim().is_empty());
-    s.remote_servers.push(crate::config::RemoteServer { name: name.clone(), base_url: base.clone(), api_key });
+    s.remote_servers.push(crate::config::RemoteServer { name: name.clone(), base_url: base.clone(), api_key, lmm_catalog });
     if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -1493,7 +1734,7 @@ async fn remote_add(State(mgr): State<Shared>, Json(b): Json<RemoteBody>) -> Res
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     }
     mgr.rescan().await;
-    Json(json!({"ok": true, "name": name, "base_url": base, "models": models})).into_response()
+    Json(json!({"ok": true, "name": name, "base_url": base, "models": models, "lmm_catalog":lmm_catalog})).into_response()
 }
 
 async fn remote_delete(State(mgr): State<Shared>, Path(name): Path<String>) -> Response {
@@ -1533,8 +1774,15 @@ async fn model_rows(mgr: &Shared) -> Vec<Value> {
     for (id, i) in &instances {
         if !catalog.iter().any(|e| &e.id == id) {
             let view = i.view().await;
+            let name = match &i.client_model {
+                Some(info) => info.name.clone(),
+                None => i.upstream_model.read().await.clone(),
+            };
             rows.push(json!({
-                "id": id, "display_name": i.upstream_model.read().await.clone(), "format": "remote",
+                "id": id, "display_name": name, "format": "remote",
+                "remote_capabilities": i.client_model.as_ref().map(|info| json!({
+                    "context":info.context,"efforts":info.efforts(),"threshold":info.remote_threshold,"vision":info.vision
+                })),
                 "source": i.engine_id, "external": true, "size_bytes": 0, "is_draft": false,
                 "engines": [i.engine_id], "draft_candidates": [], "instance": view,
             }));
@@ -1784,7 +2032,13 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
         "totals": v.totals,
         "last": v.last,
         "recent": v.recent,
-        "process": process.map(|p| json!({"pid": i.proc_.as_ref().and_then(|p| p.pid), "memory_bytes": p.memory_bytes, "mapped_bytes": p.mapped_bytes, "cpu_percent": p.cpu_percent})),
+        "process": process.map(|p| json!({
+            "pid": i.proc_.as_ref().and_then(|p| p.pid),
+            "memory_bytes": p.memory_bytes,
+            "vram_bytes": p.vram_bytes,
+            "mapped_bytes": p.mapped_bytes,
+            "cpu_percent": p.cpu_percent,
+        })),
         "resources": v.resources,
         "context": {
             "size": context_size,

@@ -11,6 +11,8 @@ mod open_webui;
 mod opencode;
 pub mod orphans;
 pub mod process;
+mod reasoning;
+mod remote;
 pub mod server;
 mod sharing;
 pub mod tune;
@@ -72,11 +74,13 @@ pub async fn serve_on(
     tokio::spawn(manager::Manager::stray_watch(mgr.clone()));
     tokio::spawn(clients::watch(mgr.clone()));
     let lan = tokio::spawn(sharing::watch(mgr.clone()));
+    let remotes = tokio::spawn(remote::watch(mgr.clone()));
     let app = server::router(mgr.clone());
     let mgr_for_shutdown = mgr.clone();
     let stop = async move {
         shutdown.await;
         lan.abort();
+        remotes.abort();
         mgr_for_shutdown.sharing.lock().await.shutdown();
     };
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(stop).await?;

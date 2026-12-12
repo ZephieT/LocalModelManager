@@ -1,0 +1,42 @@
+# Installation hints only. Discovery never executes these programs.
+# Local entries use the matching wizard preset. A port suggests a loopback
+# address for the external service form; it does not enable port probing.
+[[program]]
+id = "mlx-lm"
+name = "MLX LM"
+commands = ["mlx_lm.server"]
+
+[[program]]
+id = "koboldcpp"
+name = "KoboldCpp"
+commands = ["koboldcpp", "koboldcpp-mac-arm64", "koboldcpp-linux-x64", "koboldcpp_nocuda"]
+
+[[program]]
+id = "ollama"
+name = "Ollama"
+commands = ["ollama"]
+mac_app = "Ollama.app/Contents/Resources/ollama"
+windows_app = "Ollama/ollama.exe"
+port = 11434
+
+[[program]]
+id = "lmstudio"
+name = "LM Studio"
+cli_name = "LM Studio CLI (lms)"
+commands = ["lms"]
+mac_app = "LM Studio.app/Contents/MacOS/LM Studio"
+windows_app = "LM Studio/LM Studio.exe"
+search_dirs = ["~/.lmstudio/bin", "~/.cache/lm-studio/bin"]
+port = 1234
+
+[[program]]
+id = "vllm"
+name = "vLLM"
+commands = ["vllm"]
+port = 8000
+
+[[program]]
+id = "sglang"
+name = "SGLang"
+commands = ["sglang"]
+port = 30000

@@ -92,13 +92,16 @@ pub struct CustomModel {
     pub notes: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteServer {
     pub name: String,
     /// Base URL including /v1, e.g. "http://127.0.0.1:11434/v1".
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Remember a paired Manager so discovery can retry after an offline startup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lmm_catalog: bool,
 }
 
 /// Load-time parameters. Changing these requires restarting the engine process.

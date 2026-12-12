@@ -1,16 +1,35 @@
 //! OpenCode 2 reads an explicit model list from its global provider configuration.
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 
-use crate::clients::{Link, Thresholds};
+use crate::clients::{ClientModel, Link, Thresholds};
 use crate::config::AppConfig;
-use crate::Manager;
 
 const PACKAGE: &str = "@opencode/ai/providers/openai-compatible";
 const NAME: &str = "Local Model Manager";
+
+// The exported plugin is identical on every host. Only OpenCode on the
+// receiving computer should store the connection address and sharing key.
+pub(crate) fn export_plugin() -> Result<PathBuf> {
+    const PLUGIN: &[u8] = include_bytes!("../../../tools/opencode/lmm-remote.js");
+    let downloads = dirs::download_dir().or_else(|| dirs::home_dir().map(|p| p.join("Downloads"))).context("cannot find Downloads")?;
+    let dir = downloads.join(format!("{NAME} {}", env!("CARGO_PKG_VERSION")));
+    std::fs::create_dir_all(&dir)?;
+    anyhow::ensure!(!dir.is_symlink(), "unexpected plugin directory");
+    let path = dir.join("lmm-remote.js");
+    if path.is_file() && !path.is_symlink() && std::fs::metadata(&path)?.len() == PLUGIN.len() as u64 && std::fs::read(&path)? == PLUGIN {
+        return Ok(path);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(PLUGIN)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(&path)?;
+    Ok(path)
+}
 
 fn config_dir() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -33,42 +52,61 @@ fn provider(cfg: &AppConfig, models: Map<String, Value>) -> Value {
     p
 }
 
-pub async fn configure(mgr: &Manager, cfg: &AppConfig, save: bool, previous: Option<&Link>, thresholds: &Thresholds) -> Result<Value> {
+fn model_config(available: BTreeMap<String, ClientModel>) -> Result<Map<String, Value>> {
     let mut models = Map::new();
-    for (id, _) in mgr.servable_models().await {
+    for (id, ClientModel { name, context, vision, explicit_variants, reasoning, .. }) in available {
         let mut model = json!({"capabilities":{"tools":true}});
-        let instance = mgr.instances.read().await.get(&id).cloned();
-        let context = if let Some(i) = instance {
-            i.monitor.engine_context().flatten().or(i.context)
-        } else {
-            let params = mgr.effective_params(&id, None).await;
-            mgr.plan_launch(&id, &params, 0).await.ok().and_then(|(spec, _, _)| spec.context)
-        };
+        if let Some(vision) = vision {
+            model["capabilities"]["input"] = if vision { json!(["text", "image"]) } else { json!(["text"]) };
+        }
+        if let Some(reasoning) = reasoning {
+            // Explicit bodies preserve template switches and nonstandard efforts
+            // such as Qwen4's "off" with the OpenAI-compatible package.
+            model["capabilities"]["reasoning"] = json!({"supported":true});
+            model["variants"] = reasoning.options().map(|(id, body)| json!({ "id":id, "body":body })).collect();
+        } else if explicit_variants {
+            // Omitting variants makes OpenCode 2.5 invent low/medium/high.
+            model["variants"] = json!([]);
+        }
         if let Some(size) = context.filter(|&size| size > 0) {
             model["limit"] = json!({"context":size});
         }
-        let name = mgr.entry(&id).await.map(|entry| entry.display_name).unwrap_or_else(|| id.clone());
         // OpenCode expands file and environment references inside configuration strings.
         anyhow::ensure!(!id.contains('{') && !name.contains('{'), "model contains an unsupported configuration placeholder");
         model["name"] = json!(name);
         models.insert(id, model);
     }
-    let mut spec = provider(cfg, models);
+    Ok(models)
+}
+
+pub fn configure(
+    available: BTreeMap<String, ClientModel>,
+    cfg: &AppConfig,
+    save: bool,
+    previous: Option<&Link>,
+    thresholds: &Thresholds,
+) -> Result<Value> {
+    let inherited: Thresholds = available.iter().filter_map(|(id, m)| Some((id.clone(), m.remote_threshold?))).collect();
+    let mut spec = provider(cfg, model_config(available)?);
     let mut caps = Thresholds::new();
     let dir = config_dir()?;
     let path = dir.join("opencode.json");
     let state = if previous.is_some_and(|link| link.path != path || link.provider.is_none()) {
         "modified"
+    } else if spec["models"].as_object().is_some_and(Map::is_empty) && !previous.is_some_and(|link| link.shared_models) {
+        "empty"
     } else {
-        sync(&path, &mut spec, save, previous.and_then(|link| link.provider.as_ref()), thresholds, &mut caps)?
+        sync(&path, &mut spec, save, previous.and_then(|link| link.provider.as_ref()), thresholds, &inherited, &mut caps)?
     };
-    Ok(json!({"path":path,"state":state,"thresholds": thresholds,"caps":caps,"config":{"providers":{"lmm":spec}}}))
+    Ok(
+        json!({"path":path,"state":state,"thresholds":thresholds,"remote_thresholds":inherited,"caps":caps,"config":{"providers":{"lmm":spec}}}),
+    )
 }
 
 // OpenCode 2.5 uses min(input, context) minus a buffer shared by all
 // providers. Search each monotonic interval separately: the default reserve
 // changes at 32k and an explicit reserve is ignored for smaller windows.
-fn input_window(context: u64, target: u64, buffer: &Value) -> (u64, Option<u64>) {
+pub(crate) fn input_window(context: u64, target: u64, buffer: &Value) -> (u64, Option<u64>) {
     let fixed = buffer.as_u64();
     let percent = buffer.as_str().and_then(|s| s.strip_suffix('%')).and_then(|s| s.parse::<f64>().ok());
     let trigger = |size: u64| {
@@ -113,11 +151,9 @@ fn sync(
     save: bool,
     previous: Option<&Value>,
     thresholds: &Thresholds,
+    inherited: &Thresholds,
     caps: &mut Thresholds,
 ) -> Result<&'static str> {
-    if spec["models"].as_object().is_none_or(Map::is_empty) {
-        return Ok("empty");
-    }
     if path.with_extension("jsonc").try_exists()? || path.is_symlink() {
         return Ok("manual");
     }
@@ -140,7 +176,7 @@ fn sync(
     let buffer = policy.get("buffer").unwrap_or(&policy["reserved"]);
     let mut blocked = false;
     for (id, model) in spec["models"].as_object_mut().unwrap() {
-        let target = thresholds.get(id).copied().unwrap_or_default();
+        let target = thresholds.get(id).or_else(|| inherited.get(id)).copied().unwrap_or_default();
         let context = model["limit"]["context"].as_u64().unwrap_or(0);
         let (cap, input) = input_window(context, target, buffer);
         caps.insert(id.clone(), if policy["auto"] == false { 0 } else { cap });
@@ -149,7 +185,8 @@ fn sync(
         }
         match input {
             Some(size) if policy["auto"] != false => model["limit"]["input"] = json!(size),
-            _ => blocked = true,
+            _ if thresholds.contains_key(id) => blocked = true,
+            _ => {} // Respect local compaction policy even when a remote host suggests a threshold.
         }
     }
     if blocked {
@@ -194,7 +231,65 @@ mod tests {
     use super::*;
 
     fn sync(path: &Path, spec: &Value, save: bool, previous: Option<&Value>) -> Result<&'static str> {
-        super::sync(path, &mut spec.clone(), save, previous, &Thresholds::new(), &mut Thresholds::new())
+        super::sync(path, &mut spec.clone(), save, previous, &Thresholds::new(), &Thresholds::new(), &mut Thresholds::new())
+    }
+
+    #[test]
+    fn variants_are_specific_to_the_template_and_do_not_override_defaults() {
+        let model = |template| ClientModel {
+            name: "Test".into(),
+            context: Some(51200),
+            vision: None,
+            explicit_variants: true,
+            remote_threshold: None,
+            reasoning: crate::reasoning::Reasoning::from_template(template, None),
+        };
+        let qwen = "{%- if enable_thinking and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}";
+        let models = model_config(BTreeMap::from([
+            ("qwen".into(), model(qwen)),
+            ("gemma".into(), model("{% if enable_thinking is defined and enable_thinking %}")),
+            ("plain".into(), model("{# enable_thinking #}{{ message.content }}")),
+        ]))
+        .unwrap();
+        let variants = models["qwen"]["variants"].as_array().unwrap();
+        assert_eq!(variants.iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), ["off", "low", "high", "xhigh"]);
+        assert_eq!(variants[0]["body"], json!({"reasoning_effort":"off","chat_template_kwargs":{"enable_thinking":false}}));
+        assert_eq!(variants[3]["body"], json!({"reasoning_effort":"xhigh","chat_template_kwargs":{"enable_thinking":true}}));
+        assert!(models["qwen"].get("body").is_none());
+        assert_eq!(
+            models["gemma"]["variants"],
+            json!([
+                {"id":"off","body":{"chat_template_kwargs":{"enable_thinking":false}}},
+                {"id":"on","body":{"chat_template_kwargs":{"enable_thinking":true}}}
+            ])
+        );
+        assert_eq!(models["plain"], json!({"name":"Test","capabilities":{"tools":true},"limit":{"context":51200},"variants":[]}));
+    }
+
+    #[test]
+    fn remote_metadata_cannot_supply_opencode_settings_or_unlisted_efforts() {
+        let mut row = json!({
+            "id":"shared", "max_input_tokens":8192, "supports_vision":true,
+            "lmm":{
+                "name":"{file:example}", "threshold":9000, "settings":{"baseURL":"other"},
+                "reasoning":{"toggle":true,"levels":["low","high"],"default":"other","body":{"ignored":true}}
+            }
+        });
+        let model = ClientModel::remote(&row).unwrap();
+        assert_eq!(model.name, "shared");
+        assert!(model.remote_threshold.is_none());
+        assert!(model.reasoning.as_ref().unwrap().ollama_thinking().is_none());
+        let models = model_config(BTreeMap::from([("shared".into(), model)])).unwrap();
+        assert!(models["shared"].get("settings").is_none());
+        assert_eq!(models["shared"]["capabilities"]["input"], json!(["text", "image"]));
+        assert_eq!(
+            models["shared"]["variants"][1]["body"],
+            json!({"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":true}})
+        );
+        row["lmm"]["reasoning"]["levels"] = json!(["low", "other"]);
+        assert!(ClientModel::remote(&row).unwrap().reasoning.is_none());
+        row["id"] = json!("{env:VARIABLE}");
+        assert!(ClientModel::remote(&row).is_none());
     }
 
     #[test]
@@ -233,16 +328,17 @@ mod tests {
     }
 
     #[test]
-    fn refuses_to_clobber_manual_settings_or_clear_the_last_model_list() {
+    fn refuses_to_clobber_manual_settings_when_sharing_ends() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opencode.json");
         let spec = provider(&AppConfig::default(), Map::from_iter([("test".into(), json!({}))]));
         assert_eq!(sync(&path, &spec, true, None).unwrap(), "current");
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(sync(&path, &provider(&AppConfig::default(), Map::new()), true, None).unwrap(), "empty");
-        assert_eq!(bytes, std::fs::read(&path).unwrap());
+        let empty = provider(&AppConfig::default(), Map::new());
+        assert_eq!(sync(&path, &empty, true, Some(&spec)).unwrap(), "current");
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()["providers"]["lmm"], empty);
         for manual in [r#"{"providers":{"lmm":{"name":"Custom"}}}"#, "{/* keep comments */}", r#"{"provider":{}}"#] {
             std::fs::write(&path, manual).unwrap();
+            assert!(matches!(sync(&path, &empty, true, Some(&spec)).unwrap(), "manual" | "modified"));
             assert_eq!(sync(&path, &spec, true, None).unwrap(), "manual");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), manual);
         }

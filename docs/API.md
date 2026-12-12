@@ -3,7 +3,7 @@
 网关默认在 `http://127.0.0.1:11500`。设置了 `api_key` 时，客户端接口要带 `Authorization: Bearer <key>`
 或 `x-api-key: <key>`。本机管理接口无需密钥，只能通过回环地址访问。
 
-### 家庭共享入口
+## 家庭共享入口
 
 在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接，须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
 
@@ -20,11 +20,84 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/v1/models` | 已加载（含加载中）的模型；开了 auto_load 时也列出可加载的模型 |
+| GET | `/v1/models` | 本机列出已加载和加载中的模型。开启 auto_load 时也列出可加载的模型。共享入口只列出仍有授权的模型，并在顶层返回 `lmm_catalog: 1` |
+| GET | `/v1/models/{id}` | 返回与列表中对应项相同的模型对象，包含 `name` 和已知的 `context_length`。不可见或不存在时返回 404 |
+| GET | `/v1/model/info` | LiteLLM 风格的能力查询。可见范围与同一入口的 `/v1/models` 一致，返回 `data[].model_name` 和 `data[].model_info` |
 | POST | `/v1/chat/completions` | 支持流式；没传的采样参数用这个模型保存的默认值补上 |
 | POST | `/v1/completions` | 同上 |
 | POST | `/v1/responses` | 原样转发，引擎要支持 |
 | POST | `/v1/embeddings` | 原样转发 |
+
+### OpenCode 免插件直连（仅家庭共享）
+
+OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1` 和[按档位选模型](#按档位选模型)的 `/variants/v1` 共用一套路由。OpenCode 2.5.1 只根据 `supports_reasoning` 生成通用三档，因此从 `/opencode/v1/model/info` 读取带档位的模型 ID，再向 `/opencode/v1/chat/completions` 发送选中的 ID。旧列表不授予调用权，撤销共享后默认和各档均返回 404，轮换后旧密钥返回 401。
+
+在 `providers.litellm.settings.baseURL` 中预设地址时，OpenCode 会直接在地址后追加 `/chat/completions`。因此 `POST /opencode/chat/completions` 也接受相同请求，使用相同的共享密钥和授权检查。
+
+### 共享模型能力
+
+普通入口提供以下两种查询方式。两个列表均禁止缓存，查询不会启动推理。
+
+| 客户端 | 查询入口 | 模型 ID | 能力字段所在位置 |
+| --- | --- | --- | --- |
+| OpenCode 直连插件 | `GET /v1/model/info` | `data[].model_name` | `data[].model_info` |
+| OpenAI 兼容客户端、接收端管理器 | `GET /v1/models` | `data[].id` | `data[]` 本身 |
+
+共享端在 `/v1/models` 顶层返回整数 `lmm_catalog: 1`，便于接收端识别支持自动刷新的目录。接收端本机管理接口中的同名字段是布尔值。下面是 `/v1/model/info` 的一条 `data[]` 记录。
+
+```json
+{
+  "model_name": "example",
+  "model_info": {
+    "mode": "chat",
+    "context_length": 81920,
+    "max_input_tokens": 81920,
+    "supports_function_calling": true,
+    "supports_vision": true,
+    "supports_reasoning": true,
+    "supported_reasoning_efforts": ["off", "low", "high", "xhigh"],
+    "lmm": {
+      "name": "Example",
+      "reasoning": {"toggle": true, "levels": ["off", "low", "high", "xhigh"], "default": "high"},
+      "threshold": 56000,
+      "input": 72000
+    }
+  }
+}
+```
+
+- `max_input_tokens` 为当前实例上下文或启动计划容量，未知时省略。`supports_vision` 表示内置引擎的启动命令启用了视觉投影。`lmm.threshold` 为建议开始压缩的 token 数，`lmm.input` 为按 OpenCode 2.5 默认预留规则推算的输入窗口。未设置或无法换算的值为 `null`。
+- 模板只提供开关时，`reasoning` 包含 `toggle: true` 和空的 `levels`，可选 ID 为 `off`、`on`。无可调选项时 `reasoning` 为 `null`，可选 ID 为空。只有能从启动参数确定时才提供 `default`。
+- 共享入口的 `/v1/chat/completions` 接受模型列出的 `reasoning_effort`，支持开关的模型也接受 `chat_template_kwargs` 中唯一的布尔字段 `enable_thinking`。例如关闭思考可传 `{"chat_template_kwargs":{"enable_thinking":false}}`。不传时保持引擎默认设置。档位无效、两个选项矛盾或包含额外模板参数时，网关在加载前返回 400。
+
+#### 按档位选模型
+
+仅家庭共享入口提供 `/variants/v1`。只读取 ID 的 OpenAI 兼容客户端可直接使用以下接口，鉴权与 `/v1` 相同。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/variants/v1/models` | 返回原始 ID 和每个可选档位的 `模型ID:档位`。未识别出档位时只有原始 ID |
+| GET | `/variants/v1/models/{id}` | 查询单个条目。模型或档位不在当前目录中时返回 404 |
+| GET | `/variants/v1/model/info` | 同一列表的 LiteLLM 格式 |
+| POST | `/variants/v1/chat/completions` | 支持流式。示例：`{"model":"example:high","messages":[{"role":"user","content":"你好"}]}` |
+
+带后缀时不要同时指定 `reasoning_effort`、`chat_template_kwargs`、`reasoning` 或 `thinking`。冲突或档位无效返回 400，模型未授权返回 404。管理器用基础 ID 检查授权和复用实例，加载前按当前模板将档位转换为引擎参数。普通 `/v1` 目录和聊天接口只用原始 ID。
+
+此列表通过 ID 表达档位，`supports_reasoning: false` 表示无需再生成推理菜单。`context_length` 是实际上下文容量，`max_input_tokens` 优先使用 `lmm.input`，无法换算时使用实际容量。客户端可直接读取 `lmm.threshold` 作为压缩建议，具体执行由客户端决定。
+
+#### 从目录生成聊天请求
+
+下表给出 `POST /v1/chat/completions` 中与档位相关的字段，调用时还需提供网关的 `model` 和 `messages`。客户端应先读取所选模型的 `lmm.reasoning`，再生成参数。
+
+| 模型提供的控制方式 | 用户选择 | 请求体字段 |
+| --- | --- | --- |
+| 上例的四档强度和开关 | 高 | `{"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":true}}` |
+| 上例的四档强度和开关 | 关闭 | `{"reasoning_effort":"off","chat_template_kwargs":{"enable_thinking":false}}` |
+| 只有开关 | 开启 | `{"chat_template_kwargs":{"enable_thinking":true}}` |
+| 只有强度列表 | 低，且列表含 `low` | `{"reasoning_effort":"low"}` |
+| 任意模型 | 引擎默认值 | 省略这两个字段 |
+
+共享端支持更简单的用法：将 `supported_reasoning_efforts` 中选定的值直接作为 `reasoning_effort` 发送。管理器会补齐模板开关，只有开关时也会把 `off`、`on` 转换成布尔值。无可调选项时应隐藏档位选择器。目录里的 `lmm.input` 只用于计算客户端压缩窗口。
 
 ### Anthropic Messages
 
@@ -44,9 +117,11 @@
 
 支持流式（NDJSON）、`options` 里的常用采样参数、`images`、`tools`、`format`。不支持 `/api/pull`、`/api/create` 等管理模型文件的接口。
 
+`/api/tags` 返回可供缓存的元数据摘要。`/api/show` 返回相同的 `details`、有效的 `model_info.general.context_length` 和 `capabilities`。可调思考的模型包含 `thinking` 能力。默认值可确定时返回 `thinking.values` 和 `thinking.default`。[聊天](https://docs.ollama.com/api/chat)和[生成](https://docs.ollama.com/api/generate)均可传 `think` 选择布尔开关或模型支持的强度字符串。`null` 和省略该字段都会使用引擎默认值。引擎返回的思考内容分别放在 `message.thinking` 和 `thinking`。
+
 ## 管理接口 `/lmm`
 
-全部管理接口仅限本机。`{client}` 支持 `opencode` 和 `open-webui`。返回 `state` 和 `auto_sync`，能确定目标文件时还返回 `path`。OpenCode 2 额外返回管理器生成的 `config.providers.lmm`，网关密钥通过环境变量 `LMM_API_KEY` 提供。Open WebUI 返回目标地址 `url`，启用网关鉴权时首次连接会将密钥写入本机数据库。接口不会返回客户端的密钥。
+全部管理接口仅限本机。`{client}` 支持 `opencode` 和 `open-webui`。返回 `state` 和 `auto_sync`，能确定目标文件时还返回 `path`。OpenCode 2 额外返回管理器生成的 `config.providers.lmm`。可识别推理档位的模型在 `models.<id>.variants` 中列出档位 `id` 及对应的请求体字段 `body`。未选择档位时沿用引擎默认值。网关密钥通过环境变量 `LMM_API_KEY` 提供。Open WebUI 返回目标地址 `url`，启用网关鉴权时首次连接会将密钥写入本机数据库。接口不会返回客户端的密钥。
 
 `current` 表示配置一致，未探测模型推理。其余状态包括 `missing`（待添加）、`outdated`（可更新）、`empty`（暂无可用模型）、`manual`（手动合并）、`modified`（检测到外部改动，暂停写入）、`not_found`（未找到数据库）、`multiple`（多个实例）、`disabled`（已停用）、`limited`（压缩被关闭或超过当前上限）和 `unavailable`（无法读取）。手动冲突暂停期间仍可关闭同步。本机配置文件损坏时需先修复。
 
@@ -56,7 +131,7 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors` |
+| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`。`capabilities` 按可选 ID 返回 `name`、`context`、`vision`、`efforts` 和远程压缩阈值上限 `cap` |
 | PUT | `/lmm/sharing` | `{"enabled":true,"models":["model-a"]}` 覆盖共享选择。首次开启需要选择模型。`{"enabled":false}` 关闭共享并保留选择和密钥 |
 | POST | `/lmm/sharing/key/reveal` | `{}` 在开启时返回 `{"key":"…"}`，响应禁止缓存 |
 | POST | `/lmm/sharing/key/rotate` | `{}` 生成并返回新密钥，响应禁止缓存，旧密钥立即失效 |
@@ -67,12 +142,13 @@
 | PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true}`；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。保存到 settings.json，返回新的 status |
 | GET | `/lmm/clients/compaction` | 仅限本机。返回管理器保存的 `thresholds`，以网关模型 ID 为键，单位为 token |
 | PUT | `/lmm/clients/compaction` | 仅限本机。用 `{"thresholds":{"model-a":32000,"model-b":56000}}` 更新指定模型，未列出的保持原值。`null` 停止管理该模型。目标必须为正整数、低于容量且不超过启用同步的客户端上限，越界返回 422。返回保存值和 `opencode`、`open-webui` 各自的写入状态，`off` 表示关闭同步。保存成功后若某一端写入失败，保留目标值，修复后可重新保存 |
-| GET | `/lmm/clients/{client}` | 预览连接和自动同步状态。OpenCode 返回管理器的 `thresholds`、各模型可用上限 `caps`。Open WebUI 返回读到的模型阈值 `thresholds` 与全局上限 `cap`。关闭自动压缩时上限为 0 |
-| PUT | `/lmm/clients/{client}` | `{}` 立即应用并保留同步开关，`{"auto_sync":true}` 立即应用并开启同步，`{"auto_sync":false}` 关闭同步并保留客户端配置。无法安全合并或 OpenCode 无可用模型时，写入请求返回 409 |
+| POST | `/lmm/clients/opencode/export-plugin` | `{}` 将内置的 `lmm-remote.js` 导出到下载目录下的版本文件夹，返回 `path`。同内容可重复导出。已存在不同内容的同名文件或写入失败时返回 409 |
+| GET | `/lmm/clients/{client}` | 预览连接和自动同步状态。OpenCode 返回管理器的 `thresholds`、共享端建议 `remote_thresholds`、各模型可用上限 `caps`。Open WebUI 返回读到的模型阈值 `thresholds` 与全局上限 `cap`。关闭自动压缩时上限为 0 |
+| PUT | `/lmm/clients/{client}` | `{}` 立即应用并保留同步开关，`{"auto_sync":true}` 立即应用并开启同步，`{"auto_sync":false}` 关闭同步并保留客户端配置。无法安全合并或首次连接 OpenCode 无可用模型时，写入请求返回 409 |
 | POST | `/lmm/rescan` | 重新检测引擎、模型和外部服务 |
 | GET | `/lmm/model-dirs` | 返回最近一次扫描的 `folders`，每项含 `path`、`source`、`state` 和去重后的主模型数 `models`、草稿数 `drafts` |
 | POST | `/lmm/model-dirs` | `{"action":"add","path":"~/Models"}` 添加目录并返回最新扫描结果。对来源为 `app` 的目录可用 `remove`，对 `folder` 可用 `pause` 或 `resume`，路径取自查询结果 |
-| GET | `/lmm/models` | 全部模型及其运行状态 |
+| GET | `/lmm/models` | 全部模型及其运行状态。来自另一台管理器的模型带有 `remote_capabilities`，包含 `context`、`efforts`、`threshold`、`vision`。未提供能力的外部模型该字段为 `null` |
 | GET | `/lmm/models/{id}` | 单个模型，包括保存的参数、可用引擎的参数表、`effective`（下次加载实际会传的参数，`sources` 标出每项是 `saved`、`script`（来自记住的启动脚本）还是 `auto`；`script_path` 是记住的脚本；`context_source` 是上下文长度的来源：`set` 你设的、`script` 启动脚本、`fit` 按内存自动、`auto` 固定默认、`engine` 没传由引擎决定）和 `running`（正在运行的进程用的参数，没运行时是 null） |
 | POST | `/lmm/models/{id}/load` | `{"params": {...}, "make_room": false, "force": false}`；params 可省略，省略时用保存的参数。返回实例信息，`unloaded` 列出为它卸载的模型，`warnings` 列出 `over_budget`、`memory_capped`、`memory_pressure_risk` 等提示 |
 | POST | `/lmm/models/{id}/unload` | `{}` 仅卸载空闲模型，忙时返回 409。用户确认后传 `{"force":true}` 中断请求并卸载 |
@@ -81,13 +157,13 @@
 | POST | `/lmm/models/{id}/preview` | 返回启动命令、内存估计和预算，不启动。`est_memory_bytes` 为占用估算，`required_bytes` 为启动所需预算，`budget_bytes` 为本次预算，`pressure_limited` 表示系统内存压力是否降低了上限。`kv_bytes` 为 KV 缓存估算（未知时为 null），`projector_bytes` 为选中的视觉投影文件大小。`memory_warning` 在 Apple 芯片上预估占用超过系统当前可用值且引擎未设内存上限时返回 `memory_pressure_risk`，其余情况为 null |
 | POST | `/lmm/models/{id}/import` | `{"command": "启动命令或整个启动脚本"}`、`{"path": "~/bin/start-model"}`（读这台电脑上的脚本，能解析 `$0` 和引入的配置文件）或 `{"scan": true}`（在正在运行的进程里找用这个模型的）；返回读出的 `engine`、`values`、`draft_model`、`extra_args`，`read`（读出的项数，和界面提示里的数一致）、`matched`（认出的参数个数，也算上值读不出的，用来判断是哪个引擎），以及 `unresolved`（用了读不出的变量的参数）。参数本身不保存；按 `path` 读成功时会记住这个脚本（`remembered: true`），以后加载时没保存的参数从它读 |
 | DELETE | `/lmm/models/{id}/script` | `{}`；不再从记住的启动脚本读参数 |
-| GET | `/lmm/models/{id}/monitor?logs_since=N&recent=N` | 实时监控：`active`、`live`（进行中的请求：`phase` 是 `prompt` 读提示或 `generating` 生成中，`elapsed_ms`、`tokens`、`ttft_ms`、`gen_tps`（首字以来的平均）、`current_tps`（最近 5 秒，停住时为 0）、`prompt_estimate`，最早一个请求还带 llama.cpp 日志里的 `prompt_done`/`prompt_total`）、`paged_out`（`in_memory_bytes`、`peak_bytes`，模型文件被挤出内存时才有）、`slots`、`queued`、`totals`、`last`、`recent`（最近的请求，含首字时间、生成和读提示速度、出错和中途停止）、`process`（实测内存和 CPU；`mapped_bytes` 是其中映射进内存的模型文件，活动监视器的“内存”列不算这部分）、`resources`（每 2 秒一个点）、`context`（`size`、`source`、`set`、`engine_reported`、`model_max`、`last_tokens`）、`logs`（`lines`，`next` 传回 `logs_since` 只拿新行） |
+| GET | `/lmm/models/{id}/monitor?logs_since=N&recent=N` | 实时监控：`active`、`live`（进行中的请求：`phase` 是 `prompt` 读提示或 `generating` 生成中，`elapsed_ms`、`tokens`、`ttft_ms`、`gen_tps`（首字以来的平均）、`current_tps`（最近 5 秒，停住时为 0）、`prompt_estimate`，最早一个请求还带 llama.cpp 日志里的 `prompt_done`/`prompt_total`）、`paged_out`（`in_memory_bytes`、`peak_bytes`，模型文件被挤出内存时才有）、`slots`、`queued`、`totals`、`last`、`recent`（最近的请求，含首字时间、生成和读提示速度、出错和中途停止）、`process`（最近一次采样）、`resources`（每 2 秒一个点，保留最近 150 个点，字段见下文）、`context`（`size`、`source`、`set`、`engine_reported`、`model_max`、`last_tokens`）、`logs`（`lines`，`next` 传回 `logs_since` 只拿新行） |
 | POST | `/lmm/models/{id}/bench` | 对已加载的模型测速，返回任务 id |
 | POST | `/lmm/models/{id}/autotune` | `{"goal": "speed" 或 "context", "max_trials": 10}`，模型要先卸载，返回任务 id |
 | GET | `/lmm/jobs/{id}` | 任务进度和结果 |
 | GET | `/lmm/strays` | 没人管的引擎进程（父进程已经不在了）：`pid`、`engine_id`、`engine_name`、`memory_bytes`、`command_line`、`model_file` |
 | POST | `/lmm/strays/{pid}/stop` | `{}`；先重新确认它还是没人管的引擎，再停止（Ctrl+C，3 秒后 SIGTERM，10 秒后强制结束）。不是的话返回 409 |
-| GET | `/lmm/engines` | 引擎检测结果和完整描述 |
+| GET | `/lmm/engines` | `status` 和 `installed` 保留已配置引擎的状态和完整描述。与 `/lmm/status` 一样，`discovered` 单独列出启动或重新检测时发现的其他程序，每项包含 `id`、`name`、`path`、向导预设 `preset`、建议地址 `base_url`（本机预设为 null）。`cli_only` 表示仅找到配套命令行工具。`service_status` 是默认地址的自动探测结果，取值为 `unchecked`、`unreachable`、`auth_required`、`invalid_response` 或 `online`，本机预设为 null。有效的空列表也算在线。服务类型不再按端口推断 |
 | POST | `/lmm/engines/validate` | `{"toml": "..."}` 检查描述文件 |
 | POST | `/lmm/engines` | `{"toml": "..."}` 或 `{"manifest": {...}}`，可带 `program_path`（填路径设置程序，空字符串清除，不带则不变）和 `replaces`（修改时原来的 id）。保存到配置目录并重新检测 |
 | GET | `/lmm/engines/presets` | 向导第一步的类型：`llamacpp-custom`、`mlx-lm`、`koboldcpp`、`remote`、`custom`，各带说明、`supported_here` 和一份可改的描述 |
@@ -96,10 +172,17 @@
 | PUT | `/lmm/engines/{id}/path` | 仅适用于本机支持的内置引擎。`{"path":"~/bin/llama-server"}` 保存程序路径后重新检测，空字符串清除界面设置。成功返回 `{"ok":true}` |
 | GET | `/lmm/engines/{id}/manifest` | 一个引擎的描述文件原文、`user_file`、`overrides_builtin`、`program_path`、`in_use` |
 | DELETE | `/lmm/engines/{id}` | `{}`；只删自己加的（或对内置引擎的修改），正在运行模型时返回 409 |
-| GET | `/lmm/remotes` | 转发的外部服务：`name`、`base_url`、`has_key`、`source`（`app` 或 `config`）、`models` |
-| POST | `/lmm/remotes/test` | `{"base_url": "...", "api_key": "..."}` 测试连接，返回规范化的地址和模型列表；本程序自己的地址会被拒绝 |
-| POST | `/lmm/remotes` | `{"name": "...", "base_url": "...", "api_key": "..."}` 测试后保存到 settings.json |
+| GET | `/lmm/remotes` | 外部服务的 `name`、`base_url`、`has_key`、`source`（`app` 或 `config`）、`models`、`service_status` 和 `lmm_catalog`。识别到另一台管理器时 `lmm_catalog` 为 true。系统约每 10 秒刷新其目录。`found` 为自动探测到的服务 |
+| POST | `/lmm/remotes/test` | `{"base_url": "...", "api_key": "..."}` 测试连接，返回规范化的地址、模型列表和布尔值 `lmm_catalog`。本机回环网关地址会被拒绝 |
+| POST | `/lmm/remotes` | `{"name": "...", "base_url": "...", "api_key": "..."}` 通过检测后按名称添加或替换 `settings.json` 中的连接，返回 `ok`、`name`、`base_url`、`models`、`lmm_catalog`。更换凭据时需提交新密钥 |
 | DELETE | `/lmm/remotes/{name}` | `{}`；只能删界面里加的 |
+
+接收端只对已识别的管理器定时刷新。共享端不可达、凭据失效或响应无效时，该连接暂时没有可用模型。`GET /lmm/remotes` 的 `servers[].service_status` 分别为 `unreachable`、`auth_required` 或 `invalid_response`。有效的空目录仍为 `online`。恢复后接收端重新同步，已删除的连接停止刷新。
+
+模型监控的 `process` 和 `resources[]` 都统计引擎及其子进程的 `cpu_percent`、`memory_bytes` 和 `vram_bytes`。
+`mapped_bytes` 是 `memory_bytes` 中映射进内存的文件部分，macOS 活动监视器的“内存”列不计入这部分。
+Windows 的 `vram_bytes` 为各显卡的专用显存占用之和。实测为零时返回 0，无法读取或平台不支持时返回 null。
+Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`，CPU 和 GPU 共享内存，`vram_bytes` 为 null。
 
 加载时的内存处理：
 

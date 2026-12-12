@@ -415,6 +415,7 @@ mod windows_job {
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
             if ok == 0 {
+                windows_sys::Win32::Foundation::CloseHandle(h);
                 return None;
             }
             Some(Job(h))

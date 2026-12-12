@@ -207,8 +207,15 @@ document.addEventListener("click", async (e) => {
 
 async function refreshModels() {
   const r = await api("/lmm/models");
+  const peerState = list => JSON.stringify(list.filter(m => m.remote_capabilities)
+    .map(m => [m.id, m.display_name, m.remote_capabilities]).sort(([a], [b]) => a.localeCompare(b)));
+  const changed = peerState(models) !== peerState(r.models);
   models = r.models;
   renderModels();
+  if (changed && location.hash === "#connect" && $("#opencode")?.clientData) {
+    renderClient($("#opencode"));
+    renderClient($("#open-webui"));
+  }
 }
 
 function renderModels() {
@@ -229,6 +236,7 @@ function renderEmpty(panel, query) {
     return;
   }
   const installed = (status?.engines || []).filter(e => e.installed).map(e => e.name);
+  const discovered = (status?.discovered || []).filter(e => !e.cli_only).map(e => e.name);
   const drafts = models.filter(m => m.is_draft).length;
   const header = drafts ? "还需要一个主模型" : "添加你的第一个模型";
   const message = drafts
@@ -242,7 +250,9 @@ function renderEmpty(panel, query) {
       <a class="btn" href="#engines">${installed.length ? "管理引擎" : "设置推理引擎"}</a></div>
     <div class="welcome-engine">${installed.length
       ? `<i class="dot ready"></i>已检测到 ${esc(installed.join("、"))}`
-      : "未检测到本机引擎。已有 llama-server 或 splash 时，请指定程序路径。"}
+      : discovered.length
+        ? `发现 ${esc(discovered.join("、"))}，可在「推理引擎」中设置。`
+        : "未检测到本机引擎。已有 llama-server 或 splash 时，请指定程序路径。"}
     </div>
   </div>`;
   if (panel.innerHTML !== html) panel.innerHTML = html;
@@ -318,7 +328,7 @@ function folderRow(folder) {
     <div class="folder-info">
       <div class="row"><strong>${esc(title)}</strong>${names[source] ? `<span class="muted small">${names[source]}</span>` : ""}</div>
       <div class="mono muted">${esc(path)}</div>
-      <div class="small">${results.join(" · ")}${warning ? ` <span class="fail">${warning}</span>` : ""}</div>
+      <div class="small">${results.join("，")}${warning ? ` <span class="fail">${warning}</span>` : ""}</div>
     </div>
     ${action ? `<button class="btn small ${action === "remove" ? "danger" : ""}" data-folder="${action}" data-path="${esc(path)}">${labels[action]}</button>` : ""}
   </div>`;
@@ -560,8 +570,13 @@ document.addEventListener("toggle", (e) => {
   const id = e.target?.dataset?.fail;
   if (id) e.target.open ? openFails.add(id) : openFails.delete(id);
 }, true);
+// Format engine output for display only. Keep the original log buffer intact.
+function logText(value) {
+  return String(value ?? "").replace(/[ \t]+\u00b7[ \t]+/g, "  ");
+}
+
 function failText(id, detail) {
-  const lines = String(detail || "").split("\n").filter((l) => l.trim());
+  const lines = logText(detail).split("\n").filter((l) => l.trim());
   const first = loadHint(detail) || lines.shift() || "加载失败";
   if (!lines.length) return `<div class="small fail">${esc(first)}</div>`;
   return `<details class="small fail" data-fail="${esc(id)}" ${openFails.has(id) ? "open" : ""}>
@@ -870,9 +885,9 @@ async function runJob(path, body) {
 }
 
 function jobHtml(j) {
-  const lines = (j.progress || []).map((l) => `<div>${esc(l)}</div>`).join("");
+  const lines = (j.progress || []).map((l) => `<div>${esc(logText(l))}</div>`).join("");
   let res = "";
-  if (j.status === "failed") res = `<p style="color:var(--bad)">${esc(j.error)}</p>`;
+  if (j.status === "failed") res = `<p style="color:var(--bad)">${esc(logText(j.error))}</p>`;
   if (j.status === "done" && j.result) {
     const r = j.result;
     if (r.decode_tps !== undefined) {
@@ -894,7 +909,7 @@ async function renderLogs() {
       const box = $("#logbox");
       if (!box) return;
       const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
-      box.textContent = r.lines.join("\n") || "暂无输出";
+      box.textContent = logText(r.lines.join("\n")) || "暂无输出";
       if (stick) box.scrollTop = box.scrollHeight;
     } catch (e) { const box = $("#logbox"); if (box) box.textContent = "模型未加载"; return; }
     setTimeout(pull, 1500);
@@ -967,24 +982,58 @@ function speedChart(recent) {
     ${labels}<div class="xlabels">${axLabel("较早", 0.5, H - 12)}${axLabel("最新", 99.5, H - 12, "end")}</div></div>`;
 }
 
-// Memory (filled) and CPU (dashed) over the last five minutes.
-function resourceChart(samples) {
+function usageSize(bytes) {
+  if (bytes === 0) return "0 GiB";
+  if (bytes > 0 && bytes < 0.05 * 1024 ** 3) return "<0.1 GiB";
+  return gb(bytes);
+}
+
+function resourceLegend(proc, unified) {
+  const ram = unified ? "统一内存" : "内存";
+  const vram = proc && proc.vram_bytes == null ? "暂无数据" : usageSize(proc?.vram_bytes);
+  return `<span><i class="ram"></i>${ram} ${esc(usageSize(proc?.memory_bytes))}</span>
+    ${unified ? "" : `<span><i class="vram"></i>专用显存 ${esc(vram)}</span>`}
+    <span><i class="cpu"></i>CPU</span>`;
+}
+
+// RAM and dedicated VRAM share a GiB scale. CPU uses its own percentage scale.
+function resourceChart(samples, unified) {
   const W = 600, H = 150, pad = 4;
   if (samples.length < 2) return `<div class="chart-empty">采集中…</div>`;
   const t1 = samples[samples.length - 1].t, t0 = Math.min(samples[0].t, t1 - 60000);
   const x = (t) => pad + ((t - t0) / (t1 - t0 || 1)) * (W - pad * 2);
-  const maxMem = Math.max(...samples.map((s) => s.memory_bytes), 1) * 1.15;
+  const peakMem = Math.max(...samples.map((s) => s.memory_bytes));
+  const vramValues = unified ? [] : samples.map((s) => s.vram_bytes).filter(Number.isFinite);
+  const peakVram = vramValues.length ? Math.max(...vramValues) : null;
+  const maxMem = Math.max(peakMem, peakVram ?? 0, 1) * 1.15;
   const maxCpu = Math.max(100, ...samples.map((s) => s.cpu_percent)) * 1.1;
-  const mem = smoothPath(samples.map((s) => [x(s.t), H - 18 - (s.memory_bytes / maxMem) * (H - 30)]));
+  const y = (bytes) => H - 18 - (bytes / maxMem) * (H - 30);
+  const mem = smoothPath(samples.map((s) => [x(s.t), y(s.memory_bytes)]));
+  // Start a new segment after a missing measurement.
+  let vram = "";
+  if (vramValues.length) {
+    let start = true;
+    for (const s of samples) {
+      if (Number.isFinite(s.vram_bytes)) {
+        vram += `${start ? "M" : "L"}${x(s.t).toFixed(1)},${y(s.vram_bytes).toFixed(1)}`;
+        start = false;
+      } else {
+        start = true;
+      }
+    }
+  }
   const cpu = smoothPath(samples.map((s) => [x(s.t), H - 18 - (s.cpu_percent / maxCpu) * (H - 30)]));
   const span = Math.round((t1 - t0) / 60000);
+  const gpuNote = unified ? "CPU 和 GPU 共享内存" : peakVram == null ? "" : `显存最高 ${usageSize(peakVram)}`;
   return `<div class="chart-wrap"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
     <defs><linearGradient id="memfill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:var(--accent);stop-opacity:.32"/><stop offset="1" style="stop-color:var(--accent);stop-opacity:0"/></linearGradient></defs>
     <g class="tick"><line x1="0" x2="${W}" y1="${H - 18}" y2="${H - 18}"/></g>
     <path d="${mem} L${x(t1)},${H - 18} L${x(samples[0].t)},${H - 18} Z" fill="url(#memfill)"/>
-    <path d="${mem}" class="line mem" vector-effect="non-scaling-stroke"/>
+    <path d="${mem}" class="line ram" vector-effect="non-scaling-stroke"/>
+    ${vram ? `<path d="${vram}" class="line vram" vector-effect="non-scaling-stroke"/>` : ""}
     <path d="${cpu}" class="line cpu" vector-effect="non-scaling-stroke"/></svg>
-    ${axLabel(`内存最高 ${gb(Math.max(...samples.map((s) => s.memory_bytes)))}`, 0.5, 0)}
+    ${axLabel(`内存最高 ${usageSize(peakMem)}`, 0.5, 0)}
+    ${gpuNote ? axLabel(gpuNote, 99.5, 0, "end") : ""}
     ${axLabel(span >= 1 ? span + " 分钟前" : "1 分钟前", 0.5, H - 12)}${axLabel("现在", 99.5, H - 12, "end")}</div>`;
 }
 
@@ -1067,7 +1116,7 @@ function drawMonitor(d) {
       <div class="mon-grid" id="mon-stats"></div>
       <div class="mon-charts">
         <div class="glass-inset panel"><div class="panel-title">生成速度 <span class="muted small">tok/s</span></div><div id="mon-speed"></div></div>
-        <div class="glass-inset panel"><div class="panel-title">资源占用 <span class="legend"><i class="mem"></i>内存 <i class="cpu"></i>CPU</span></div><div id="mon-res"></div></div>
+        <div class="glass-inset panel"><div class="panel-title">资源占用 <span class="legend" id="mon-legend"></span></div><div id="mon-res"></div></div>
       </div>
       <div class="glass-inset panel" id="mon-ctx"></div>
       <div class="glass-inset panel"><div class="panel-title">最近请求</div><div id="mon-recent" class="mon-table"></div></div>
@@ -1106,8 +1155,9 @@ function drawMonitor(d) {
     : cur?.ttft_ms
       ? statTile("读提示速度", fmtTps(cur.prompt_total ? cur.prompt_total / Math.max(0.01, cur.ttft_ms / 1000) : null), " tok/s", `首字 ${fmtMs(cur.ttft_ms)}${cur.prompt_total ? `，输入 ${fmtNum(cur.prompt_total)} token` : ""}`, sparkline(recent.map((r) => r.prompt_tps).reverse(), "var(--warn)"))
       : statTile("读提示速度", fmtTps(last?.prompt_tps), " tok/s", last?.ttft_ms != null ? `首字 ${fmtMs(last.ttft_ms)}` : "首字 –", sparkline(recent.map((r) => r.prompt_tps).reverse(), "var(--warn)"));
+  const unified = status?.hardware?.unified_memory === true;
   const memTile = d.managed
-    ? statTile("内存", proc ? gb(proc.memory_bytes).replace(" GiB", "") : "–", proc ? " GiB" : "", proc ? memNote(proc, d) : "正在测量…", sparkline(res.map((s) => s.memory_bytes), "var(--accent)"))
+    ? statTile(unified ? "统一内存" : "内存", proc ? esc(usageSize(proc.memory_bytes).replace(" GiB", "")) : "–", proc ? " GiB" : "", proc ? memNote(proc, d) : "正在测量…", sparkline(res.map((s) => s.memory_bytes), "var(--accent)"))
     : statTile("内存", "–", "", "外部服务");
   $("#mon-stats").innerHTML =
     genTile +
@@ -1116,7 +1166,8 @@ function drawMonitor(d) {
     memTile;
 
   $("#mon-speed").innerHTML = speedChart(recent);
-  $("#mon-res").innerHTML = d.managed ? resourceChart(res) : `<div class="chart-empty">外部服务无资源数据</div>`;
+  $("#mon-legend").innerHTML = d.managed ? resourceLegend(proc, unified) : "";
+  $("#mon-res").innerHTML = d.managed ? resourceChart(res, unified) : `<div class="chart-empty">外部服务无资源数据</div>`;
 
   const ctx = d.context || {};
   const pct = ctx.size && ctx.last_tokens ? Math.min(100, (ctx.last_tokens / ctx.size) * 100) : 0;
@@ -1143,7 +1194,7 @@ function drawMonitor(d) {
         <td>${clock(r.started_ms)}</td><td>${esc(API_NAME[r.api] || r.api)}${r.stream ? "" : " <span class='muted'>整段</span>"}</td>
         <td>${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}</td><td>${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
         <td>${fmtMs(r.ttft_ms)}</td><td><b>${fmtTps(r.gen_tps)}</b></td><td>${fmtMs(r.duration_ms)}</td>
-        <td>${r.error ? `<span class="pill bad" title="${esc(r.error)}">出错</span>` : r.aborted ? `<span class="pill">已停止</span>` : `<span class="pill ok">完成</span>`}</td></tr>`).join("")}</table>`
+        <td>${r.error ? `<span class="pill bad" title="${esc(logText(r.error))}">出错</span>` : r.aborted ? `<span class="pill">已停止</span>` : `<span class="pill ok">完成</span>`}</td></tr>`).join("")}</table>`
     : `<div class="chart-empty">暂无请求</div>`;
 
   if (d.logs) {
@@ -1154,7 +1205,7 @@ function drawMonitor(d) {
     const lb = $("#mon-log");
     if (lb && (d.logs.lines.length || !lb.textContent)) {
       const stick = lb.scrollTop + lb.clientHeight >= lb.scrollHeight - 20;
-      lb.textContent = mon.logs.join("\n") || (d.managed ? "暂无输出" : "外部服务没有日志。");
+      lb.textContent = logText(mon.logs.join("\n")) || (d.managed ? "暂无输出" : "外部服务没有日志。");
       if (stick) lb.scrollTop = lb.scrollHeight;
     }
   }
@@ -1206,15 +1257,26 @@ async function refreshSharing() {
 function renderSharing(panel, state, choosing = false) {
   panel.snapshot = JSON.stringify(state);
   panel.editing = choosing;
+  panel.sharing = state;
+  const guideOpen = $("#lan-opencode", panel)?.open;
   const { enabled, addresses, models: selected, available } = state;
+  const previous = $("#lan-address", panel)?.value;
+  const address = addresses.includes(previous) ? previous : addresses[0];
   const active = enabled && addresses.length > 0;
   const errors = {
     key: "密钥不可用。请检查配置目录权限，或重新生成密钥后再开启共享。",
     configuration: "共享已暂停，请到「本机状态」检查配置文件。",
     no_network: "没有可用的家庭网络地址，连接后会自动重试。",
   };
-  const rows = [["OpenAI", "/v1"], ["Anthropic", ""], ["Ollama", ""]];
+  const rows = [["OpenAI", "/v1"], ["按档位选模型", "/variants/v1"], ["OpenCode", "/opencode"], ["Anthropic", ""], ["Ollama", ""]];
   const showOptions = enabled || choosing;
+  const modelOption = id => {
+    const info = state.capabilities?.[id];
+    const context = info?.context ? `${fmtNum(info.context)} tokens` : "上下文待引擎确认";
+    const levels = info?.efforts?.length ? `，推理档位 ${esc(info.efforts.join(" / "))}` : "";
+    return `<label class="switch-row"><input type="checkbox" value="${esc(id)}" ${selected.includes(id) ? "checked" : ""}>
+      <span>${esc(id)}<br><span class="small muted">${context}${info?.vision ? "，支持图片" : ""}${levels}</span></span></label>`;
+  };
   panel.innerHTML = `
     <div class="row"><h3>家庭局域网</h3><span class="spacer"></span>
       <label class="switch-row">
@@ -1227,20 +1289,32 @@ function renderSharing(panel, state, choosing = false) {
     ${!enabled && state.errors.includes("key") ? '<button class="btn small" id="rotate-key">重新生成密钥</button>' : ""}
     ${!showOptions ? "" : `
       <p class="small muted">仅在可信家庭网络使用。HTTP 不加密，请勿将端口开放到互联网。</p>
-      ${addresses.length > 1 ? `<label>查看地址 <select id="lan-address" class="glass-input">${addresses.map(a => `<option>${esc(a)}</option>`).join("")}</select></label>` : ""}
+      ${addresses.length > 1 ? `<label>查看地址 <select id="lan-address" class="glass-input">${addresses.map(a => `<option ${a === address ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></label>` : ""}
       ${enabled ? `<dl class="kv">
         ${active ? rows.map(([name, suffix]) => `<dt>${name}</dt><dd class="row">
-          <code data-suffix="${suffix}">${esc(addresses[0] + suffix)}</code>
+          <code data-suffix="${suffix}">${esc(address + suffix)}</code>
           <button class="btn small copy-url">复制</button></dd>`).join("") : ""}
         <dt>访问密钥</dt><dd class="row"><code id="lan-key">••••••••••••</code>
           <button class="btn small" id="show-key">显示</button>
           <button class="btn small" id="copy-key">复制</button>
           <button class="btn small ghost" id="rotate-key">重新生成</button></dd>
       </dl>` : ""}
+      ${active ? `<p class="small muted">OpenAI 兼容客户端可以直接读取模型能力。如果客户端只能选模型，请使用「按档位选模型」地址，选择带 <code>:high</code> 等后缀的模型。原始模型 ID 沿用引擎默认设置。</p>` : ""}
+      ${enabled ? `<details id="lan-opencode" ${guideOpen ? "open" : ""}>
+        <summary>用 LiteLLM API key 连接 OpenCode</summary>
+        <p class="small muted">用 OpenCode 内置的 LiteLLM 直连，无需安装插件或单独运行 LiteLLM。</p>
+        <ol class="small">
+          <li>在另一台电脑的 OpenCode 中连接服务商，选择 <strong>LiteLLM → LiteLLM API key</strong>。
+            如果找不到 LiteLLM，请在全局 <code>opencode.json</code> 的 <code>experimental</code> 中加入 <code>"litellm": true</code>，保存后执行 <code>/reload</code>。</li>
+          <li>把上方的 OpenCode 地址填入 <code>LiteLLM proxy URL</code>，把访问密钥填入 API key。如果没有地址输入框，请确认预设的 LiteLLM 地址指向同一共享端，并以 <code>/opencode</code> 或 <code>/opencode/v1</code> 结尾。</li>
+          <li>在模型列表中选择 <code>litellm/模型 ID</code> 使用默认设置，或选带 <code>:off</code>、<code>:high</code> 等后缀的条目指定档位。</li>
+        </ol>
+        <p class="small muted">列表约每 10 分钟刷新。设置压缩阈值后，OpenCode 显示的是换算后的输入窗口。撤销共享会立即阻止新请求；重新生成密钥后请重新连接。</p>
+      </details>` : ""}
       <h4>共享模型</h4>
       <p class="small muted">家庭设备可按需加载勾选的本地模型。正在生成回复时不会自动切换模型。</p>
       ${state.unavailable_count ? '<p class="warn-line">部分原有模型或引擎已变更，请重新选择。</p>' : ""}
-      <div class="lan-models">${available.map(id => `<label class="switch-row"><input type="checkbox" value="${esc(id)}" ${selected.includes(id) ? "checked" : ""}>${esc(id)}</label>`).join("") ||
+      <div class="lan-models">${available.map(modelOption).join("") ||
         '<span class="muted">未找到可共享模型。请先添加可离线运行的内置引擎和本地模型。</span>'}</div>
       <div class="row"><button class="btn primary small" id="share-save">${enabled ? "保存选择" : "开启共享"}</button>
         <button class="btn ghost small" id="share-cancel">取消</button></div>
@@ -1298,6 +1372,7 @@ function renderSharing(panel, state, choosing = false) {
     panel.snapshot = "";
     await refreshSharing();
   };
+  renderCompaction();
   if (!enabled) return;
   if (find("#lan-address")) find("#lan-address").onchange = e => {
     panel.querySelectorAll("[data-suffix]").forEach(el => { el.textContent = e.target.value + el.dataset.suffix; });
@@ -1337,31 +1412,43 @@ function renderCompaction() {
   const code = $("#opencode")?.clientData;
   const web = $("#open-webui")?.clientData;
   if (!panel || !code || !web) return;
-  const models = Object.entries(code.config?.providers?.lmm?.models || {});
-  panel.hidden = !models.length;
+  const local = code.config?.providers?.lmm?.models || {};
+  const sharing = $("#sharing")?.sharing;
+  const shared = new Set(sharing?.enabled ? sharing.models : []);
+  const models = new Map(Object.entries(local));
+  for (const id of shared) {
+    const info = sharing.capabilities?.[id];
+    if (info) models.set(id, { name: info.name, limit: { context: info.context } });
+  }
+  panel.hidden = !models.size;
   if (panel.hidden) return;
   const drafts = new Map(Array.from(panel.querySelectorAll("input")).filter(el => el.value !== el.defaultValue).map(el => [el.name, el.value]));
   const targets = [web.auto_sync && "Open WebUI", code.auto_sync && "OpenCode"].filter(Boolean);
   panel.innerHTML = `<h3>上下文压缩阈值</h3>
-    ${models.map(([id, model]) => {
+    ${Array.from(models, ([id, model]) => {
       const context = model.limit?.context;
+      const remote = shared.has(id);
+      const onDevice = Object.hasOwn(local, id);
       const max = Math.min(context ? context - 1 : 0,
-        code.auto_sync ? (code.caps?.[id] ?? 0) : Infinity, web.auto_sync ? (web.cap ?? Infinity) : Infinity);
+        remote ? (sharing.capabilities?.[id]?.cap ?? 0) : Infinity,
+        onDevice && code.auto_sync ? (code.caps?.[id] ?? 0) : Infinity, onDevice && web.auto_sync ? (web.cap ?? Infinity) : Infinity);
       const value = code.thresholds?.[id];
+      const inherited = code.remote_thresholds?.[id];
       const existing = web.thresholds?.[id];
       const note = !context ? "未知容量" : !max ? "请检查客户端的自动压缩设置" :
         `容量 ${fmtNum(context)}，阈值上限 ${fmtNum(max)}`;
-      const hint = existing && existing !== value ? `Open WebUI 当前为 ${fmtNum(existing)}` : "";
+      const hint = existing && existing !== (value ?? inherited) ? `Open WebUI 当前为 ${fmtNum(existing)}` : "";
       return `<form class="threshold-row">
         <label title="${esc(id)}" for="threshold-${esc(id)}">${esc(model.name || id)}
-          <span class="small muted">${note}</span>
+          <span class="small muted">${note}${remote ? "，已共享" : ""}</span>
+          ${inherited ? `<span class="small muted">共享端建议 ${fmtNum(inherited)}，本机填写值优先</span>` : ""}
           ${hint ? `<span class="small muted">${hint}</span>` : ""}</label>
         <input class="glass-input" id="threshold-${esc(id)}" name="${esc(id)}" type="number" min="1" max="${max}" step="1"
-          placeholder="${esc(existing || "客户端默认")}" value="${esc(value ?? "")}" ${!max && !value ? "disabled" : ""}>
+          placeholder="${esc(inherited || existing || "客户端默认")}" value="${esc(value ?? "")}" ${!max && !value ? "disabled" : ""}>
         <span class="small muted">tokens</span><button class="btn small" ${!max && !value ? "disabled" : ""}>保存</button>
       </form>`;
     }).join("")}
-    <div class="small muted">${targets.length ? "保存后同步到 " + targets.join(" 和 ") : "自动同步已关闭，仅保存在管理器中"}。清空后保存可停止管理该模型的阈值。</div>`;
+    <div class="small muted">${targets.length ? "本机同步到 " + targets.join(" 和 ") : "本机自动同步已关闭"}。${shared.size ? "远程 OpenCode 会在刷新列表时获取共享模型的压缩建议。" : ""}清空后保存可停止管理该模型的阈值。</div>`;
   for (const form of panel.querySelectorAll("form")) {
     const input = $("input", form);
     if (drafts.has(input.name)) input.value = drafts.get(input.name);
@@ -1369,7 +1456,9 @@ function renderCompaction() {
       event.preventDefault();
       const threshold = input.value === "" ? null : input.valueAsNumber;
       if (threshold === null && !input.defaultValue) return toast("请填写压缩阈值");
-      if (threshold === null && !await ask("停止管理这个模型的压缩阈值？已开启同步的 OpenCode 将恢复默认输入窗口，Open WebUI 保留当前阈值。", [
+      const reset = code.remote_thresholds?.[input.name] ? "清除本机阈值？支持该阈值的客户端将使用共享端建议。" :
+        "停止管理这个模型的压缩阈值？已开启同步的 OpenCode 将恢复默认输入窗口，Open WebUI 保留当前阈值。";
+      if (threshold === null && !await ask(reset, [
         { label: "停止管理", value: true, primary: true },
       ])) return;
       const button = $("button", form);
@@ -1410,7 +1499,7 @@ function webuiDetails(data) {
 function openCodeDetails(provider, entries) {
   return `${entries.length ? `<details><summary>${entries.length} 个模型</summary>
     <div class="oc-models">${entries.map(([id, model]) => `<div title="${esc(id)}">
-      <span>${esc(model.name || id)}</span>
+      <span>${esc(model.name || id)}${model.variants?.length ? `<br><span class="muted">推理档位 ${esc(model.variants.map(v => v.id).join(" / "))}</span>` : ""}</span>
       ${model.limit ? `<span class="small muted">${fmtNum(model.limit.context)} tokens</span>` : ""}</div>`).join("")}</div></details>` : ""}
     ${entries.some(([, m]) => m.limit?.context <= 4096) ? '<p class="warn-line">部分模型上下文不超过 4,096 tokens，首次请求可能触发压缩。</p>' : ""}
     ${provider?.env ? '<p class="warn-line">请将 <code>LMM_API_KEY</code> 设为管理器密钥。</p>' : ""}`;
@@ -1454,9 +1543,9 @@ async function renderClient(card, body = null, recheck = true) {
   };
   const canSave = state === "missing" || state === "outdated";
   const saveId = isCode ? "oc-save" : "webui-save";
-  const scope = isCode ? "网关地址、模型列表、上下文容量和压缩阈值" : "网关地址和压缩阈值";
+  const scope = isCode ? "网关地址、模型列表、推理档位、上下文容量和压缩阈值" : "网关地址、推理档位和压缩阈值";
   card.innerHTML = `
-    <div class="row between"><h3>${name}</h3><span class="pill ${state === "current" ? "ok" : ""}">${labels[state]}</span></div>
+    <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : ""}">${labels[state]}</span></div>
     ${hint[state] ? `<p>${hint[state]}</p>` : ""}
     ${enabled || canSave || state === "current" ? `<label class="switch-row" title="同步${scope}，关闭后保留配置">
       <input class="sync" type="checkbox" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
@@ -1471,14 +1560,17 @@ async function renderClient(card, body = null, recheck = true) {
     </details>` : ""}`;
   if (body) {
     if (body.auto_sync === false) toast(`${name} 已关闭自动同步，保留现有配置`);
-    else toast(body.auto_sync ? `${name} 已开启自动同步` : `${name} 配置已写入`);
+    else {
+      const result = body.auto_sync ? "已开启自动同步" : "配置已写入";
+      toast(`${name} ${result}。${isCode ? "请重载 OpenCode 配置或重启客户端。" : "请刷新 Open WebUI。"}`);
+    }
   } else if (recheck && enabled && state === "outdated") {
     setTimeout(() => { if (card.isConnected && $(".sync", card)?.checked) renderClient(card, null, false); }, 950);
   }
   const write = async (payload) => {
     if (payload.auto_sync !== false) {
-      const target = isCode ? `更新 providers.lmm，包含 ${entries.length} 个模型。其他服务商和默认模型保持不变。`
-        : `配置管理器连接 ${data.url}。${status.gateway.auth_required ? "管理器密钥将保存在 Open WebUI 数据库中。" : ""}`;
+      const target = isCode ? `更新 providers.lmm，包含 ${entries.length} 个模型及可识别的推理档位。其他服务商和默认模型保持不变。`
+        : `配置管理器连接 ${data.url}，为可识别的模型补充推理档位，保留手动设置。${status.gateway.auth_required ? "管理器密钥将保存在 Open WebUI 数据库中。" : ""}`;
       const message = (canSave ? target : "") + (payload.auto_sync ? `允许管理器自动同步 ${name} 的${scope}。` : "");
       const ok = await ask(`${message}\n\n${path}`, [{ label: payload.auto_sync ? "开启自动同步" : "写入配置", value: true, primary: true }]);
       if (!ok) return;
@@ -1554,11 +1646,86 @@ function engineErrorText(msg) {
     [/own gateway address/, "这是本程序自己的地址。这里要填另一个服务的地址。"],
     [/cannot reach/, "连不上这个地址。确认服务已经在运行，地址和端口没写错。"],
     [/must start with http/, "地址要以 http:// 或 https:// 开头。"],
+    [/returned an invalid model list/, "服务没有返回有效的模型列表。请确认地址指向 OpenAI 兼容接口。"],
     [/answered HTTP/, "服务回答了，但不像 OpenAI 兼容接口（/models 出错）。"],
     [/is not valid|TOML|expected|missing field|unknown field/i, "描述文件有格式错误。"],
   ];
   const hit = rules.find(([re]) => re.test(m));
   return hit ? hit[1] : "没成功。";
+}
+
+const serviceLabels = {
+  unchecked: "未探测",
+  unreachable: "未响应",
+  invalid_response: "未返回有效的模型列表",
+  auth_required: "需要验证访问权限",
+  online: "已连接",
+};
+
+function renderProgram(program, servers) {
+  const url = program.base_url;
+  const configured = url && servers.find(s => s.base_url.replace(/\/$/, "") === url);
+  const state = configured?.service_status || program.service_status;
+  const card = document.createElement("div");
+  card.className = "glass card engine-row";
+  const port = url && new URL(url).port;
+  let hint = "可添加为本机引擎";
+  if (url) {
+    const source = program.cli_only ? "仅发现命令行工具" : "已找到程序";
+    const summary = serviceLabels[state] || "未探测";
+    if (configured) hint = `${source}，默认地址已配置，${summary}`;
+    else if (state === "online") hint = `${source}，默认端口 ${port} 检测到兼容服务`;
+    else hint = `${source}，默认端口 ${port} ${summary}`;
+  }
+  card.innerHTML = `<div style="flex:1;min-width:0">
+      <b>${esc(program.name)}</b> <span class="small muted">${esc(hint)}</span>
+      <div class="small muted mono ellipsis" title="${esc(program.path)}">${esc(program.path)}</div>
+    </div>`;
+  if (configured || state === "online") return card;
+
+  const action = document.createElement("button");
+  action.className = "btn small";
+  if (!url) {
+    action.textContent = "添加引擎";
+    action.onclick = () => openWizard(program);
+  } else {
+    const name = servers.some(s => s.name === program.name) ? "" : program.name;
+    if (state === "auth_required" || (state === "unchecked" && !program.cli_only)) {
+      action.textContent = state === "auth_required" ? "填写密钥" : "手动连接";
+      action.onclick = () => openWizard({ ...program, name });
+    } else {
+      action.textContent = state === "unchecked" ? "输入服务地址" : "使用其他地址";
+      action.onclick = () => openWizard({ ...program, name, base_url: "" });
+    }
+  }
+  card.append(action);
+  if (url && (state === "unreachable" || (program.cli_only && state === "unchecked"))) {
+    const help = document.createElement("div");
+    help.className = "small muted program-path";
+    if (program.cli_only) {
+      help.textContent = "请先通过 LM Studio 或 llmster 开启本地服务。";
+    }
+    help.textContent += state === "unchecked" ? "此端口未参与自动探测，请手动输入地址。" : "服务启动后点「重新检测」。";
+    card.append(help);
+  }
+  return card;
+}
+
+function renderConnection(s) {
+  const online = s.service_status === "online";
+  const summary = online && s.models.length
+    ? `${s.models.length} 个模型：${s.models.join("、")}`
+    : online ? "已连接，暂无模型" : serviceLabels[s.service_status] || "未探测";
+  const source = s.source === "app"
+    ? `${s.lmm_catalog ? `<button class="btn small" data-remote-edit="${esc(s.name)}" data-url="${esc(s.base_url)}">重新连接</button>` : ""}
+       <button class="btn small danger" data-remote-del="${esc(s.name)}">删除</button>`
+    : `<span class="small muted">${s.source === "auto" ? "自动检测" : "配置文件"}</span>`;
+  return `<div class="glass card engine-row">
+      <span class="dot ${online ? "ready" : "failed"}"></span>
+      <div style="flex:1;min-width:0"><b>${esc(s.name)}</b> <span class="muted small mono">${esc(s.base_url)}</span>${s.has_key ? ' <span class="tag">有密钥</span>' : ""}
+        <div class="small muted ellipsis">${esc(summary)}</div>
+        ${s.lmm_catalog ? `<div class="small muted">${online ? "自动同步共享模型和推理档位" : s.service_status === "auth_required" ? "请重新连接并输入新的共享密钥" : "恢复连接后自动同步"}</div>` : ""}</div>
+      ${source}</div>`;
 }
 
 async function renderEngines() {
@@ -1584,15 +1751,32 @@ async function renderEngines() {
   }).join("");
   $("#engines").innerHTML = rows || `<p class="muted">暂无引擎</p>`;
   const servers = rem.servers || [];
-  $("#remotes").innerHTML = servers.length
-    ? servers.map((s) => `<div class="glass card engine-row">
-        <span class="dot ${s.models.length ? "ready" : "failed"}"></span>
-        <div style="flex:1;min-width:0"><b>${esc(s.name)}</b> <span class="muted small mono">${esc(s.base_url)}</span>${s.has_key ? ` <span class="tag">有密钥</span>` : ""}
-          <div class="small muted ellipsis">${s.models.length ? `${s.models.length} 个模型：${esc(s.models.join("、"))}` : "无法连接或暂无模型"}</div></div>
-        ${s.source === "app" ? `<button class="btn small danger" data-remote-del="${esc(s.name)}">删除</button>` : `<span class="small muted" title="在配置文件 config.toml 里">配置文件</span>`}
-      </div>`).join("")
-    : `<p class="muted">暂无连接</p>`;
+  const programs = r.discovered || [];
+  const list = $("#discovered");
+  list.innerHTML = programs.length ? "<h3>本机发现的其他程序</h3>" : "";
+  for (const program of programs) list.append(renderProgram(program, servers));
+  renderRemotes(rem);
 }
+
+function renderRemotes({ servers = [], found = [] }) {
+  const urls = new Set(servers.map(s => s.base_url.replace(/\/$/, "")));
+  const detected = found.filter(s => !urls.has(s.base_url));
+  const connections = servers.concat(detected.map(s => ({ ...s, name: s.kind, source: "auto", service_status: "online" })));
+  const panel = $("#remotes");
+  const html = connections.length
+    ? connections.map(renderConnection).join("")
+    : `<p class="muted">暂无连接</p>`;
+  if (html !== panel.snapshot) panel.innerHTML = html;
+  panel.snapshot = html;
+  panel.hasPeers = servers.some(s => s.lmm_catalog);
+}
+
+setInterval(async () => {
+  if (location.hash !== "#engines" || !$("#remotes")?.hasPeers || wz) return;
+  try {
+    renderRemotes(await api("/lmm/remotes"));
+  } catch { /* The main status poll reports gateway disconnections. */ }
+}, 10000);
 
 async function showProgramPath(button) {
   const row = button.closest(".engine-row");
@@ -1643,9 +1827,10 @@ async function showProgramPath(button) {
 }
 
 document.addEventListener("click", async (e) => {
-  const t = e.target.closest("[data-eng-path],[data-eng-edit],[data-eng-del],[data-remote-del],#add-engine");
+  const t = e.target.closest("[data-eng-path],[data-eng-edit],[data-eng-del],[data-remote-del],[data-remote-edit],#add-engine");
   if (!t) return;
   if (t.id === "add-engine") return openWizard();
+  if (t.dataset.remoteEdit) return openWizard({ preset: "remote", name: t.dataset.remoteEdit, base_url: t.dataset.url });
   if (t.dataset.engPath) {
     t.disabled = true;
     try { await showProgramPath(t); }
@@ -1675,12 +1860,25 @@ document.addEventListener("click", async (e) => {
   }
 });
 
-async function openWizard() {
+async function openWizard(program = null) {
   wz = { step: 1, presets: [], preset: null, manifest: null, toml: "", tomlDirty: false, program: "", idTouched: false,
     notices: [], found: null, model: "", test: null, editId: null, remote: { name: "", base_url: "", api_key: "", result: null } };
   $("#wizard").classList.remove("hidden");
   wzRender();
-  try { wz.presets = (await api("/lmm/engines/presets")).presets; } catch (e) { wz.error = e.message; }
+  const wizard = wz;
+  try {
+    wizard.presets = (await api("/lmm/engines/presets")).presets;
+    if (wz !== wizard) return;
+    if (program) {
+      if (program.preset === "remote") {
+        wizard.remote.name = program.name;
+        wizard.remote.base_url = program.base_url;
+      } else {
+        wizard.program = program.path;
+      }
+      return wzPickPreset(program.preset);
+    }
+  } catch (e) { wizard.error = e.message; }
   wzRender();
 }
 
@@ -1774,7 +1972,7 @@ function wzStep3() {
   const list = wzModels();
   const t = wz.test;
   let result = "";
-  if (t?.status === "running") result = `<div class="wz-progress glass-inset"><div class="spinner"></div><div>${(t.progress || []).slice(-6).map((l) => `<div class="small mono">${esc(l)}</div>`).join("")}</div></div>`;
+  if (t?.status === "running") result = `<div class="wz-progress glass-inset"><div class="spinner"></div><div>${(t.progress || []).slice(-6).map((l) => `<div class="small mono">${esc(logText(l))}</div>`).join("")}</div></div>`;
   else if (t?.status === "done") {
     const r = t.result || {};
     result = `<div class="wz-result ok glass-inset"><b>${r.model_id ? "试启动成功，进程已停止" : "程序检查通过"}</b>
@@ -1787,7 +1985,7 @@ function wzStep3() {
         ${r.command_line ? `<dt>启动命令</dt><dd class="mono small">${esc(r.command_line)}</dd>` : ""}
       </dl></div>`;
   } else if (t?.status === "failed") {
-    const [first, ...rest] = String(t.error || "").split("\n\n");
+    const [first, ...rest] = logText(t.error).split("\n\n");
     result = `<div class="wz-result bad-box glass-inset"><b>${esc(engineErrorText(first))}</b><div class="small muted mono">${esc(first)}</div>
       ${rest.length ? `<pre class="fail-log">${esc(rest.join("\n\n"))}</pre>` : ""}</div>`;
   }
@@ -1825,8 +2023,9 @@ function wzStep4() {
 function wzRemoteForm() {
   const r = wz.remote;
   return `<div class="wz-form">
+      <p class="wide small muted">连接另一台 Local Model Manager 时，请填写家庭局域网中的 OpenAI 地址和访问密钥。</p>
       <label title="模型名将附加 @名称">名称<input class="glass-input" data-r="name" value="${esc(r.name)}" placeholder="例如 Ollama"></label>
-      <label class="wide">地址<input class="glass-input mono" data-r="base_url" value="${esc(r.base_url)}" placeholder="http://127.0.0.1:11434/v1">
+      <label class="wide">地址<input class="glass-input mono" data-r="base_url" value="${esc(r.base_url)}" placeholder="输入服务地址，例如 http://localhost:8080/v1">
         <span class="row chips">${(wz.preset.examples || []).map((x) => `<button class="chip" data-example="${esc(x.base_url)}" data-ename="${esc(x.name)}">${esc(x.name)}</button>`).join("")}</span></label>
       <label class="wide">API 密钥<input class="glass-input mono" type="password" data-r="api_key" value="${esc(r.api_key)}" placeholder="可选" autocomplete="off"></label>
     </div>
@@ -1838,6 +2037,7 @@ function wzRemoteTest() {
   const r = wz.remote, res = r.result;
   let box = `<div class="wz-progress glass-inset"><div class="spinner"></div><div class="small">正在连接 ${esc(r.base_url)}…</div></div>`;
   if (res?.ok) box = `<div class="wz-result ok glass-inset"><b>已连接，共 ${res.models.length} 个模型</b>
+      ${res.lmm_catalog ? "<p>已识别 Local Model Manager。保存后自动同步共享模型、推理档位和上下文。可在「连接客户端」开启本机客户端的自动同步。</p>" : ""}
       <div class="small mono">${res.models.slice(0, 30).map(esc).join("<br>")}${res.models.length > 30 ? "<br>…" : ""}</div>
       <p class="small muted"><span class="mono">${esc(res.base_url)}</span></p></div>`;
   else if (res?.error) box = `<div class="wz-result bad-box glass-inset"><b>${esc(engineErrorText(res.error))}</b><div class="small muted mono">${esc(res.error)}</div></div>`;
@@ -1879,9 +2079,10 @@ async function wzCompose() {
   if (!wz || !wz.manifest) return;
   const body = wz.tomlDirty ? { toml: wz.toml, program_path: wz.program } : { manifest: wz.manifest, program_path: wz.program };
   const keep = wz;
+  const manifest = wz.manifest;
   try {
     const r = await api("/lmm/engines/compose", { body });
-    if (wz !== keep) return;
+    if (wz !== keep || wz.manifest !== manifest) return;
     wz.composeError = null;
     wz.notices = r.notices || [];
     wz.found = r.program_found || null;
@@ -1889,7 +2090,7 @@ async function wzCompose() {
     else if (!wz.keepToml) wz.toml = r.toml;
     wz.keepToml = false;
   } catch (e) {
-    if (wz !== keep) return;
+    if (wz !== keep || wz.manifest !== manifest) return;
     wz.composeError = e.message;
   }
   wzRefreshStep2();
@@ -1958,8 +2159,16 @@ function wzPickPreset(id) {
 async function wzAction(a) {
   if (a === "close") { closeWizard(); renderEngines(); return; }
   if (a === "back") {
-    if (wz.step === 2 && !wz.editId && !wz.builtin) { wz.step = 1; wz.preset = null; }
-    else if (wz.step > 2) { wz.step -= 1; wz.saveError = null; }
+    if (wz.step === 2 && !wz.editId && !wz.builtin) {
+      wz.step = 1;
+      wz.preset = null;
+      wz.program = "";
+      wz.found = null;
+      wz.manifest = null;
+      wz.toml = "";
+      wz.notices = [];
+      wz.composeError = null;
+    } else if (wz.step > 2) { wz.step -= 1; wz.saveError = null; }
     wzRender();
     return;
   }

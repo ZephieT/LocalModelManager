@@ -320,7 +320,7 @@ pub async fn test_engine(
 
 /// Normalises a server address and lists its models. Accepts the address with or
 /// without /v1 and returns the one that answered.
-pub async fn probe_remote(http: &reqwest::Client, base_url: &str, api_key: Option<&str>) -> Result<(String, Vec<String>)> {
+pub async fn probe_remote(http: &reqwest::Client, base_url: &str, api_key: Option<&str>) -> Result<(String, Vec<String>, bool)> {
     let base = base_url.trim().trim_end_matches('/').to_string();
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         bail!("the address must start with http:// or https://");
@@ -338,9 +338,10 @@ pub async fn probe_remote(http: &reqwest::Client, base_url: &str, api_key: Optio
         match req.send().await {
             Ok(r) if r.status().is_success() => {
                 let v: Value = r.json().await.unwrap_or(Value::Null);
-                let models: Vec<String> =
-                    v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
-                return Ok((b, models));
+                if let Some(models) = crate::detect::running::model_ids(&v) {
+                    return Ok((b, models, v["lmm_catalog"] == 1));
+                }
+                last_err = anyhow!("{b}/models returned an invalid model list");
             }
             Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => bail!("the server wants an API key (HTTP {})", r.status()),
             Ok(r) => last_err = anyhow!("{b}/models answered HTTP {}", r.status()),

@@ -13,7 +13,7 @@ Open WebUI 列出模型时，根据模型所属的 OpenAI 兼容连接添加会�
 
 ## 安装与更新
 
-在 Open WebUI 0.13.5 验证。管理器本身不会修改 Open WebUI。
+会话模式过滤器已在 Open WebUI 0.13.5 验证，需单独安装。仅需同步模型推理选项和压缩阈值时，可直接使用[管理器的本机同步](../../README.md#open-webui)。使用[双管理器连接](../../README.md#接收端也运行管理器)时，Open WebUI 连接接收端的本机网关。
 
 1. 在 Open WebUI 的函数管理中创建或更新 ID 为 `lmm_chat_mode` 的过滤器，粘贴 [chat_mode.py](chat_mode.py) 并启用。保持全局开关关闭。若使用其他管理器地址，调整脚本顶部的 `MANAGER_URLS`。
 2. 如果曾按模型手动安装，从这些模型的 `meta.filterIds` 中移除 `lmm_chat_mode`，从 `params.model_controls` 中移除 `lmm_mode`，保留其他字段。连接匹配时会自动补上这两项。

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tokio::sync::oneshot;
 
-use crate::{config, server, Manager};
+use crate::{clients::ClientModel, config, server, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SharedModel {
@@ -21,6 +21,10 @@ pub(crate) struct SharedModel {
     pub program: PathBuf,
     pub prefix: Vec<String>,
 }
+
+// Only the approved identity is persisted. Recompute client capabilities
+// from the running instance or its current launch plan on each discovery.
+type Candidates = BTreeMap<String, (SharedModel, ClientModel)>;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Preferences {
@@ -56,22 +60,53 @@ fn addresses() -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
+// The default Windows config directory can roam. Protect the key for
+// the current Windows user even if the file is copied elsewhere.
+#[cfg(windows)]
+fn windows_key(mut data: Vec<u8>, protect: bool) -> Result<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len().try_into()?, pbData: data.as_mut_ptr() };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: input remains valid for the call. DPAPI owns the output
+    // allocation until we copy it and release it with LocalFree.
+    unsafe {
+        let ok = if protect {
+            CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        } else {
+            CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        };
+        ensure!(ok != 0 && !output.pbData.is_null(), "cannot access Windows key protection");
+        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        Ok(result)
+    }
+}
+
 fn key_file(dir: &Path, create: bool, rotate: bool) -> Result<String> {
     let path = dir.join("sharing.key");
     if rotate || (create && !path.try_exists()?) {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("cannot generate key"))?;
         let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        config::atomic_write(&path, key.as_bytes())?;
+        let data = key.into_bytes();
+        #[cfg(windows)]
+        let data = windows_key(data, true)?;
+        config::atomic_write(&path, &data)?;
     }
     let metadata = path.symlink_metadata()?;
-    ensure!(metadata.is_file() && metadata.len() == 64, "invalid key file");
+    ensure!(metadata.is_file() && (1..=4096).contains(&metadata.len()), "invalid key file");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         ensure!(metadata.permissions().mode() & 0o077 == 0, "key must be private");
     }
-    let key = std::fs::read_to_string(path)?;
+    let data = std::fs::read(path)?;
+    #[cfg(windows)]
+    let data = windows_key(data, false)?;
+    ensure!(data.len() == 64, "invalid key length");
+    let key = String::from_utf8(data)?;
     ensure!(key.bytes().all(|b| b.is_ascii_hexdigit()), "invalid key");
     Ok(key)
 }
@@ -151,12 +186,12 @@ impl Sharing {
         self.key.clone().ok_or_else(|| anyhow::anyhow!("key unavailable"))
     }
 
-    pub fn update(&mut self, dir: &Path, request: Update, candidates: &BTreeMap<String, SharedModel>) -> Result<()> {
+    pub fn update(&mut self, dir: &Path, request: Update, candidates: &Candidates) -> Result<()> {
         let mut models = self.prefs.models.clone();
         if let Some(ids) = request.models {
             models.clear();
             for id in ids {
-                let candidate = candidates.get(&id).ok_or_else(|| anyhow::anyhow!("not shareable"))?;
+                let (candidate, _) = candidates.get(&id).ok_or_else(|| anyhow::anyhow!("not shareable"))?;
                 models.insert(id, candidate.clone());
             }
         }
@@ -181,11 +216,20 @@ impl Sharing {
         Ok(())
     }
 
-    pub fn status(&self, candidates: &BTreeMap<String, SharedModel>, port: u16) -> Value {
-        let models: Vec<_> = candidates.iter().filter(|(id, model)| self.prefs.models.get(*id) == Some(*model)).map(|(id, _)| id).collect();
+    pub fn status(&self, candidates: &Candidates, port: u16) -> Value {
+        let mut models = Vec::new();
+        let mut capabilities = BTreeMap::new();
+        for (id, (model, info)) in candidates {
+            if self.prefs.models.get(id) == Some(model) {
+                models.push(id);
+            }
+            let cap = info.context.map(|size| crate::opencode::input_window(size, 0, &Value::Null).0);
+            capabilities
+                .insert(id, json!({"name":info.name,"context":info.context,"efforts":info.efforts(),"cap":cap,"vision":info.vision}));
+        }
         let urls: Vec<_> = self.listeners.keys().map(|ip| format!("http://{ip}:{port}")).collect();
         json!({"enabled":self.prefs.enabled, "addresses":urls, "models":models,
-            "available": candidates.keys().collect::<Vec<_>>(), "key_ready":self.key.is_some(),
+            "available": candidates.keys().collect::<Vec<_>>(), "capabilities":capabilities, "key_ready":self.key.is_some(),
             "errors":self.errors, "unavailable_count":self.prefs.models.len()-models.len()})
     }
 
@@ -251,18 +295,21 @@ pub(crate) async fn watch(mgr: Arc<Manager>) {
     }
 }
 
-pub(crate) async fn candidate(mgr: &Manager, id: &str) -> Option<SharedModel> {
+async fn candidate(mgr: &Manager, id: &str) -> Option<(SharedModel, ClientModel)> {
     let params = mgr.effective_params(id, None).await;
     let (spec, _, _) = mgr.plan_launch(id, &params, 0).await.ok()?;
     let model = spec.shared_model?;
+    let entry = mgr.entry(id).await?;
     let instances = mgr.instances.read().await;
-    if instances.get(id).is_some_and(|i| i.shared_model.as_ref() != Some(&model)) {
-        return None;
-    }
-    Some(model)
+    let info = match instances.get(id) {
+        Some(i) if i.shared_model.as_ref() != Some(&model) => return None,
+        Some(i) if !i.failed.load(std::sync::atomic::Ordering::Relaxed) => ClientModel::running(i)?,
+        _ => ClientModel::new(&entry, spec.context, &spec.engine_id, &spec.args),
+    };
+    Some((model, info))
 }
 
-pub(crate) async fn candidates(mgr: &Manager) -> BTreeMap<String, SharedModel> {
+pub(crate) async fn candidates(mgr: &Manager) -> Candidates {
     let mut result = BTreeMap::new();
     let entries = mgr.catalog.read().await.clone();
     for entry in entries.into_iter().filter(|e| !e.is_draft && e.path.is_some() && !e.engines.is_empty()) {
@@ -273,12 +320,21 @@ pub(crate) async fn candidates(mgr: &Manager) -> BTreeMap<String, SharedModel> {
     result
 }
 
-pub(crate) async fn visible(mgr: &Manager) -> Vec<(String, String)> {
+pub(crate) async fn approved(mgr: &Manager, id: &str) -> Option<(SharedModel, ClientModel)> {
+    let approved = mgr.sharing.lock().await.authorized(id)?;
+    let (model, info) = candidate(mgr, id).await?;
+    if model != approved || mgr.sharing.lock().await.authorized(id)? != model {
+        return None;
+    }
+    Some((model, info))
+}
+
+pub(crate) async fn visible(mgr: &Manager) -> Vec<(String, String, ClientModel)> {
     let mut result = Vec::new();
-    let models = mgr.sharing.lock().await.prefs.models.clone();
-    for (id, approved) in models {
-        if candidate(mgr, &id).await.as_ref() == Some(&approved) && mgr.sharing.lock().await.authorized(&id).as_ref() == Some(&approved) {
-            result.push((id, approved.engine));
+    let ids: Vec<_> = mgr.sharing.lock().await.prefs.models.keys().cloned().collect();
+    for id in ids {
+        if let Some((model, info)) = approved(mgr, &id).await {
+            result.push((id, model.engine, info));
         }
     }
     result
@@ -295,13 +351,18 @@ mod tests {
         let mut state = Sharing::read(dir);
         let choices = BTreeMap::from([(
             "test".into(),
-            SharedModel { file: dir.join("model.gguf"), program: dir.join("llama-server"), engine: "llamacpp".into(), prefix: vec![] },
+            (
+                SharedModel { file: dir.join("model.gguf"), program: dir.join("llama-server"), engine: "llamacpp".into(), prefix: vec![] },
+                ClientModel { name: "test".into(), ..Default::default() },
+            ),
         )]);
         assert!(state.update(dir, Update { enabled: true, models: None }, &choices).is_err());
         assert!(!dir.join("sharing.key").exists());
         state.update(dir, Update { enabled: true, models: Some(BTreeSet::from(["test".into()])) }, &choices).unwrap();
         let original = state.reveal(dir, false).unwrap();
         assert_eq!(original.len(), 64);
+        #[cfg(windows)]
+        assert_ne!(std::fs::read(dir.join("sharing.key")).unwrap(), original.as_bytes());
         assert!(!state.status(&choices, 11500).to_string().contains(&original));
         assert!(state.authorized("test").is_some());
         assert!(state.authorized("other").is_none());

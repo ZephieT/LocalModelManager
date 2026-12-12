@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import sys, json, time
+import sys, json, time, os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 args = sys.argv[1:]
 if "--version" in args or "--help" in args:
@@ -24,10 +24,14 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/v1/messages":
             return self.j(200, {"type":"message","model":body["model"],"content":[{"type":"text","text":"anthropic ok"}]})
         if self.path == "/v1/chat/completions":
+            capture = os.getenv("LMM_SMOKE_CAPTURE")
+            if capture:
+                with open(capture, "a") as log:
+                    print(json.dumps({k:body[k] for k in ("reasoning_effort","chat_template_kwargs") if k in body}), file=log)
             if body.get("stream"):
                 self.send_response(200); self.send_header("Content-Type","text/event-stream"); self.end_headers()
                 # About 25 tokens a second after a short "prefill", like a small real model.
-                n = int(body.get("max_tokens") or 24)
+                n = 2 if capture else int(body.get("max_tokens") or 24)
                 # "fake_prefill": seconds to spend reading the prompt, printing progress like llama.cpp.
                 pre = float(body.get("fake_prefill") or 0.15)
                 steps = max(1, int(pre / 0.25))

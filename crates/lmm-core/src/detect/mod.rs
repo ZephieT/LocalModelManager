@@ -3,6 +3,7 @@
 pub mod gguf;
 pub mod hardware;
 pub mod models;
+pub(crate) mod programs;
 pub mod running;
 
 pub use hardware::{detect_hardware, Hardware};

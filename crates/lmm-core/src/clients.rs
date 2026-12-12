@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{config, open_webui, opencode, Manager};
+use crate::{config, detect::CatalogEntry, manager::Instance, open_webui, opencode, reasoning::Reasoning, Manager};
 
 pub type Thresholds = BTreeMap<String, u64>;
 
@@ -27,6 +27,14 @@ pub enum Action {
     Refresh,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WebSettings {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub thresholds: Thresholds,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasoning: BTreeMap<String, Reasoning>,
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 pub struct Link {
     pub path: PathBuf,
@@ -34,8 +42,81 @@ pub struct Link {
     // Generated OpenCode provider only. It contains an environment variable name, never a secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub thresholds: Thresholds,
+    // Distinguish a revoked catalog from temporarily having no local model loaded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_models: bool,
+    #[serde(flatten)]
+    web: WebSettings,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct ClientModel {
+    pub name: String,
+    pub context: Option<u64>,
+    pub vision: Option<bool>,
+    pub explicit_variants: bool,
+    pub reasoning: Option<Reasoning>,
+    pub remote_threshold: Option<u64>,
+}
+
+impl ClientModel {
+    pub fn efforts(&self) -> Vec<&str> {
+        self.reasoning.as_ref().map(Reasoning::ids).unwrap_or_default()
+    }
+
+    pub fn new(entry: &CatalogEntry, context: Option<u64>, engine: &str, args: &[String]) -> Self {
+        let explicit_variants = entry.gguf.is_some() && Reasoning::available(engine, args);
+        let reasoning =
+            entry.gguf.as_ref().filter(|_| explicit_variants).and_then(|info| info.reasoning.clone()).map(|r| r.with_default(args));
+        let vision =
+            matches!(engine, "llamacpp" | "splash").then(|| args.iter().any(|arg| arg == "--mmproj" || arg.starts_with("--mmproj=")));
+        Self { name: entry.display_name.clone(), context, vision, explicit_variants, reasoning, remote_threshold: None }
+    }
+
+    pub fn remote(row: &Value) -> Option<Self> {
+        let info = row.get("lmm")?.as_object()?;
+        // Never copy provider settings or free-form request bodies. In
+        // particular, OpenCode expands file/env placeholders in config text.
+        let id = row["id"].as_str()?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+            return None;
+        }
+        let name = info
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.contains('{') && !s.chars().any(char::is_control))
+            .unwrap_or(id)
+            .to_owned();
+        let context = row["max_input_tokens"].as_u64().filter(|n| (1..=u32::MAX as u64).contains(n));
+        let remote_threshold = row["lmm"]["threshold"].as_u64().filter(|&target| context.is_some_and(|n| target > 0 && target < n));
+        let reasoning = Reasoning::from_remote(&row["lmm"]["reasoning"]);
+        let vision = row["supports_vision"].as_bool();
+        Some(Self { name, context, vision, explicit_variants: true, reasoning, remote_threshold })
+    }
+
+    pub fn running(instance: &Instance) -> Option<Self> {
+        let mut model = instance.client_model.clone()?;
+        model.context = instance.monitor.engine_context().flatten().or(instance.context);
+        Some(model)
+    }
+}
+
+pub(crate) async fn local_model(mgr: &Manager, id: &str, engine: &str, client: Client) -> ClientModel {
+    let entry = mgr.entry(id).await;
+    let instance = mgr.instances.read().await.get(id).cloned();
+    let active = instance.as_ref().filter(|i| !i.failed.load(std::sync::atomic::Ordering::Relaxed));
+    if let Some(model) = active.and_then(|i| ClientModel::running(i)) {
+        return model;
+    }
+    let Some(entry) = entry else {
+        let context = active.and_then(|i| i.monitor.engine_context().flatten().or(i.context));
+        return ClientModel { name: id.to_owned(), context, ..Default::default() };
+    };
+    let params = mgr.effective_params(id, None).await;
+    let plan = if matches!(client, Client::OpenCode) { mgr.plan_launch(id, &params, 0).await.ok().map(|(spec, _, _)| spec) } else { None };
+    let engine = plan.as_ref().map(|s| s.engine_id.as_str()).or(params.engine.as_deref()).unwrap_or(engine);
+    let args = plan.as_ref().map(|s| &s.args).unwrap_or(&params.extra_args);
+    ClientModel::new(&entry, plan.as_ref().and_then(|s| s.context), engine, args)
 }
 
 pub async fn configure(mgr: &Manager, client: Client, action: Action) -> Result<Value> {
@@ -76,27 +157,35 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
     };
     let cfg = mgr.config.read().await.clone();
     let url = cfg.local_openai_url();
-    let mut applied = Thresholds::new();
+    let mut models = BTreeMap::new();
+    let mut shared_models = false;
+    for (id, engine) in mgr.servable_models().await {
+        let model = local_model(mgr, &id, &engine, client).await;
+        shared_models |= engine.starts_with("external:") && model.explicit_variants;
+        models.insert(id, model);
+    }
+    let mut applied = WebSettings::default();
     let probe = match client {
-        Client::OpenCode => opencode::configure(mgr, &cfg, save, previous.as_ref(), &thresholds).await,
+        Client::OpenCode => opencode::configure(models, &cfg, save, previous.as_ref(), &thresholds),
         Client::OpenWebUi => {
             let old = previous.as_ref().map(|link| (link.path.clone(), link.url.clone()));
-            let last = previous.as_ref().map(|link| link.thresholds.clone()).unwrap_or_default();
-            let ids = mgr.servable_models().await.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-            // A hidden model (e.g. auto-load off) has not been written yet.
-            applied = last.clone();
-            applied.retain(|id, _| thresholds.contains_key(id));
-            for id in &ids {
-                if let Some(value) = thresholds.get(id) {
-                    applied.insert(id.clone(), *value);
-                }
-            }
-            // Skip unchanged settings only when the approved destination still
-            // matches. A previously hidden model may now have a pending edit.
-            if action == Action::Refresh && previous.as_ref().is_some_and(|link| link.url == url && link.thresholds == applied) {
+            let mut last = previous.as_ref().map(|link| link.web.clone()).unwrap_or_default();
+            // Hidden models retain their last successful write until they reappear.
+            last.thresholds.retain(|id, _| thresholds.contains_key(id) || models.get(id).is_none_or(|m| m.remote_threshold.is_some()));
+            let unchanged = models.iter().all(|(id, model)| {
+                let target = thresholds.get(id).copied().or(model.remote_threshold);
+                last.thresholds.get(id).copied() == target && last.reasoning.get(id) == model.reasoning.as_ref()
+            });
+            if action == Action::Refresh && unchanged && previous.as_ref().is_some_and(|link| link.url == url && link.web == last) {
                 return Ok(Value::Null);
             }
-            tokio::task::spawn_blocking(move || open_webui::configure(&cfg, action, old, &ids, &thresholds, &last)).await?
+            let (result, settings) = tokio::task::spawn_blocking(move || {
+                let result = open_webui::configure(&cfg, action, old, &models, &thresholds, &mut last);
+                (result, last)
+            })
+            .await?;
+            applied = settings;
+            result
         }
     };
     let mut enabled = previous.is_some();
@@ -108,10 +197,11 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
     };
     if save && data["state"] == "current" && (enabled || action == Action::Enable) {
         let link = Link {
-            thresholds: applied,
+            web: applied,
             path: serde_json::from_value(data["path"].clone())?,
             url,
             provider: data.pointer("/config/providers/lmm").cloned(),
+            shared_models: matches!(client, Client::OpenCode) && shared_models,
         };
         if previous.as_ref() != Some(&link) {
             config::save_json(&record, &link)?;
@@ -136,12 +226,17 @@ pub async fn update_thresholds(mgr: &Manager, edits: BTreeMap<String, Option<u64
             values.remove(&id);
             continue;
         };
-        let context = models[&id]["limit"]["context"].as_u64().unwrap_or_default();
+        let shared = crate::sharing::approved(mgr, &id).await;
+        let local = models.get(&id);
+        let context = local.and_then(|m| m["limit"]["context"].as_u64()).or_else(|| shared.as_ref()?.1.context).unwrap_or_default();
         anyhow::ensure!(n > 0 && n < context, "threshold must be positive and below the model context");
-        if code["auto_sync"] == true {
+        if shared.is_some() {
+            anyhow::ensure!(opencode::input_window(context, n, &Value::Null).1.is_some(), "threshold exceeds remote OpenCode input budget");
+        }
+        if local.is_some() && code["auto_sync"] == true {
             anyhow::ensure!(code["caps"][&id].as_u64().is_some_and(|cap| n <= cap), "threshold exceeds OpenCode input budget");
         }
-        if web["auto_sync"] == true && web["cap"].as_u64().is_some_and(|cap| n > cap) {
+        if local.is_some() && web["auto_sync"] == true && web["cap"].as_u64().is_some_and(|cap| n > cap) {
             anyhow::bail!("threshold exceeds Open WebUI cap");
         }
         values.insert(id, n);

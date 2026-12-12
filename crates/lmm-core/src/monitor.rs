@@ -2,13 +2,16 @@
 //! in the gateway (so it works for every engine), and the engine process's memory
 //! and CPU sampled in the background.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::Value;
+
+#[cfg(any(windows, test))]
+mod vram;
 
 const RECENT: usize = 60;
 /// Two seconds apart, so five minutes of history.
@@ -63,6 +66,8 @@ pub struct ResourceSample {
     pub t: u64,
     /// Memory the engine holds (with its child processes). See `process_memory`.
     pub memory_bytes: u64,
+    /// Dedicated GPU memory only. None when shared with RAM or unavailable.
+    pub vram_bytes: Option<u64>,
     /// Part of `memory_bytes` that is model files mapped into memory (llama.cpp does this
     /// by default). Activity Monitor counts these pages under Cached Files, not under the
     /// process, so its Memory column shows `memory_bytes - mapped_bytes`. 0 where unknown.
@@ -592,7 +597,7 @@ pub fn error_text(v: Option<&Value>, raw: &[u8]) -> String {
     msg.chars().take(300).collect()
 }
 
-/// Memory and CPU of the processes the app started (with their child processes),
+/// Memory, dedicated GPU memory and CPU of the processes the app started (with their child processes),
 /// sampled every two seconds while any model is loaded.
 pub async fn sampler(mgr: Arc<crate::Manager>) {
     let mut sys = sysinfo::System::new();
@@ -611,9 +616,12 @@ pub async fn sampler(mgr: Arc<crate::Manager>) {
         }
         sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
         let t = now_ms();
+        #[cfg(windows)]
+        let gpu = tokio::task::spawn_blocking(vram::by_pid).await.unwrap_or_default();
+        #[cfg(not(windows))]
+        let gpu = HashMap::new();
         for (pid, mon, files) in targets {
-            let (mut mem, mut mapped, cpu) = tree_usage(&sys, pid);
-            let disk_read_bytes = sys.process(sysinfo::Pid::from_u32(pid)).map_or(0, |p| p.disk_usage().total_read_bytes);
+            let mut usage = tree_usage(&sys, pid, t, &gpu);
             // A mapped model file's pages may be in memory without showing in the process's
             // resident size (on Apple Silicon the GPU reads them directly), so ask the
             // system which pages of the file are in memory and count those instead.
@@ -621,32 +629,41 @@ pub async fn sampler(mgr: Arc<crate::Manager>) {
                 let sample = tokio::task::spawn_blocking(move || files.iter().map(|f| file_bytes_in_memory(f)).sum::<Option<u64>>()).await;
                 if let Ok(Some(in_memory)) = sample {
                     mon.set_file_residency(in_memory);
-                    if in_memory > mapped {
-                        mem = mem - mapped + in_memory;
-                        mapped = in_memory;
+                    if in_memory > usage.mapped_bytes {
+                        usage.memory_bytes += in_memory - usage.mapped_bytes;
+                        usage.mapped_bytes = in_memory;
                     }
                 }
             }
-            mon.push_sample(ResourceSample { t, memory_bytes: mem, mapped_bytes: mapped, cpu_percent: cpu, disk_read_bytes });
+            mon.push_sample(usage);
         }
     }
 }
 
-/// Memory (total, mapped-file part) and CPU of a process and everything it started.
-fn tree_usage(sys: &sysinfo::System, root: u32) -> (u64, u64, f32) {
+/// Use the same process tree for RAM, dedicated GPU memory and CPU.
+fn tree_usage(sys: &sysinfo::System, root: u32, t: u64, gpu: &HashMap<u32, u64>) -> ResourceSample {
     let procs = sys.processes();
-    let mut total = 0;
-    let mut mapped = 0;
-    let mut cpu = 0.0;
+    let mut usage = ResourceSample {
+        t,
+        memory_bytes: 0,
+        vram_bytes: None,
+        mapped_bytes: 0,
+        cpu_percent: 0.0,
+        disk_read_bytes: sys.process(sysinfo::Pid::from_u32(root)).map_or(0, |p| p.disk_usage().total_read_bytes),
+    };
     for p in procs.values() {
         let mut cur = Some(p.pid());
         let mut depth = 0;
         while let Some(pid) = cur {
             if pid.as_u32() == root {
-                let (t, m) = process_memory(p.pid().as_u32(), p.memory());
-                total += t;
-                mapped += m;
-                cpu += p.cpu_usage();
+                let id = p.pid().as_u32();
+                let (memory, mapped) = process_memory(id, p.memory());
+                usage.memory_bytes += memory;
+                usage.mapped_bytes += mapped;
+                usage.cpu_percent += p.cpu_usage();
+                if let Some(bytes) = gpu.get(&id) {
+                    *usage.vram_bytes.get_or_insert(0) += bytes;
+                }
                 break;
             }
             depth += 1;
@@ -656,7 +673,7 @@ fn tree_usage(sys: &sysinfo::System, root: u32) -> (u64, u64, f32) {
             cur = procs.get(&pid).and_then(|x| x.parent());
         }
     }
-    (total, mapped, cpu)
+    usage
 }
 
 /// Physical memory one process holds, and how much of it is mapped files.
@@ -785,6 +802,7 @@ mod tests {
                 t: now - 4000 + i * 2000,
                 disk_read_bytes: i * (6 << 30),
                 memory_bytes: 15 << 30,
+                vram_bytes: None,
                 mapped_bytes: 13 << 30,
                 cpu_percent: 0.0,
             });

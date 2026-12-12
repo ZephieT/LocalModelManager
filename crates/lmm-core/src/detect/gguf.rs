@@ -12,6 +12,8 @@ use serde::Serialize;
 pub struct GgufInfo {
     pub version: u32,
     pub architecture: Option<String>,
+    #[serde(skip)]
+    pub(crate) reasoning: Option<crate::reasoning::Reasoning>,
     pub name: Option<String>,
     pub size_label: Option<String>,
     pub file_type: Option<u32>,
@@ -333,6 +335,10 @@ pub fn read_gguf(path: &Path) -> Result<GgufInfo> {
         key_length: u("attention.key_length"),
         value_length: u("attention.value_length"),
         expert_count: u("expert_count"),
+        reasoning: match kv.get("tokenizer.chat_template") {
+            Some(Val::Str(template)) => crate::reasoning::Reasoning::from_template(template, arch.as_deref()),
+            _ => None,
+        },
         architecture: arch,
     })
 }

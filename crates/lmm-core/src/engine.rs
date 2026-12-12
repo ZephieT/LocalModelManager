@@ -400,7 +400,7 @@ pub fn user_manifest_files(config_dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn exe_name(name: &str) -> String {
+pub(crate) fn exe_name(name: &str) -> String {
     if cfg!(windows) && !name.to_lowercase().ends_with(".exe") {
         format!("{name}.exe")
     } else {
@@ -408,7 +408,7 @@ fn exe_name(name: &str) -> String {
     }
 }
 
-fn common_dirs() -> Vec<PathBuf> {
+pub(crate) fn common_dirs() -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     let mut v = vec![];
     if cfg!(target_os = "macos") {
@@ -562,7 +562,10 @@ pub fn locate_engine(m: &EngineManifest, explicit: Option<&Path>) -> Option<Loca
 }
 
 async fn run_capture(path: &Path, args: &[String]) -> String {
-    let fut = tokio::process::Command::new(path).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+    let mut command = tokio::process::Command::new(path);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let fut = command.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
     match tokio::time::timeout(Duration::from_secs(10), fut).await {
         Ok(Ok(out)) => {
             let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1675,7 +1678,7 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         let ctx = ShellContext { script_path: Some(dir.join("bin/start")), read_sourced: true };
         let p = import_command(&eng.manifest, script, &ctx).unwrap();
         assert_eq!(p.values["max_context"], Value::from(81920));
-        assert_eq!(p.draft.as_deref(), Some(dir.join("models/Qwen4-Dflash2").to_str().unwrap()));
+        assert_eq!(p.draft.as_deref().map(Path::new), Some(dir.join("models/Qwen4-Dflash2").as_path()));
         assert!(p.extra_args.is_empty(), "{:?}", p.extra_args);
         assert!(p.unresolved.is_empty());
         // Without the script's location the variables stay unknown and are reported, not filled in.
@@ -2155,7 +2158,7 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         let sp = base.path().join("Some App/runtime/splash/splash-1.7.7-arm64-macos26");
         std::fs::create_dir_all(sp.join("python/bin")).unwrap();
         std::fs::create_dir_all(sp.join("install")).unwrap();
-        std::fs::write(sp.join("python/bin/python3"), b"x").unwrap();
+        std::fs::write(sp.join(exe_name("python/bin/python3")), b"x").unwrap();
         std::fs::write(sp.join("install/launcher.py"), b"x").unwrap();
 
         let mut m: EngineManifest = toml::from_str(BUILTIN[0].1).unwrap();
@@ -2168,12 +2171,13 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         s.executable = "no-such-binary-for-test".into();
         s.runtimes[0].glob = format!("{}/*/runtime/splash/splash-*", base.path().display());
         let loc = locate_engine(&s, None).expect("splash runtime");
-        assert_eq!(loc.program, sp.join("python/bin/python3"));
-        assert_eq!(loc.prefix_args, vec![sp.join("install/launcher.py").display().to_string()]);
+        assert_eq!(loc.program, sp.join(exe_name("python/bin/python3")));
+        assert_eq!(loc.prefix_args.len(), 1);
+        assert_eq!(Path::new(&loc.prefix_args[0]), sp.join("install/launcher.py"));
         let parent = std::fs::canonicalize(base.path().join("Some App/runtime/splash")).unwrap();
         assert_eq!(loc.model_dirs, vec![parent]);
         // Pointing config.toml at the runtime folder works too.
-        assert_eq!(locate_engine(&s, Some(&sp)).map(|l| l.program), Some(sp.join("python/bin/python3")));
+        assert_eq!(locate_engine(&s, Some(&sp)).map(|l| l.program), Some(sp.join(exe_name("python/bin/python3"))));
     }
 
     #[test]

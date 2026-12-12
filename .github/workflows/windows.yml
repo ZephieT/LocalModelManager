@@ -1,0 +1,70 @@
+name: Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Run native core tests
+        run: cargo test --locked -p lmm-core --no-fail-fast
+      - name: Build the desktop app and current-user installer
+        if: success() || failure()
+        working-directory: app/src-tauri
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build/home --remap-path-prefix=$env:GITHUB_WORKSPACE=/src/local-model-manager"
+          npx --yes @tauri-apps/cli@2.13.0 build --ci --bundles nsis -- --locked
+      - name: Check the Windows shell and core
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test shared models with the Windows OpenCode client
+        timeout-minutes: 6
+        run: |
+          cargo build --locked -p modeld
+          $client = Join-Path $env:RUNNER_TEMP 'OpenCode'
+          npm install --prefix $client --no-save --no-audit --no-fund --ignore-scripts '@opencode/cli-windows-x64@2.5.1'
+          $binary = Join-Path $client 'node_modules/@opencode/cli-windows-x64/bin/opencode.exe'
+          python -u tools/smoke/gateway.py --lan --opencode $binary
+      - name: Stage installer and standalone executable
+        run: |
+          $version = (Get-Content app/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $prefix = "Local.Model.Manager_${version}_x64"
+          $installers = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
+          if ($installers.Count -ne 1) { throw "Expected exactly one NSIS installer" }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item $installers[0].FullName "dist/$prefix-setup.exe"
+          Copy-Item target/release/local-model-manager.exe dist/
+          Copy-Item tools/opencode/lmm-remote.js dist/
+          Get-ChildItem -Path dist/*.exe,dist/*.js -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)" | Set-Content "$($_.FullName).sha256" -Encoding ascii
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Install, launch and uninstall the packaged desktop app
+        timeout-minutes: 5
+        env:
+          LMM_RUNNER: ${{ runner.environment }}
+        run: ./tools/smoke/windows.ps1
