@@ -18,13 +18,23 @@ pub enum Client {
     OpenWebUi,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Action {
     Preview,
-    Apply,
-    Enable,
+    Apply { target: Option<PathBuf>, enable: bool },
     Disable,
     Refresh,
+    Takeover(String),
+}
+
+impl Action {
+    pub fn writes_client(&self) -> bool {
+        matches!(self, Self::Apply { .. } | Self::Refresh | Self::Takeover(_))
+    }
+
+    pub fn target_changed(&self, path: &std::path::Path) -> bool {
+        matches!(self, Self::Apply { target: Some(target), .. } if target != path)
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -124,6 +134,20 @@ pub async fn configure(mgr: &Manager, client: Client, action: Action) -> Result<
     configure_locked(mgr, client, action).await
 }
 
+pub async fn select_database(mgr: &Manager, path: Option<PathBuf>) -> Result<()> {
+    let _settings = mgr.settings_lock.lock().await;
+    let _clients = mgr.client_lock.lock().await;
+    anyhow::ensure!(!mgr.config_dir.join("open-webui-sync.json").try_exists()?, "disable sync before changing databases");
+    anyhow::ensure!(config::issues(&mgr.config_dir).is_empty(), "repair local configuration first");
+    if let Some(candidate) = path.clone() {
+        tokio::task::spawn_blocking(move || open_webui::validate_database(&candidate)).await??;
+    }
+    let mut settings = config::load_settings(&mgr.config_dir)?;
+    settings.open_webui_db = path;
+    config::save_settings(&mgr.config_dir, &settings)?;
+    mgr.reload_config().await
+}
+
 pub fn load_thresholds(mgr: &Manager) -> Result<Thresholds> {
     let file = mgr.config_dir.join("compaction.json");
     if !file.try_exists()? {
@@ -133,7 +157,7 @@ pub fn load_thresholds(mgr: &Manager) -> Result<Thresholds> {
 }
 
 async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Result<Value> {
-    if matches!(action, Action::Enable | Action::Apply | Action::Refresh) && !config::issues(&mgr.config_dir).is_empty() {
+    if action.writes_client() && !config::issues(&mgr.config_dir).is_empty() {
         anyhow::bail!("repair the local configuration before changing client settings");
     }
     let record = mgr.config_dir.join(match client {
@@ -150,7 +174,7 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
         return Ok(Value::Null);
     }
 
-    let save = matches!(action, Action::Apply | Action::Enable | Action::Refresh);
+    let save = action.writes_client();
     let thresholds = match load_thresholds(mgr) {
         Err(_) if action == Action::Disable => Thresholds::new(),
         result => result?,
@@ -166,7 +190,7 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
     }
     let mut applied = WebSettings::default();
     let probe = match client {
-        Client::OpenCode => opencode::configure(models, &cfg, save, previous.as_ref(), &thresholds),
+        Client::OpenCode => opencode::configure(models, &cfg, &action, previous.as_ref(), &thresholds),
         Client::OpenWebUi => {
             let old = previous.as_ref().map(|link| (link.path.clone(), link.url.clone()));
             let mut last = previous.as_ref().map(|link| link.web.clone()).unwrap_or_default();
@@ -179,6 +203,7 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
             if action == Action::Refresh && unchanged && previous.as_ref().is_some_and(|link| link.url == url && link.web == last) {
                 return Ok(Value::Null);
             }
+            let action = action.clone();
             let (result, settings) = tokio::task::spawn_blocking(move || {
                 let result = open_webui::configure(&cfg, action, old, &models, &thresholds, &mut last);
                 (result, last)
@@ -195,7 +220,7 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
         Err(_) if !save => json!({"state":"unavailable"}),
         Err(err) => return Err(err),
     };
-    if save && data["state"] == "current" && (enabled || action == Action::Enable) {
+    if save && data["state"] == "current" && (enabled || matches!(action, Action::Apply { enable: true, .. })) {
         let link = Link {
             web: applied,
             path: serde_json::from_value(data["path"].clone())?,
@@ -209,6 +234,9 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
         enabled = true;
     }
     data["auto_sync"] = Value::Bool(enabled);
+    if matches!(client, Client::OpenWebUi) {
+        data["database_selected"] = json!(config::load_settings(&mgr.config_dir).is_ok_and(|s| s.open_webui_db.is_some()));
+    }
     Ok(data)
 }
 
@@ -226,7 +254,7 @@ pub async fn update_thresholds(mgr: &Manager, edits: BTreeMap<String, Option<u64
             values.remove(&id);
             continue;
         };
-        let shared = crate::sharing::approved(mgr, &id).await;
+        let shared = crate::sharing::approved_local(mgr, &id).await;
         let local = models.get(&id);
         let context = local.and_then(|m| m["limit"]["context"].as_u64()).or_else(|| shared.as_ref()?.1.context).unwrap_or_default();
         anyhow::ensure!(n > 0 && n < context, "threshold must be positive and below the model context");
@@ -248,7 +276,7 @@ pub async fn update_thresholds(mgr: &Manager, edits: BTreeMap<String, Option<u64
             result[name] = json!("off");
             continue;
         }
-        result[name] = match configure_locked(mgr, client, Action::Apply).await {
+        result[name] = match configure_locked(mgr, client, Action::Apply { target: None, enable: false }).await {
             Ok(data) => data["state"].clone(),
             Err(_) => json!("unavailable"),
         };

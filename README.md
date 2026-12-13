@@ -15,14 +15,14 @@
 
 ## 安装与升级
 
-当前[稳定版 v1.0.0](https://github.com/ZephieT/LocalModelManager/releases/tag/v1.0.0) 适用于 Apple Silicon Mac。[预发布版 v1.1.0-alpha.4](https://github.com/ZephieT/LocalModelManager/releases/tag/v1.1.0-alpha.4) 提供 Apple Silicon Mac 和 [Windows x64](#windows-x64-预发布版) 安装包。运行模型的电脑需自行准备推理引擎和模型权重。
+当前[稳定版 v1.0.0](https://github.com/ZephieT/LocalModelManager/releases/tag/v1.0.0) 适用于 Apple Silicon Mac。[发布候选版 v1.1.0-rc.2](https://github.com/ZephieT/LocalModelManager/releases/tag/v1.1.0-rc.2) 提供 Apple Silicon Mac 和 [Windows x64](#windows-x64-预发布版) 安装包。运行模型的电脑需自行准备推理引擎和模型权重。
 
-1. Mac 用户从所选版本的发布页下载 `.dmg` 和同名的 `.sha256` 文件。把两个文件放在同一目录，在该目录运行下方的校验命令（以预发布版为例）。
+1. Mac 用户从所选版本的发布页下载 `.dmg` 和同名的 `.sha256` 文件。把两个文件放在同一目录，在该目录运行下方的校验命令（以发布候选版为例）。
 2. 如果已安装旧版，等生成结束后，点菜单栏图标，选择“卸载全部模型并退出”。关闭窗口只会隐藏程序。升级前可复制 `~/Library/Application Support/local-model-manager/` 作为备份。备份可能包含密钥，请妥善保管。
 3. 校验通过后，打开 DMG，将应用拖到“应用程序”文件夹。升级时替换旧版，再从“应用程序”启动。
 
 ```bash
-shasum -a 256 -c Local.Model.Manager_1.1.0-alpha.4_aarch64.dmg.sha256
+shasum -a 256 -c Local.Model.Manager_1.1.0-rc.2_aarch64.dmg.sha256
 ```
 
 **Mac 安装包使用 ad-hoc 签名，未经 Apple 公证。** 校验文件用于检查下载完整性，无法验证开发者身份。如果 macOS 无法验证开发者，仅在确认来源可信后，参考 [Apple 的说明](https://support.apple.com/zh-cn/102445) 在“系统设置 → 隐私与安全性”中选择“仍要打开”。若系统明确提示恶意软件或校验失败，请停止安装。
@@ -33,7 +33,7 @@ shasum -a 256 -c Local.Model.Manager_1.1.0-alpha.4_aarch64.dmg.sha256
 
 1. 在“模型目录”中选择存放 GGUF 的文件夹，或直接选择含权重的 MLX 目录。浏览器中可以粘贴绝对路径或以 `~/` 开头的路径。扫描只读取本机文件。
 2. 如果模型提示缺少兼容引擎，在“推理引擎”里找到已安装的 llama.cpp 或 splash，点“设置路径”，指定可信的程序文件。保存时会运行程序检测版本。留空保存可恢复默认查找方式。
-3. 回到“模型”点“加载”。加载失败时，按卡片上的提示检查文件、内存和参数，展开日志可查看引擎的原始报错。
+3. 回到“模型”点“加载”。加载失败时，按卡片上的提示检查文件、内存和参数，展开日志可查看引擎的原始报错。v1.1 可以点「监控 → 测试对话」验证回复，或直接从「调参 → 测试对话」按需加载。
 4. 在“连接客户端”中复制本机地址。要让家里的其他设备使用，另行开启家庭局域网共享并选择允许调用的模型。
 
 ## 文档
@@ -56,7 +56,7 @@ shasum -a 256 -c Local.Model.Manager_1.1.0-alpha.4_aarch64.dmg.sha256
 | `ui/` | 界面（纯 HTML/CSS/JS，由后台程序直接提供，不需要 Node） |
 | `engines/` | 内置的引擎描述文件（llama.cpp、splash） |
 | `docs/` | 架构、引擎格式、接口、计划 |
-| `tools/opencode/lmm-remote.js` | 可选的 OpenCode 远程插件 |
+| `tools/opencode/lmm-remote.js` | 内置的 OpenCode 远程插件，可在共享端导出 |
 | `tools/smoke/` | 测试引擎、小型 GGUF、网关和真实 OpenCode 联调用例 |
 | `.github/workflows/` | Linux 检查、Windows 原生联调和安装包测试 |
 
@@ -115,8 +115,10 @@ Windows 桌面版的测试目标为 Windows 11 x64，界面依赖 WebView2。安
 
 1. 在 Windows 本机运行模型时，准备适合本机硬件的 llama.cpp Windows x64 版本，保留 `llama-server.exe` 旁的 DLL 文件。splash 仅适用于 Mac。
 2. 在“推理引擎”中为 llama.cpp 指定 `llama-server.exe`。在“模型目录”中添加含有 GGUF 文件的文件夹，再到“模型”页加载。
-3. 本机默认使用 `http://127.0.0.1:11500`。家庭共享默认关闭。共享密钥由 Windows DPAPI 按当前用户保护。迁移后若无法读取密钥，请在本机重新生成并更新家庭设备。
+3. 本机默认使用 `http://127.0.0.1:11500`。家庭共享默认关闭。通用密钥由 Windows DPAPI 按当前用户保护。迁移后若无法读取密钥，请在本机重新生成并更新使用该密钥的设备。
 4. 关闭窗口后程序仍在运行。要停止模型和退出应用，请从系统托盘菜单选择“卸载全部模型并退出”。
+
+在「本机状态」查看专用显存。调参页按参考显卡的预算估算可放入 GPU 的层数，点击「填入建议层数」后可单次加载验证。多卡和分层大小差异会影响准确度，请在监控页核对实际峰值。
 
 从源码构建需要 Rust MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK 和 Node.js。在仓库根目录运行以下命令，安装包位于 `target\release\bundle\nsis`。
 
@@ -139,7 +141,7 @@ bind = "127.0.0.1"          # 旧版兼容字段。0.3.0 起在“连接客户�
 gateway_port = 11500
 api_key = ""                # 只影响本机推理客户端，可用 Bearer 或 x-api-key
 # 自动加载默认开启。请在“连接客户端”中设置，管理器会把选择保存在 settings.json。
-model_dirs = ["/path/to/models"]   # 换成自己的模型目录
+model_dirs = ["/Volumes/SSD/models"]   # 额外的模型目录
 backend_port_start = 18100  # 引擎进程从这个端口开始分配
 memory_budget_fraction = 0.85
 max_loaded_models = 1       # 同时加载几个模型：1 表示加载新模型时先卸载当前的；0 表示不限
@@ -189,7 +191,7 @@ LM Studio 的模型目录（`~/.lmstudio/models`、`~/.cache/lm-studio/models`�
 | 脚本或其他推理客户端 | 用 `/v1/models` 列出模型，或用 `/v1/model/info` 查询[模型能力](docs/API.md#共享模型能力) |
 | 本机管理工具 | 从回环地址调用 [管理接口](docs/API.md#管理接口-lmm) |
 
-在“连接客户端”中，本机 OpenCode 和 Open WebUI 可以分别选择一次性写入，或直接开启“自动同步”。开启时立即应用，之后管理器在启动和重新检测时同步。关闭开关会保留已有连接。“已配置”表示本地配置与管理器一致。同步不启动推理模型。
+在“连接客户端”中，本机 OpenCode 和 Open WebUI 可以分别选择一次性写入，或直接开启“自动同步”。开启时立即应用，之后管理器在启动和重新检测时同步。关闭开关会保留已有连接。“已连接”表示本地配置与管理器一致。同步不启动推理模型。“未检测到本机安装”表示在常见位置没有找到程序或配置。仅用浏览器访问另一台电脑上的 Open WebUI 时，请在运行 Open WebUI 的电脑上配置连接。
 
 ### 推理强度
 
@@ -204,9 +206,13 @@ Open WebUI 刷新后生效。管理器只为来源明确的基础模型补充菜
 本机管理页面和管理 API 固定在回环地址。升级后即使原有 `config.toml` 写着 `bind = "0.0.0.0"`，也只提供本机访问。旧版进程仍会沿用原来的监听设置，请先退出它。
 
 1. 在“连接客户端”打开“家庭局域网”，勾选允许家人使用的模型，点击“开启共享”。
-2. 复制对应协议的地址和共享密钥，在家庭设备的客户端中填写。OpenAI 地址包含 `/v1`。客户端须能发送 Bearer 或 `x-api-key` 请求头。
+2. 复制对应协议的地址和设备密钥或通用密钥，在家庭设备的客户端中填写。OpenAI 地址包含 `/v1`。客户端须能发送 Bearer 或 `x-api-key` 请求头。
 3. 共享会监听本机所有私有 IPv4 地址，端口与本机网关相同。地址选择器仅切换显示的地址。只在可信家庭网络开启，HTTP 不加密，请勿将端口转发到互联网。
-4. 取消勾选并保存后，设备无法再请求该模型。要停止全部共享，请关闭开关。重新开启时保留密钥。重新生成后，所有设备都需更新密钥。
+4. 取消勾选并保存后，设备无法再请求该模型。要停止全部共享，请关闭开关。重新开启时保留密钥。重新生成通用密钥后，使用该密钥的客户端需要重新连接。
+
+只想让某台设备使用部分模型时，点「添加设备」，命名、勾选模型，把只显示一次的设备密钥填入客户端。通用密钥仍能使用所有共享模型，曾经分发过通用密钥时可重新生成。按设备撤销只影响对应密钥。模型从共享列表移除后，即使重新共享，也要重新分配给设备。恢复损坏的共享配置后需要重新创建设备密钥。
+
+「最近访问」按请求显示来源、接口、档位和排障提示，设备名称对应使用的密钥。记录仅在内存中保留最近 50 条，关闭共享时清空。要先在本机验证推理，可从模型详情打开「测试对话」。
 
 家庭设备只能按网关模型 ID 请求明确共享的本地模型，按需加载与本机自动加载开关相互独立。支持内置 llama.cpp 和可离线启动的 splash，排除草稿模型、外部服务、自定义引擎和需要下载的模型。更换模型文件位置或引擎后请重新确认共享。
 
@@ -226,7 +232,7 @@ Open WebUI 刷新后生效。管理器只为来源明确的基础模型补充菜
 先在共享端[开启家庭局域网共享](#家庭局域网)。如果卡片中有以 `/opencode` 结尾的 **OpenCode 地址**，接收端可以直接使用 [OpenCode 内置的 LiteLLM 服务商](https://opencode.ai/docs/providers/#litellm)。无需安装 LiteLLM 服务、管理器或插件。
 
 1. 在接收端打开 OpenCode 的 `/connect`，选 **LiteLLM → LiteLLM API key**。OpenCode 2.5.1 正式构建需要先启用这个选项，见下方配置。
-2. 将 **OpenCode 地址** 填入 `LiteLLM proxy URL`，将**共享密钥**填入 API key。若没有地址输入框，请确认 `providers.litellm.settings.baseURL` 或 `LITELLM_BASE_URL` 指向同一地址。地址末尾用 `/opencode` 或 `/opencode/v1` 均可。
+2. 将 **OpenCode 地址** 填入 `LiteLLM proxy URL`，将**设备密钥或通用密钥**填入 API key。若没有地址输入框，请确认 `providers.litellm.settings.baseURL` 或 `LITELLM_BASE_URL` 指向同一地址。地址末尾用 `/opencode` 或 `/opencode/v1` 均可。
 3. 在 `/models` 选择 `litellm/模型ID` 使用引擎默认值，或选择带后缀的条目，例如 `litellm/模型ID:xhigh`、`litellm/模型ID:off`。同一模型的各档共用一个实例。工具和图片输入能力随列表一起获取。
 
 **找不到 LiteLLM 时**，在接收端的[全局配置](https://opencode.ai/docs/config/#locations) `~/.config/opencode/opencode.json`（Windows 为 `%USERPROFILE%\.config\opencode\opencode.json`）中合并以下设置。已有 `experimental` 时只添加其中的 `litellm` 字段。保存后可执行 `/reload`。
@@ -242,9 +248,9 @@ OpenCode 约每 10 分钟更新一次 LiteLLM 列表。断线或密钥失效时�
 
 #### 可选：在原生推理菜单里切换档位
 
-如果需要独立的推理菜单或更快的刷新，可使用 [OpenCode 插件](https://opencode.ai/docs/build/plugins/server/)。
+如果需要独立的推理菜单、更快的刷新，或共享端还在用 1.1.0-alpha.3，可使用 [OpenCode 插件](https://opencode.ai/docs/build/plugins/server/)。
 
-1. 从本版本的源码中下载 [lmm-remote.js](tools/opencode/lmm-remote.js)。文件不含共享地址或密钥。
+1. 从仓库下载 [lmm-remote.js](tools/opencode/lmm-remote.js)。如果共享端运行的是 1.1.0-alpha.3 发布版，也可以从该版本的家庭局域网面板导出插件。文件不含共享地址或密钥。
 2. 把文件复制到接收端的[插件目录](https://opencode.ai/docs/plugins/)，没有目录时先创建。Windows 用 `%USERPROFILE%\.config\opencode\plugins\`，macOS 和 Linux 用 `~/.config/opencode/plugins/`。自定义了 `XDG_CONFIG_HOME` 时用该目录下的 `opencode/plugins/`。
 3. 在 OpenCode 执行 `/reload`。连接服务商时选 **Local Model Manager (LAN)**，或使用下方命令行。填写共享端显示的 OpenAI 地址和访问密钥。密钥由 OpenCode 保存。
 4. 在模型列表选择 `lmm-remote/<模型 ID>`。插件约每 10 秒更新共享列表、名称、上下文、图片输入能力、压缩建议和推理档位。撤销共享后对应模型会从列表中移除。断网或密钥失效时该服务商的列表会清空，插件继续定时重试。地址或密钥变更时重新连接。
@@ -260,7 +266,7 @@ opencode models
 
 ### 接收端也运行管理器
 
-两台电脑都安装本预发布版。共享端先[开启家庭局域网共享](#家庭局域网)。接收端在“推理引擎 → 添加引擎 → 外部服务”填写名称、共享端的 OpenAI 地址和访问密钥，测试连接后保存。访问密钥按外部服务的方式保存在接收端的 `settings.json`，请保护好该文件。
+两台电脑都使用 1.1.0-alpha.3 或更高版本。共享端先[开启家庭局域网共享](#家庭局域网)。接收端在“推理引擎 → 添加引擎 → 外部服务”填写名称、共享端的 OpenAI 地址和访问密钥，测试连接后保存。访问密钥按外部服务的方式保存在接收端的 `settings.json`，请保护好该文件。
 
 接收端识别出另一台管理器后，约每 10 秒刷新共享模型。共享密钥用于两台管理器之间的连接，接收端的客户端继续使用本机网关及其鉴权设置。到“连接客户端”开启需要的自动同步。OpenCode 选择 `lmm/<模型 ID>`，如有旧缓存可执行 `opencode reload`。Open WebUI 刷新后可查看新的思考选项。接收端手工设置的压缩阈值优先，关闭自动压缩时跳过共享端的压缩建议。更换共享密钥后在“推理引擎”重新连接。接收端不能将这些模型再次共享。
 
@@ -275,7 +281,11 @@ opencode models
 
 ### Open WebUI
 
-管理器自动查找本机 Open WebUI 0.13 的 SQLite 数据库，支持已初始化且开启持久化配置的实例。发现多个实例或使用自定义位置时，在 `config.toml` 顶层设置 `open_webui_db` 为 `webui.db` 的绝对路径，重启管理器。写入前会显示目标路径。首次连接会添加本机网关，启用网关鉴权时会将密钥保存到 Open WebUI 的连接设置。其他连接、聊天、记忆和模型设置保持原样。
+管理器自动查找本机 Open WebUI 0.13 的 SQLite 数据库，支持已初始化且开启持久化配置的实例。Windows 会检查 `%APPDATA%` 和 `%LOCALAPPDATA%` 下的常见目录。桌面版优先读取 `config.json` 的 `dataDir`，其次是 `installDir` 下的 `data` 目录。
+
+发现多个实例时，点击对应的数据库路径。也可以在桌面端点击“选择数据库…”选取 `webui.db`，或在浏览器中输入绝对路径。管理器只读验证并记住位置。更换数据库前请关闭自动同步。“恢复默认位置”会清除界面选择，重新使用 `config.toml` 顶层的 `open_webui_db` 绝对路径或自动查找。
+
+点击“连接”或开启自动同步前会显示目标路径。首次连接会添加本机网关，启用网关鉴权时会将密钥保存到 Open WebUI 的连接设置。其他连接、聊天、记忆和模型设置保持原样。
 
 自动同步维护网关地址、可识别的推理档位和选定模型的压缩阈值。模型列表由 Open WebUI 自行获取，新增模型后刷新网页即可。若手动删除连接、停用连接或密钥不匹配，管理器会暂停自动写入。使用 Docker、远程部署或不支持的数据库时，请在 Open WebUI 的外部连接中手动添加 OpenAI 兼容地址。本机默认地址为 `http://127.0.0.1:11500/v1`。Docker 或其他设备通过家庭网络访问时，使用共享卡片上的 OpenAI 地址和共享密钥。
 
@@ -287,7 +297,9 @@ Open WebUI 可安装[会话模式过滤器](tools/open-webui/README.md)，按管
 
 开启自动同步后，管理器会在模型列表、推理档位、容量、压缩阈值或网关地址变化时更新配置。纯本机列表暂时为空时保留上一次的配置。上一次同步包含来自另一台管理器的模型时，撤销最后一个共享模型也会更新列表。手动编辑过 `providers.lmm` 时，管理器暂停自动写入。未开启同步时可以点击“更新配置”。如果 OpenCode 仍显示旧列表，执行 `opencode reload` 或重启 OpenCode。管理器启用密钥时，请给 OpenCode 设置环境变量 `LMM_API_KEY`。配置中不会写入真实密钥。
 
-遇到 JSONC、旧版配置、符号链接或已有其他同名服务商时，管理器会保留原文件。可以展开“查看配置”并复制需要的字段手动合并。要移除连接，先关闭自动同步，再从 OpenCode 配置中删除 `providers.lmm` 并重新加载配置。
+已有单份 `opencode.json` 或 `opencode.jsonc` 时，管理器会保留 `providers.lmm` 以外的内容和注释。两份文件同时存在、遇到旧版字段、符号链接或解析错误时，卡片会显示原因。可以打开配置目录处理后重新检测，或复制配置手动合并。
+
+如果已有手动配置的 `providers.lmm`，点击“预览并接管…”查看新增、移除和重新配置的模型。确认后先将原文件完整备份到同目录的 `opencode-lmm-*.bak`，再替换整个 `providers.lmm`，包括原有的密钥、参数和条目内注释。接管后可单独开启自动同步。要移除连接，先关闭自动同步，再从 OpenCode 配置中删除 `providers.lmm` 并重新加载配置。
 
 ## 接入新的推理引擎或 harness
 

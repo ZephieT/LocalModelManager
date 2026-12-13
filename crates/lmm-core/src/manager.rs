@@ -1331,6 +1331,19 @@ impl Manager {
         Ok(RequestLease::acquire(inst))
     }
 
+    /// An explicit test uses the same admission and busy checks as the Load button.
+    pub(crate) async fn test_instance(self: &Arc<Self>, id: &str) -> Result<RequestLease> {
+        let lease = {
+            let _guard = self.load_lock.lock().await;
+            let loaded = self.load_locked(id, None, LoadOptions::default(), None).await?;
+            RequestLease::acquire(loaded.instance)
+        };
+        let timeout = Duration::from_secs(self.config.read().await.load_timeout_secs);
+        self.wait_ready(&lease, timeout).await?;
+        lease.touch();
+        Ok(lease)
+    }
+
     /// Finds the instance for a request, loading it if auto_load allows.
     pub async fn instance_for(self: &Arc<Self>, model: &str, remote: bool) -> Result<RequestLease> {
         self.checked_instance_for(model, remote, |_| Ok(())).await

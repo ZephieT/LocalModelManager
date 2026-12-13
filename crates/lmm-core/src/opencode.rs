@@ -4,9 +4,11 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use jsonc_parser::{ast, common::Ranged, parse_to_ast, ParseOptions};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
-use crate::clients::{ClientModel, Link, Thresholds};
+use crate::clients::{Action, ClientModel, Link, Thresholds};
 use crate::config::AppConfig;
 
 const PACKAGE: &str = "@opencode/ai/providers/openai-compatible";
@@ -31,7 +33,7 @@ pub(crate) fn export_plugin() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn config_dir() -> Result<PathBuf> {
+pub(crate) fn config_dir() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -82,25 +84,45 @@ fn model_config(available: BTreeMap<String, ClientModel>) -> Result<Map<String, 
 pub fn configure(
     available: BTreeMap<String, ClientModel>,
     cfg: &AppConfig,
-    save: bool,
+    action: &Action,
     previous: Option<&Link>,
     thresholds: &Thresholds,
 ) -> Result<Value> {
     let inherited: Thresholds = available.iter().filter_map(|(id, m)| Some((id.clone(), m.remote_threshold?))).collect();
     let mut spec = provider(cfg, model_config(available)?);
-    let mut caps = Thresholds::new();
     let dir = config_dir()?;
-    let path = dir.join("opencode.json");
-    let state = if previous.is_some_and(|link| link.path != path || link.provider.is_none()) {
+    let jsonc = dir.join("opencode.jsonc");
+    let path = if jsonc.is_symlink() || jsonc.try_exists()? { jsonc } else { dir.join("opencode.json") };
+    let mut info = json!({"path":path,"thresholds":thresholds,"remote_thresholds":inherited,"caps":{}});
+    let state = if action.target_changed(&path) || previous.is_some_and(|link| link.path != path || link.provider.is_none()) {
         "modified"
     } else if spec["models"].as_object().is_some_and(Map::is_empty) && !previous.is_some_and(|link| link.shared_models) {
         "empty"
     } else {
-        sync(&path, &mut spec, save, previous.and_then(|link| link.provider.as_ref()), thresholds, &inherited, &mut caps)?
+        sync(&path, &mut spec, action, previous.and_then(|link| link.provider.as_ref()), thresholds, &inherited, &mut info)?
     };
-    Ok(
-        json!({"path":path,"state":state,"thresholds":thresholds,"remote_thresholds":inherited,"caps":caps,"config":{"providers":{"lmm":spec}}}),
-    )
+    info["state"] = if matches!(state, "missing" | "empty") && previous.is_none() && !dir.try_exists()? && !installed() {
+        json!("not_detected")
+    } else {
+        json!(state)
+    };
+    info["config"] = json!({"providers":{"lmm":spec}});
+    Ok(info)
+}
+
+fn installed() -> bool {
+    if crate::engine::find_executable("opencode", &[], None).is_some() {
+        return true;
+    }
+    #[cfg(windows)]
+    if dirs::data_local_dir().is_some_and(|dir| dir.join("Programs/OpenCode/OpenCode.exe").is_file()) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if Path::new("/Applications/OpenCode.app").is_dir() {
+        return true;
+    }
+    dirs::home_dir().is_some_and(|home| home.join(".local/share/opencode").is_dir() || home.join(".opencode/bin").is_dir())
 }
 
 // OpenCode 2.5 uses min(input, context) minus a buffer shared by all
@@ -144,42 +166,119 @@ pub(crate) fn input_window(context: u64, target: u64, buffer: &Value) -> (u64, O
     (maximum, window)
 }
 
-// Only the generated provider is returned to the UI. Other settings may contain credentials.
+// Replace one value or insert a first property. Leave all bytes outside the
+// managed entry intact, including the BOM, comments, trailing commas and CRLF.
+fn merge(text: &str, root: &ast::Object, spec: &Value) -> Result<String> {
+    let providers = root.get_object("providers");
+    let parent = providers.unwrap_or(root);
+    let existing = providers.and_then(|obj| obj.get("lmm"));
+    let indent = if providers.is_some() { "    " } else { "  " };
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let value = if providers.is_some() { serde_json::to_string_pretty(spec)? } else { serde_json::to_string_pretty(&json!({"lmm":spec}))? };
+    let value = value.replace('\n', &format!("{newline}{indent}"));
+    let mut output = text.to_owned();
+    if let Some(prop) = existing {
+        output.replace_range(prop.value.start()..prop.value.end(), &value);
+    } else {
+        let name = if providers.is_some() { "lmm" } else { "providers" };
+        let suffix = if parent.properties.is_empty() { newline } else { "," };
+        output.insert_str(parent.start() + 1, &format!("{newline}{indent}\"{name}\": {value}{suffix}"));
+    }
+    Ok(output)
+}
+
+fn duplicate(obj: &ast::Object, key: &str) -> bool {
+    obj.properties.iter().filter(|prop| prop.name.as_str() == key).count() > 1
+}
+
+fn conflict(info: &mut Value, reason: &str) -> Result<&'static str> {
+    info["reason"] = json!(reason);
+    Ok("manual")
+}
+
+fn other_config(path: &Path) -> Result<bool> {
+    let other = path.with_extension(if path.extension().is_some_and(|ext| ext == "jsonc") { "json" } else { "jsonc" });
+    Ok(other.is_symlink() || other.try_exists()?)
+}
+
+fn takeover_token(path: &Path, bytes: &[u8], spec: &Value) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(path.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(bytes);
+    hash.update([0]);
+    hash.update(serde_json::to_vec(spec)?);
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+// Only model IDs are shown from an existing provider. Its settings, including
+// custom endpoints, can contain credentials.
 fn sync(
     path: &Path,
     spec: &mut Value,
-    save: bool,
+    action: &Action,
     previous: Option<&Value>,
     thresholds: &Thresholds,
     inherited: &Thresholds,
-    caps: &mut Thresholds,
+    info: &mut Value,
 ) -> Result<&'static str> {
-    if path.with_extension("jsonc").try_exists()? || path.is_symlink() {
-        return Ok("manual");
+    if other_config(path)? {
+        return conflict(info, "multiple_configs");
+    }
+    if path.is_symlink() {
+        return conflict(info, "symlink");
     }
     let original = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let mut root = match &original {
-        Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
-            Ok(value) if value.is_object() => value,
-            _ => return Ok("manual"),
-        },
-        None => json!({"$schema":"https://opencode.ai/config.json"}),
+    let bytes = original.as_deref().unwrap_or(b"{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n");
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return conflict(info, "invalid_utf8");
     };
-    if root.get("provider").is_some() || root.get("providers").is_some_and(|v| !v.is_object()) {
-        return Ok("manual");
+    let options = ParseOptions {
+        allow_comments: true,
+        allow_trailing_commas: true,
+        allow_loose_object_property_names: false,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        allow_bare_decimal_point_numbers: false,
+        allow_non_finite_numbers: false,
+        allow_extended_string_escapes: false,
+    };
+    let bom = text.starts_with('\u{feff}');
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let syntax = match parse_to_ast(text, &Default::default(), &options) {
+        Ok(parsed) => parsed.value,
+        Err(e) => {
+            info["line"] = json!(e.line_display());
+            info["column"] = json!(e.column_display());
+            return conflict(info, "invalid_json");
+        }
+    };
+    let Some(obj) = syntax.as_ref().and_then(ast::Value::as_object) else {
+        return conflict(info, "invalid_root");
+    };
+    if obj.get("provider").is_some() {
+        return conflict(info, "legacy_provider");
     }
-    let policy = &root["compaction"];
+    if obj.get("providers").is_some() && obj.get_object("providers").is_none() {
+        return conflict(info, "invalid_providers");
+    }
+    if duplicate(obj, "providers") || obj.get_object("providers").is_some_and(|p| duplicate(p, "lmm")) {
+        return conflict(info, "duplicate_key");
+    }
+    let policy = obj.get("compaction").map(|prop| Value::from(prop.value.clone())).unwrap_or_default();
     let buffer = policy.get("buffer").unwrap_or(&policy["reserved"]);
     let mut blocked = false;
     for (id, model) in spec["models"].as_object_mut().unwrap() {
         let target = thresholds.get(id).or_else(|| inherited.get(id)).copied().unwrap_or_default();
         let context = model["limit"]["context"].as_u64().unwrap_or(0);
         let (cap, input) = input_window(context, target, buffer);
-        caps.insert(id.clone(), if policy["auto"] == false { 0 } else { cap });
+        info["caps"][id] = json!(if policy["auto"] == false { 0 } else { cap });
         if target == 0 {
             continue;
         }
@@ -192,32 +291,54 @@ fn sync(
     if blocked {
         return Ok("limited");
     }
-    let current = root["providers"].get("lmm");
+    let existing = obj.get_object("providers").and_then(|p| p.get("lmm")).map(|prop| Value::from(prop.value.clone()));
+    let current = existing.as_ref();
     if previous.is_some() && current != previous && current != Some(spec) {
         return Ok("modified");
     }
+    let takeover = matches!(action, Action::Takeover(_));
     let state = match current {
-        Some(old) if old == spec => return Ok("current"),
+        Some(old) if old == spec => return Ok(if takeover { "modified" } else { "current" }),
         Some(old) if old["name"] == NAME && old["package"] == PACKAGE => "outdated",
-        Some(_) => return Ok("manual"),
+        Some(old) => {
+            let token = takeover_token(path, bytes, spec)?;
+            if !matches!(action, Action::Takeover(expected) if *expected == token) {
+                info["existing_models"] = json!(old["models"].as_object().map(|m| m.keys().collect::<Vec<_>>()).unwrap_or_default());
+                info["takeover"] = json!(token);
+                return conflict(info, "provider_conflict");
+            }
+            "takeover"
+        }
         None => "missing",
     };
-    if !save {
+    if takeover && state != "takeover" {
+        return Ok("modified");
+    }
+    if !action.writes_client() {
         return Ok(state);
     }
 
-    root["providers"]["lmm"] = spec.clone();
+    let output = merge(text, obj, spec)?;
     let dir = path.parent().context("missing OpenCode directory")?;
     std::fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut temp, &root)?;
-    writeln!(temp)?;
+    if bom {
+        temp.write_all(b"\xef\xbb\xbf")?;
+    }
+    temp.write_all(output.as_bytes())?;
     temp.as_file().sync_all()?;
     // A manual override can appear between preview and commit.
-    if path.with_extension("jsonc").try_exists()? || path.is_symlink() {
-        return Ok("manual");
+    if other_config(path)? || path.is_symlink() {
+        return Ok("modified");
     }
     if let Some(bytes) = original {
+        if takeover {
+            let backup = tempfile::Builder::new().prefix("opencode-lmm-").suffix(".bak").tempfile_in(dir)?;
+            backup.as_file().write_all(&bytes)?;
+            backup.as_file().sync_all()?;
+            let (_, backup_path) = backup.keep()?;
+            info["backup"] = json!(backup_path);
+        }
         anyhow::ensure!(std::fs::read(path)? == bytes, "OpenCode settings changed, refresh and retry");
         temp.persist(path)?;
     } else {
@@ -231,7 +352,8 @@ mod tests {
     use super::*;
 
     fn sync(path: &Path, spec: &Value, save: bool, previous: Option<&Value>) -> Result<&'static str> {
-        super::sync(path, &mut spec.clone(), save, previous, &Thresholds::new(), &Thresholds::new(), &mut Thresholds::new())
+        let action = if save { Action::Apply { target: None, enable: false } } else { Action::Preview };
+        super::sync(path, &mut spec.clone(), &action, previous, &Thresholds::new(), &Thresholds::new(), &mut json!({}))
     }
 
     #[test]
@@ -328,6 +450,60 @@ mod tests {
     }
 
     #[test]
+    fn takeover_binds_the_preview_and_backs_up_the_original_jsonc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.jsonc");
+        let original = "\u{feff}{\r\n  // 保留\r\n  \"providers\": {\"other\": {}, \"lmm\": {\"settings\":{\"apiKey\":\"secret\"}, \"models\":{\"old\":{}}},},\r\n  \"agents\": {},\r\n}\r\n";
+        std::fs::write(&path, original).unwrap();
+        let spec = provider(&AppConfig::default(), Map::from_iter([("new".into(), json!({}))]));
+        let run = |action, spec: &Value| {
+            let mut info = json!({});
+            let state = super::sync(&path, &mut spec.clone(), &action, None, &Thresholds::new(), &Thresholds::new(), &mut info).unwrap();
+            (state, info)
+        };
+        let (state, preview) = run(Action::Preview, &spec);
+        assert_eq!(state, "manual");
+        assert_eq!(preview["existing_models"], json!(["old"]));
+        assert!(!preview.to_string().contains("secret"));
+        let takeover = Action::Takeover(preview["takeover"].as_str().unwrap().into());
+        assert_eq!(run(Action::Apply { target: None, enable: true }, &spec).0, "manual");
+        assert_eq!(run(takeover.clone(), &json!({"models":{"another":{}}})).0, "manual");
+        std::fs::write(&path, format!("{original}\n")).unwrap();
+        assert_eq!(run(takeover.clone(), &spec).0, "manual");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        std::fs::write(&path, original).unwrap();
+        let (state, result) = run(takeover.clone(), &spec);
+        assert_eq!(state, "current");
+        assert_eq!(run(takeover, &spec).0, "modified");
+        assert_eq!(std::fs::read_to_string(result["backup"].as_str().unwrap()).unwrap(), original);
+        let merged = std::fs::read_to_string(&path).unwrap();
+        assert!(merged.starts_with("\u{feff}{\r\n  // 保留\r\n  \"providers\": {\"other\": {}, \"lmm\": "));
+        assert!(merged.ends_with(",},\r\n  \"agents\": {},\r\n}\r\n"));
+        assert_eq!(run(Action::Preview, &spec).0, "current");
+    }
+
+    #[test]
+    fn commented_files_allow_insertion_but_ambiguous_targets_stay_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        let spec = provider(&AppConfig::default(), Map::new());
+        for source in ["{/* comment */}", "{\"providers\": { // keep\n \"other\": {}, },}"] {
+            std::fs::write(&path, source).unwrap();
+            assert_eq!(sync(&path, &spec, true, None).unwrap(), "current");
+            assert_eq!(sync(&path, &spec, false, None).unwrap(), "current");
+            assert!(std::fs::read_to_string(&path).unwrap().contains(&source[source.find('/').unwrap()..]));
+        }
+        let duplicate = r#"{"providers":{"lmm":{},"lmm":{}}}"#;
+        std::fs::write(&path, duplicate).unwrap();
+        assert_eq!(sync(&path, &spec, true, None).unwrap(), "manual");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), duplicate);
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::write(path.with_extension("jsonc"), "{}").unwrap();
+        assert_eq!(sync(&path, &spec, true, None).unwrap(), "manual");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
     fn refuses_to_clobber_manual_settings_when_sharing_ends() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opencode.json");
@@ -336,7 +512,7 @@ mod tests {
         let empty = provider(&AppConfig::default(), Map::new());
         assert_eq!(sync(&path, &empty, true, Some(&spec)).unwrap(), "current");
         assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()["providers"]["lmm"], empty);
-        for manual in [r#"{"providers":{"lmm":{"name":"Custom"}}}"#, "{/* keep comments */}", r#"{"provider":{}}"#] {
+        for manual in [r#"{"providers":{"lmm":{"name":"Custom"}}}"#, "{/* incomplete", r#"{"provider":{}}"#] {
             std::fs::write(&path, manual).unwrap();
             assert!(matches!(sync(&path, &empty, true, Some(&spec)).unwrap(), "manual" | "modified"));
             assert_eq!(sync(&path, &spec, true, None).unwrap(), "manual");

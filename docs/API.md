@@ -123,7 +123,9 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 
 全部管理接口仅限本机。`{client}` 支持 `opencode` 和 `open-webui`。返回 `state` 和 `auto_sync`，能确定目标文件时还返回 `path`。OpenCode 2 额外返回管理器生成的 `config.providers.lmm`。可识别推理档位的模型在 `models.<id>.variants` 中列出档位 `id` 及对应的请求体字段 `body`。未选择档位时沿用引擎默认值。网关密钥通过环境变量 `LMM_API_KEY` 提供。Open WebUI 返回目标地址 `url`，启用网关鉴权时首次连接会将密钥写入本机数据库。接口不会返回客户端的密钥。
 
-`current` 表示配置一致，未探测模型推理。其余状态包括 `missing`（待添加）、`outdated`（可更新）、`empty`（暂无可用模型）、`manual`（手动合并）、`modified`（检测到外部改动，暂停写入）、`not_found`（未找到数据库）、`multiple`（多个实例）、`disabled`（已停用）、`limited`（压缩被关闭或超过当前上限）和 `unavailable`（无法读取）。手动冲突暂停期间仍可关闭同步。本机配置文件损坏时需先修复。
+`current` 表示配置一致，未探测模型推理。其余状态包括 `not_detected`（未检测到本机安装）、`missing`（待添加）、`outdated`（可更新）、`empty`（暂无可用模型）、`manual`（需用户处理）、`modified`（检测到外部改动，暂停写入）、`not_found`（未找到数据库）、`multiple`（多个实例）、`disabled`（已停用）、`limited`（压缩被关闭或超过当前上限）和 `unavailable`（无法读取）。手动冲突暂停期间仍可关闭同步。本机配置文件损坏时需先修复。
+
+Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multiple` 返回各实例数据库绝对路径 `candidates`。OpenCode 的 `manual` 通过 `reason` 区分 `multiple_configs`、`symlink`、`invalid_utf8`、`invalid_json`（含 `line`、`column`）、`invalid_root`、`invalid_providers`、`legacy_provider`、`duplicate_key` 和 `provider_conflict`。最后一种返回现有模型 ID `existing_models` 及与文件、路径和新配置绑定的 `takeover` 确认值。
 
 预览和加载使用相同的参数格式。例如 `{"params":{"ctx_size":32768,"mmproj_cpu":true}}` 让支持该选项的 llama.cpp 使用 32,768 上下文，并将已选用的视觉投影放到 CPU。单次加载不改配置。投影文件仍占用内存，图片处理可能明显变慢。`memory_pressure_risk` 只提示风险，不改变预算限制。非流式响应缺少引擎计时时，监控中的 `gen_tps` 为 null。
 
@@ -132,11 +134,17 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`。`capabilities` 按可选 ID 返回 `name`、`context`、`vision`、`efforts` 和远程压缩阈值上限 `cap` |
+| GET | `/lmm/sharing/recent` | 本机内存中最新 50 次共享访问，倒序返回 `started_ms`、`address`、`api`、`inference`、已核对的 `model` 和 `effort`、HTTP `status`、`result`（pending/running/done/stopped/failed）。关闭共享时清空 |
+| POST | `/lmm/sharing/devices` | `{"name":"书房","models":["model-a"]}`，开启共享后创建。名称唯一、最多 48 字符，最多 64 台。返回 `id` 和仅此一次可见的 `key`。`GET /lmm/sharing` 的 `devices` 只含 `id`、`name`、`models`；最近访问的 `device` 为请求时的设备名称 |
+| PUT | `/lmm/sharing/devices/{id}` | 同创建时的请求体，替换名称和允许的模型，保留原凭据。至少选择一个有效的共享模型。名称或范围冲突返回 409 |
+| DELETE | `/lmm/sharing/devices/{id}` | 撤销设备密钥。后续请求返回 401，已认证但未授权的模型返回 404 |
+| POST | `/lmm/models/{id}/test` | `{"prompt":"你好","effort":"off"}`。使用模型详情的 `efforts`，可省略档位。显式按需加载，最多输入 1024 字符、生成 128 token。返回 Chat Completions 流，`x-lmm-load-ms` 为等待就绪时间，`x-lmm-test-id` 对应监控记录的 `test_id` |
 | PUT | `/lmm/sharing` | `{"enabled":true,"models":["model-a"]}` 覆盖共享选择。首次开启需要选择模型。`{"enabled":false}` 关闭共享并保留选择和密钥 |
 | POST | `/lmm/sharing/key/reveal` | `{}` 在开启时返回 `{"key":"…"}`，响应禁止缓存 |
 | POST | `/lmm/sharing/key/rotate` | `{}` 生成并返回新密钥，响应禁止缓存，旧密钥立即失效 |
 | POST | `/lmm/config/recover` | `{"name":"settings.json","action":"restore"}` 恢复已验证的备份，`reset` 重置。仅接受问题列表中的文件，成功返回状态 |
 | POST | `/lmm/config/open` | `{}` 打开管理器配置目录，不接受路径参数 |
+| POST | `/lmm/updates/check` | `{}` 查询公开仓库的 GitHub Releases。只返回比当前版本新的最高版本：`{"update":{"version":"…","url":"…"}}`；没有更新时为 `{"update":null}`。正式版只检查正式更新，测试版也检查预发布版本。查询失败或超时返回 502 和 `error.code = "update_check_failed"` |
 | GET | `/lmm/memory` | 整机当前已用物理内存 `used_bytes` 和物理内存总量 `total_bytes`，单位为字节。读数不可用时 `used_bytes` 为 `null`。模型占用和预算见 `/lmm/status` |
 | GET | `/lmm/status` | 硬件、网关地址、内存使用（`memory.measured_bytes` 是引擎进程实测占用，`measured_mapped_bytes` 是其中映射进内存的模型文件，`in_use_bytes` 是估算）、`max_loaded_models`、`auto_load`、`warnings`（`system_memory_low`；`stray_engine`：没人管的引擎进程，带 `pid`、`model_id`（引擎名）、`bytes`（占的内存）、`detail`（模型文件名）；`stale_engines_stopped`：启动时停掉了上次运行留下的引擎，`detail` 是模型名，显示 10 分钟；`model_paged_out`：模型文件驻留量大幅下降，或生成停顿且引擎持续大量读盘，`bytes` 是还在内存里的，`limit_bytes` 是最多时）、引擎检测结果、已在运行的外部服务 |
 | PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true}`；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。保存到 settings.json，返回新的 status |
@@ -144,7 +152,9 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 | PUT | `/lmm/clients/compaction` | 仅限本机。用 `{"thresholds":{"model-a":32000,"model-b":56000}}` 更新指定模型，未列出的保持原值。`null` 停止管理该模型。目标必须为正整数、低于容量且不超过启用同步的客户端上限，越界返回 422。返回保存值和 `opencode`、`open-webui` 各自的写入状态，`off` 表示关闭同步。保存成功后若某一端写入失败，保留目标值，修复后可重新保存 |
 | POST | `/lmm/clients/opencode/export-plugin` | `{}` 将内置的 `lmm-remote.js` 导出到下载目录下的版本文件夹，返回 `path`。同内容可重复导出。已存在不同内容的同名文件或写入失败时返回 409 |
 | GET | `/lmm/clients/{client}` | 预览连接和自动同步状态。OpenCode 返回管理器的 `thresholds`、共享端建议 `remote_thresholds`、各模型可用上限 `caps`。Open WebUI 返回读到的模型阈值 `thresholds` 与全局上限 `cap`。关闭自动压缩时上限为 0 |
-| PUT | `/lmm/clients/{client}` | `{}` 立即应用并保留同步开关，`{"auto_sync":true}` 立即应用并开启同步，`{"auto_sync":false}` 关闭同步并保留客户端配置。无法安全合并或首次连接 OpenCode 无可用模型时，写入请求返回 409 |
+| PUT | `/lmm/clients/{client}` | `{}` 立即应用并保留同步开关，`{"auto_sync":true}` 立即应用并开启同步，均可附带预览的 `target` 绝对路径以核对目标。`{"auto_sync":false}` 关闭同步并保留客户端配置。OpenCode 使用 `{"takeover":"预览确认值"}` 单独接管冲突的 `providers.lmm`，返回原文件的 `backup` 路径。目标变化、确认值失效、无法安全合并或首次连接 OpenCode 无可用模型时，写入请求返回 409 |
+| PUT | `/lmm/clients/open-webui/database` | `{"path":"数据库绝对路径"}` 只读验证后保存到管理器设置，空字符串清除覆盖。成功返回 `{"ok":true}`，同步开启中、数据库无效或无法保存返回 409 |
+| POST | `/lmm/clients/opencode/open` | `{}` 打开 OpenCode 全局配置目录，目录不存在返回 404 |
 | POST | `/lmm/rescan` | 重新检测引擎、模型和外部服务 |
 | GET | `/lmm/model-dirs` | 返回最近一次扫描的 `folders`，每项含 `path`、`source`、`state` 和去重后的主模型数 `models`、草稿数 `drafts` |
 | POST | `/lmm/model-dirs` | `{"action":"add","path":"~/Models"}` 添加目录并返回最新扫描结果。对来源为 `app` 的目录可用 `remove`，对 `folder` 可用 `pause` 或 `resume`，路径取自查询结果 |
@@ -182,6 +192,7 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 模型监控的 `process` 和 `resources[]` 都统计引擎及其子进程的 `cpu_percent`、`memory_bytes` 和 `vram_bytes`。
 `mapped_bytes` 是 `memory_bytes` 中映射进内存的文件部分，macOS 活动监视器的“内存”列不计入这部分。
 Windows 的 `vram_bytes` 为各显卡的专用显存占用之和。实测为零时返回 0，无法读取或平台不支持时返回 null。
+`/lmm/status` 的 `hardware.gpu` 为启动时选定的参考显卡（`name`、`total_bytes`、`budget_bytes`）。`/lmm/models/{id}/preview` 的 `gpu` 包含重新查询的 `adapter`、`estimated_bytes`、`over_budget`、`layers` 和 `suggested_layers`。缺少 DXGI 预算、GGUF 层数或引擎 GPU 层数选项时为 null。显存建议独立于系统内存加载限制。
 Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`，CPU 和 GPU 共享内存，`vram_bytes` 为 null。
 
 加载时的内存处理：

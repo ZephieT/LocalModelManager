@@ -37,7 +37,9 @@
 
 ## 远程客户端
 
-`clients.rs` 从当前实例或启动计划生成 `ClientModel`，`reasoning.rs` 按 GGUF 模板和引擎参数识别选项。`sharing.rs` 只保存用户授权的模型和引擎身份。发现时重新检查授权，按请求时的实际容量和参数返回能力。`server.rs` 在同一套数据上提供 OpenAI、LiteLLM 和 Ollama 兼容查询。局域网聊天请求在加载锁内校验所选模型的推理选项，网关只重建已识别的参数。
+`clients.rs` 从当前实例或启动计划生成 `ClientModel`，`reasoning.rs` 按 GGUF 模板和引擎参数识别选项。`sharing.rs` 保存用户授权的模型、引擎身份和设备授权。发现时重新检查授权，按请求时的实际容量和参数返回能力。`server.rs` 在同一套数据上提供 OpenAI、LiteLLM 和 Ollama 兼容查询。局域网聊天请求在加载锁内校验所选模型的推理选项，网关只重建已识别的参数。
+
+`lan_guard` 为每次请求建立独立的 `PRINCIPAL` 与 `VISIT` 作用域。`sharing::approved` 在生成候选前后检查通用密钥或当前设备授权；缺少请求身份时拒绝。流式转发只将访问记录句柄交给 `Tracker`，以便在 HTTP 响应头发出后继续更新完成、失败和停止状态。仅本机可读最近 50 条记录。设备名称来自凭据，接口类型来自路径。
 
 `server.rs` 在 `lan_router` 中将同一个路由挂到 `/variants/v1` 和 `/opencode/v1`。前者供只有模型选择器的 Chat Completions 客户端使用，后者供 OpenCode 内置 LiteLLM 直连。OpenCode 2.5.1 的[发现逻辑](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/litellm.ts)只识别一个上下文窗口和推理布尔值。`variant_catalog` 将压缩建议换算为输入窗口，把每个可选档位列为 `模型ID:档位`。`variant_chat` 将后缀还原为待校验的 `reasoning_effort`，沿用 `checked_instance_for` 的授权和参数校验。档位不进入模型注册表、实例表或普通模型目录。
 
@@ -82,7 +84,7 @@ llama.cpp 默认把模型文件映射进内存，这部分是真占着内存的�
 
 Windows 上，`monitor/vram.rs` 每轮采样用 PDH 读取一次 `\GPU Process Memory(*)\Dedicated Usage`。
 先按 PID 合并多张显卡的计数，再按内存采样使用的进程树汇总。计数器缺失时保留空值，图表在缺口处断开。
-显存数据只用于监控，不影响加载预算。Apple 芯片的 Mac 沿用统一内存的统计方式。
+Windows 加载预览由 `detect/gpu.rs` 单独通过 DXGI 读取本地显存预算，选预算最大的硬件适配器，预留 512 MiB。该值是进程参考预算，不代表显卡当前空闲量。按层均摊主模型文件大小，保守预留 KV、草稿、投影和运行开销；多卡、非均匀层或引擎自动分配可能产生偏差。提示不改变系统内存准入。Apple 芯片的 Mac 沿用统一内存的统计方式。
 
 窗口可见时，侧栏每秒从 `/lmm/memory` 读取整机已用物理内存和总量。macOS 通过 `host_statistics64` 统计匿名页减去可清除页，
 再加上固定页和压缩器实际占用的页。其他平台读取 `sysinfo` 的 `used_memory()`。模型文件缓存不额外叠加到整机读数上。
@@ -164,7 +166,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
 | `profiles.json` | 每个模型保存的参数和调参结果 | app，用户点“保存”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
-| `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径 | 本机确认后保存 |
+| `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |
 | `sharing.key` | 共享端的独立 256 位密钥。Unix 文件权限为 0600，Windows 使用当前用户的 DPAPI 保护 | 首次启用或重新生成 |
 | `running.json` | 当前运行的引擎，用来在意外退出后清理（见上文） | 管理器自己，正常退出时删除 |
 | `logs/app.log` | app 的日志 | app |
@@ -175,6 +177,6 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 - `sharing.rs` 每五秒核对私有 IPv4 接口。各地址使用单独的推理路由和共享密钥，复用同一管理器。请求按实际连接来源做检查。模型文件和内置引擎身份必须与授权记录一致。
 - 设置写入、模型参数写入和客户端同步分别串行化。已验证的旧 JSON 保存为 `.json.bak`，新内容通过同目录临时文件原子替换。损坏的配置须在本机修复，原件保存在带唯一后缀的 `.json.damaged-…` 文件中。
 - `/lmm` 管理接口拒绝跨源请求，写操作要求 `Content-Type: application/json`，防止网页偷偷加载模型
-- Tauri 权限只开放给 `127.0.0.1` / `localhost` 上的页面，只有拖动窗口、最大化、设置主题、打开文件选择框几项
+- Tauri 权限只开放给 `127.0.0.1` / `localhost` 上的页面，可拖动窗口、最大化、设置主题、打开文件选择框，以及用默认浏览器打开公开仓库的版本发布页
 - 向导的“试启动”会运行用户填的程序，所以和其他写操作一样只接受本程序页面发来的 JSON 请求；测试进程用完就停
 - 通过界面添加外部服务时，接收端将密钥明文保存在 `settings.json`。使用 OpenCode 直连插件时，凭据由 OpenCode 保存。导出的插件不包含用户凭据。

@@ -11,9 +11,11 @@ bytes.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 getrandom = "0.3"
+jsonc-parser = { version = "0.34", features = ["serde_json"] }
 subtle = "2"
 reqwest.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
@@ -28,4 +30,5 @@ uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_Performance", "Win32_System_Threading"] }

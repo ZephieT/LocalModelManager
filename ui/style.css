@@ -127,6 +127,10 @@ textarea.glass-input { width: 100%; resize: vertical; }
 .cards .client summary:hover, .params-summary summary:hover, .command summary:hover { color: var(--text); }
 .cards .client .switch-row { padding: 4px 0; }
 .cards .client pre { max-height: 240px; overflow: auto; }
+.client-actions:not(:empty), #db-form { margin-top: 10px; }
+#db-form input { flex: 1; }
+.db-candidate { display: block; max-width: 100%; text-align: left; margin: 6px 0; white-space: normal; overflow-wrap: anywhere; }
+.oc-models > div > span:first-child { min-width: 0; }
 .oc-models { max-height: 175px; overflow-y: auto; }
 .oc-models > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 7px 0; font-size: 13px; border-bottom: 1px solid var(--edge); }
 .oc-models .small { white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -169,7 +173,7 @@ tr.live td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .ask { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.25); }
 .ask.hidden { display: none; }
 .ask-box { background: var(--panel); max-width: 440px; margin: 16px; }
-#ask-text { white-space: pre-line; line-height: 1.5; }
+#ask-text { white-space: pre-line; line-height: 1.5; overflow-wrap: anywhere; max-height: 60vh; overflow-y: auto; }
 #ask-buttons { justify-content: flex-end; gap: 8px; }
 
 /* Window dragging in the native app: a strip along the top, under the title bar buttons. */
@@ -362,6 +366,15 @@ body.native .modal { padding-top: 46px; }
 #sharing .kv { margin-top: 14px; align-items: baseline; }
 #sharing code, #sharing label, #recovery code { overflow-wrap: anywhere; min-width: 0; }
 #lan-key { user-select: text; -webkit-user-select: text; max-width: 100%; }
+#lan-recent { max-height: 180px; overflow: auto; overflow-wrap: anywhere; }
+#lan-recent .row { padding: 5px 0; }
+.device-dialog { max-width: min(440px, 90vw); padding: 22px; color: var(--text); background: var(--panel); border: 1px solid var(--edge); border-radius: var(--radius); }
+.device-dialog::backdrop { background: rgba(0,0,0,.3); }
+.device-dialog code { display: block; margin-bottom: 18px; user-select: text; -webkit-user-select: text; }
+.device-row, .device-dialog .switch-row { margin-top: 10px; }
+.device-row, .device-dialog { overflow-wrap: anywhere; }
+#test-prompt { margin-bottom: 12px; }
+#test-output { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 #lan-opencode { margin-top: 14px; }
 #lan-opencode summary { cursor: pointer; font-weight: 600; }
 #lan-opencode ol { padding-left: 20px; margin: 10px 0; }

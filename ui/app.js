@@ -158,6 +158,7 @@ async function refreshMemory() {
 async function refreshStatus() {
   status = await api("/lmm/status");
   $(".brand").title = "v" + status.version;
+  $("#app-version").textContent = "v" + status.version;
   const m = status.memory;
   const modelBytes = m.measured_bytes ?? m.in_use_bytes;
   const mapped = m.measured_mapped_bytes || 0;
@@ -474,7 +475,17 @@ async function unloadModel(id) {
   return true;
 }
 
+function gpuHint(gpu) {
+  return `按 ${gpu.adapter.name} 估算，专用显存需要约 ${gb(gpu.estimated_bytes)}，参考预算 ${gb(gpu.adapter.budget_bytes)}。建议将 GPU 层数调到 ${gpu.suggested_layers} 层或更少。`;
+}
+
 async function loadModel(id, params, opts = {}) {
+  if (status?.hardware?.gpu && !opts.force && !opts.make_room) {
+    const preview = await api(`/lmm/models/${encodeURIComponent(id)}/preview`, { body: { params } });
+    if (preview.gpu?.over_budget && !await ask(gpuHint(preview.gpu), [{ label: "仍然加载", value: true }])) {
+      throw new Error("已取消加载");
+    }
+  }
   try {
     const r = await api(`/lmm/models/${encodeURIComponent(id)}/load`, { body: { params, ...opts } });
     const swapped = r.unloaded || [];
@@ -519,30 +530,118 @@ $("#rescan").addEventListener("click", async () => {
 
 let detail = null;
 let tab = "params";
+let testController;
 async function openDrawer(id, want) {
+  testController?.abort();
   current = id;
   $("#drawer").classList.remove("hidden");
   $("#d-title").textContent = id;
   $("#d-body").innerHTML = "";
-  detail = await api(`/lmm/models/${encodeURIComponent(id)}`);
+  const loaded = await api(`/lmm/models/${encodeURIComponent(id)}`);
+  if (id !== current) return;
+  detail = loaded;
   $("#d-title").textContent = detail.display_name || id;
   // External models (servers this app didn't start) have nothing to tune.
-  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("hidden", !!detail.external && b.dataset.tab !== "monitor"));
-  showTab(detail.external ? "monitor" : want || (detail.instance ? "monitor" : tab === "monitor" ? "params" : tab));
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("hidden", !!detail.external && !["monitor", "test"].includes(b.dataset.tab)));
+  showTab(detail.external ? (want === "test" ? "test" : "monitor") : want || (detail.instance ? "monitor" : tab === "monitor" ? "params" : tab));
 }
-$("#d-close").addEventListener("click", () => { $("#drawer").classList.add("hidden"); current = null; });
+$("#d-close").addEventListener("click", () => { testController?.abort(); $("#drawer").classList.add("hidden"); current = null; });
 $("#drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") $("#d-close").click(); });
 document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
 function showTab(t) {
+  testController?.abort();
   tab = t;
   $("#d-body").scrollTop = 0;
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
   $("#drawer-panel").classList.toggle("wide", t === "monitor");
   if (t === "monitor") renderMonitor();
+  if (t === "test") renderTestChat();
   if (t === "params") renderParams();
   if (t === "tune") renderTune();
   if (t === "logs") renderLogs();
+}
+
+async function readTestReply(response, output) {
+  function append(event) {
+    if (event.error) throw new Error("引擎生成失败，请查看日志。");
+    const choice = event.choices?.[0];
+    const text = choice?.delta?.content ?? choice?.message?.content;
+    if (typeof text === "string") output.append(text);
+  }
+  if (!response.headers.get("content-type")?.includes("event-stream")) {
+    append(await response.json());
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  let finished = false;
+  while (true) {
+    const { done, value } = await reader.read();
+    pending += decoder.decode(value, { stream: !done });
+    const lines = pending.split("\n");
+    pending = done ? "" : lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") { finished = true; continue; }
+      if (!data) continue;
+      const event = JSON.parse(data);
+      if (event.choices?.[0]?.finish_reason) finished = true;
+      append(event);
+    }
+    if (done) break;
+  }
+  if (!finished) throw new Error("回复提前中断，请检查引擎日志。");
+}
+
+function renderTestChat() {
+  const id = current;
+  const path = `/lmm/models/${encodeURIComponent(id)}`;
+  const efforts = detail.efforts || [];
+  $("#d-body").innerHTML = `
+    <p class="small muted">${esc(id)}。${detail.external ? "测试消息会发送到该外部服务。" : "使用当前实例或按已保存的设置加载，可能会切换模型。"}最多生成 128 个 token。</p>
+    <textarea id="test-prompt" class="glass-input" aria-label="测试消息" rows="3" maxlength="1024">请用一句话介绍你自己。</textarea>
+    <div class="row"><select id="test-effort" class="glass-input" aria-label="推理档位" ${efforts.length ? "" : "hidden"}>
+      <option value="">引擎默认</option>${efforts.map(e => `<option>${esc(e)}</option>`).join("")}</select>
+      <span class="spacer"></span><button class="btn primary" id="test-send">发送测试消息</button></div>
+    <p id="test-status" role="status" class="small muted"></p><div id="test-output" class="glass-inset panel" hidden></div>`;
+  const send = $("#test-send"), prompt = $("#test-prompt"), level = $("#test-effort");
+  const status = $("#test-status"), output = $("#test-output");
+  send.onclick = async () => {
+    if (prompt.disabled) return testController.abort();
+    if (!prompt.value.trim()) return toast("请输入测试消息。");
+    const controller = testController = new AbortController();
+    prompt.disabled = level.disabled = true;
+    send.textContent = "停止";
+    output.textContent = "";
+    output.hidden = true;
+    status.textContent = "正在等待模型就绪和回复…";
+    try {
+      const response = await fetch(path + "/test", {
+        method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
+        body: JSON.stringify({ prompt: prompt.value.trim(), effort: level.value || null }),
+      });
+      if (!response.ok) throw new Error(accessError(response.status));
+      const load = fmtMs(Number(response.headers.get("x-lmm-load-ms")));
+      status.textContent = `等待就绪 ${load}，正在生成…`;
+      output.hidden = false;
+      await readTestReply(response, output);
+      const testId = response.headers.get("x-lmm-test-id");
+      const monitor = await api(path + "/monitor").catch(() => null);
+      const record = monitor?.recent.find(r => r.test_id === testId);
+      if (!output.textContent) output.textContent = "未收到正文，模型可能在输出上限内仍在思考。";
+      status.textContent = `等待就绪 ${load}，首字 ${fmtMs(record?.ttft_ms)}，生成速度 ${record?.approx_tokens ? "约 " : ""}${fmtTps(record?.gen_tps)} tok/s`;
+    } catch (e) {
+      status.textContent = controller.signal.aborted ? "已停止测试。" : e.message;
+      controller.abort();
+    } finally {
+      prompt.disabled = level.disabled = false;
+      send.textContent = "发送测试消息";
+      if (testController === controller) testController = null;
+    }
+  };
 }
 
 function engineFor(d) {
@@ -750,17 +849,35 @@ function renderParams() {
       <button class="btn primary" id="save-load">${inst ? "保存并重新加载" : "保存并加载"}</button>
     </div>`;
   const form = $("#pform");
+  let previewVersion = 0;
   const preview = async () => {
+    const version = ++previewVersion;
     try {
       const r = await api(`/lmm/models/${encodeURIComponent(current)}/preview`, { body: { params: collectLoad() } });
-      if (!form.isConnected) return;
+      if (!form.isConnected || version !== previewVersion) return;
       $("#cmd").textContent = r.command_line;
       const parts = [`预计占用 ${gb(r.est_memory_bytes)}`, `预算 ${gb(r.budget_bytes)}`, `已用 ${gb(r.in_use_bytes)}`];
       if (r.required_bytes > r.est_memory_bytes) parts.push(`至少需要 ${gb(r.required_bytes)} 预算`);
       if (r.pressure_limited) parts.push("系统内存压力较高，已临时降低加载预算");
       if (r.kv_bytes) parts.push(`KV 缓存 ${gb(r.kv_bytes)}`);
       if (r.projector_bytes) parts.push(`视觉投影 ${gb(r.projector_bytes)}`);
+      if (r.gpu) parts.push(`${r.gpu.adapter.name} 专用显存估算 ${gb(r.gpu.estimated_bytes)}，参考预算 ${gb(r.gpu.adapter.budget_bytes)}`);
       $("#est").innerHTML = parts.map((part) => `<span>${esc(part)}</span>`).join("");
+      if (r.gpu?.over_budget) {
+        const warning = document.createElement("div");
+        warning.className = "warn-line";
+        warning.textContent = gpuHint(r.gpu);
+        $("#est").append(warning);
+        const input = form.elements.p_gpu_layers;
+        if (input) {
+          const apply = document.createElement("button");
+          apply.type = "button";
+          apply.className = "btn small";
+          apply.textContent = "填入建议层数";
+          apply.onclick = () => { input.value = r.gpu.suggested_layers; preview(); };
+          warning.append(" ", apply);
+        }
+      }
       if (r.memory_warning && !inst) {
         const warning = document.createElement("div");
         warning.className = "warn-line";
@@ -768,7 +885,7 @@ function renderParams() {
         $("#est").appendChild(warning);
       }
     } catch (e) {
-      if (!form.isConnected) return;
+      if (!form.isConnected || version !== previewVersion) return;
       $("#cmd").textContent = "";
       $("#est").innerHTML = `<div class="fail">${esc(e.message)}</div>`;
     }
@@ -1237,6 +1354,93 @@ function renderConnect() {
   renderClient($("#opencode"));
 }
 
+function accessError(status) {
+  return ({
+    400: "请检查请求参数和推理档位。",
+    401: "请核对访问密钥。",
+    404: "请核对模型 ID 和共享范围。",
+    409: "另一个请求正在使用模型，请稍后重试。",
+    503: "请检查内存和引擎日志。",
+  })[status] || "请求失败，请查看引擎日志。";
+}
+
+async function refreshVisits() {
+  const list = $("#lan-recent");
+  if (!list || list.busy || document.hidden) return;
+  list.busy = true;
+  try {
+    const rows = await api("/lmm/sharing/recent");
+    if (!rows.length) {
+      list.textContent = "尚未收到请求。如果其他设备无法连接，请核对局域网地址和防火墙设置。";
+      return;
+    }
+    list.innerHTML = rows.map(r => {
+      const result = { pending: "正在处理", running: "生成中", stopped: "已停止", done: r.inference ? "调用完成" : "查询成功" };
+      const text = result[r.result] || `${r.status || ""} ${accessError(r.status)}`;
+      return `<div class="row"><span>${clock(r.started_ms)}</span>
+        <span>${r.device ? `${esc(r.device)} · ` : ""}${esc(r.address)} · ${esc(r.api)}</span>
+        ${r.model ? `<button class="btn small" data-model="${esc(r.model)}" data-tab="${r.result === "failed" ? "logs" : "monitor"}">${esc(r.model)} ${esc(r.effort || "")}</button>` : ""}
+        <span class="${r.result === "failed" ? "warn-line" : "muted"}">${esc(text)}</span></div>`;
+    }).join("");
+    list.onclick = e => {
+      const b = e.target.closest("button");
+      if (b) openDrawer(b.dataset.model, b.dataset.tab).catch(() => { $("#d-close").click(); toast("模型已不可用。"); });
+    };
+  } catch { list.textContent = "暂时无法读取访问记录。"; }
+  finally { list.busy = false; }
+}
+
+function editDevice(models, device) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "device-dialog";
+  dialog.innerHTML = `<form>
+    <h3>${device ? "管理设备" : "添加设备"}</h3>
+    <label>设备名称 <input class="glass-input" name="label" maxlength="48" required value="${esc(device?.name || "")}"></label>
+    <h4>允许使用的模型</h4>
+    ${models.map(id => `<label class="switch-row"><input type="checkbox" name="model" value="${esc(id)}" ${device?.models.includes(id) ? "checked" : ""}>${esc(id)}</label>`).join("")}
+    <p role="status" class="small warn-line"></p>
+    <div class="row"><span class="spacer"></span><button type="button" class="btn ghost">取消</button>
+      <button type="submit" class="btn primary">${device ? "保存" : "生成设备密钥"}</button></div>
+    </form>`;
+  document.body.append(dialog);
+  dialog.onclose = () => { dialog.remove(); refreshSharing(); };
+  const form = dialog.querySelector("form");
+  const submit = form.querySelector("[type=submit]");
+  const cancel = form.querySelector("[type=button]");
+  const notice = form.querySelector("[role=status]");
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = e => { if (submit.disabled && submit.isConnected) e.preventDefault(); };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const data = new FormData(form);
+    const body = { name: data.get("label").trim(), models: data.getAll("model") };
+    if (!body.name || !body.models.length) {
+      notice.textContent = "请输入设备名称并勾选模型。";
+      return;
+    }
+    submit.disabled = cancel.disabled = true;
+    try {
+      const result = await api("/lmm/sharing/devices" + (device ? `/${encodeURIComponent(device.id)}` : ""), {
+        method: device ? "PUT" : "POST", body,
+      });
+      if (device) return dialog.close();
+      dialog.innerHTML = `<h3>设备密钥已生成</h3><p>密钥只显示这一次，请复制到设备的 API key 输入框。</p>
+        <code>${esc(result.key)}</code><div class="row"><span class="spacer"></span>
+        <button class="btn ghost">关闭</button><button class="btn primary">复制密钥</button></div>`;
+      dialog.querySelector(".ghost").onclick = () => dialog.close();
+      const copy = dialog.querySelector(".primary");
+      copy.onclick = async () => {
+        try { await navigator.clipboard.writeText(result.key); copy.textContent = "已复制"; }
+        catch { copy.textContent = "请手动复制密钥"; }
+      };
+    } catch {
+      notice.textContent = "无法保存，请检查名称是否重复、共享范围和配置文件。";
+      submit.disabled = cancel.disabled = false;
+    }
+  };
+  dialog.showModal();
+}
+
 async function refreshSharing() {
   const panel = $("#sharing");
   if (!panel || panel.busy || panel.saving || $("#view-connect").classList.contains("hidden")) return;
@@ -1294,7 +1498,7 @@ function renderSharing(panel, state, choosing = false) {
         ${active ? rows.map(([name, suffix]) => `<dt>${name}</dt><dd class="row">
           <code data-suffix="${suffix}">${esc(address + suffix)}</code>
           <button class="btn small copy-url">复制</button></dd>`).join("") : ""}
-        <dt>访问密钥</dt><dd class="row"><code id="lan-key">••••••••••••</code>
+        <dt>通用密钥</dt><dd class="row"><code id="lan-key">••••••••••••</code>
           <button class="btn small" id="show-key">显示</button>
           <button class="btn small" id="copy-key">复制</button>
           <button class="btn small ghost" id="rotate-key">重新生成</button></dd>
@@ -1306,13 +1510,21 @@ function renderSharing(panel, state, choosing = false) {
         <ol class="small">
           <li>在另一台电脑的 OpenCode 中连接服务商，选择 <strong>LiteLLM → LiteLLM API key</strong>。
             如果找不到 LiteLLM，请在全局 <code>opencode.json</code> 的 <code>experimental</code> 中加入 <code>"litellm": true</code>，保存后执行 <code>/reload</code>。</li>
-          <li>把上方的 OpenCode 地址填入 <code>LiteLLM proxy URL</code>，把访问密钥填入 API key。如果没有地址输入框，请确认预设的 LiteLLM 地址指向同一共享端，并以 <code>/opencode</code> 或 <code>/opencode/v1</code> 结尾。</li>
+          <li>把上方的 OpenCode 地址填入 <code>LiteLLM proxy URL</code>，把设备密钥或通用密钥填入 API key。如果没有地址输入框，请确认预设的 LiteLLM 地址指向同一共享端，并以 <code>/opencode</code> 或 <code>/opencode/v1</code> 结尾。</li>
           <li>在模型列表中选择 <code>litellm/模型 ID</code> 使用默认设置，或选带 <code>:off</code>、<code>:high</code> 等后缀的条目指定档位。</li>
         </ol>
         <p class="small muted">列表约每 10 分钟刷新。设置压缩阈值后，OpenCode 显示的是换算后的输入窗口。撤销共享会立即阻止新请求；重新生成密钥后请重新连接。</p>
       </details>` : ""}
+      ${enabled ? `<div class="row"><h4>设备密钥</h4><span class="spacer"></span>
+        <button class="btn small" id="device-add" ${selected.length ? "" : "disabled"}>添加设备</button></div>
+        <div class="small muted">设备密钥只能使用分配的模型。通用密钥可以使用全部共享模型。已分发通用密钥时，请重新生成后再按设备授权。</div>
+        ${state.devices.map((device, i) => `<div class="row device-row">
+          <div><b>${esc(device.name)}</b><div class="small muted">${esc(device.models.join("、") || "未分配模型")}</div></div>
+          <span class="spacer"></span><button class="btn small" data-manage="${i}">管理</button>
+          <button class="btn small ghost" data-revoke="${i}">撤销</button></div>`).join("")}
+        <h4>最近访问</h4><div id="lan-recent" class="small"></div>` : ""}
       <h4>共享模型</h4>
-      <p class="small muted">家庭设备可按需加载勾选的本地模型。正在生成回复时不会自动切换模型。</p>
+      <p class="small muted">家庭设备可按需加载勾选的本地模型。取消共享会同时移除该模型的设备授权。正在生成回复时不会自动切换模型。</p>
       ${state.unavailable_count ? '<p class="warn-line">部分原有模型或引擎已变更，请重新选择。</p>' : ""}
       <div class="lan-models">${available.map(modelOption).join("") ||
         '<span class="muted">未找到可共享模型。请先添加可离线运行的内置引擎和本地模型。</span>'}</div>
@@ -1361,11 +1573,11 @@ function renderSharing(panel, state, choosing = false) {
     if (find("#show-key")) find("#show-key").textContent = "显示";
   };
   if (find("#rotate-key")) find("#rotate-key").onclick = async () => {
-    if (!await ask("重新生成后，所有家庭设备都需要更新密钥。", [{ label: "重新生成", value: true, danger: true }])) return;
+    if (!await ask("重新生成后，使用通用密钥的设备需要更新密钥。独立设备密钥仍然有效。", [{ label: "重新生成", value: true, danger: true }])) return;
     hide();
     try {
       await api("/lmm/sharing/key/rotate", { body: {} });
-      toast("已生成新密钥");
+      toast("已生成新的通用密钥");
     } catch { toast("密钥生成失败，共享已暂停。"); }
     panel.editing = false;
     panel.busy = false;
@@ -1374,6 +1586,22 @@ function renderSharing(panel, state, choosing = false) {
   };
   renderCompaction();
   if (!enabled) return;
+  find("#device-add").onclick = () => editDevice(selected);
+  panel.querySelectorAll("[data-manage]").forEach(button => {
+    button.onclick = () => editDevice(selected, state.devices[button.dataset.manage]);
+  });
+  panel.querySelectorAll("[data-revoke]").forEach(button => {
+    const device = state.devices[button.dataset.revoke];
+    button.onclick = async () => {
+      if (!await ask(`撤销“${device.name}”的设备密钥？正在生成的回复可以继续完成。`, [{ label: "撤销", value: true, danger: true }])) return;
+      try {
+        await api(`/lmm/sharing/devices/${encodeURIComponent(device.id)}`, { method: "DELETE", body: {} });
+        button.closest(".device-row").remove();
+        toast("设备密钥已撤销");
+      } catch { toast("撤销失败，请检查共享和配置文件。"); }
+    };
+  });
+  refreshVisits();
   if (find("#lan-address")) find("#lan-address").onchange = e => {
     panel.querySelectorAll("[data-suffix]").forEach(el => { el.textContent = e.target.value + el.dataset.suffix; });
   };
@@ -1406,6 +1634,7 @@ function renderSharing(panel, state, choosing = false) {
 }
 
 setInterval(refreshSharing, 5000);
+setInterval(refreshVisits, 3000);
 
 function renderCompaction() {
   const panel = $("#compaction");
@@ -1490,10 +1719,76 @@ function webuiDetails(data) {
   return `${data.url && !data.url.endsWith(":11500/v1") ? '<p class="warn-line">若已安装会话模式过滤器，请同步修改过滤器的 MANAGER_URLS。</p>' : ""}
     <details><summary>手动连接与 Docker</summary>
       <p><code>${esc(url)}</code></p>
-      ${data.path ? `<p class="mono muted">${esc(data.path)}</p>` : ""}
       <p>在管理员设置的外部连接中添加 OpenAI 兼容连接，${key}。</p>
       <p>Docker 通过家庭网络连接时，请开启家庭局域网共享，使用上方的 OpenAI 地址和共享密钥。</p>
     </details>`;
+}
+
+function databaseControls(data) {
+  const path = data.path ? `<p class="mono muted small">${esc(data.path)}</p>` : "";
+  if (data.auto_sync) return path;
+  const native = !!window.__TAURI__;
+  const candidates = data.candidates || [];
+  const label = data.path && data.state !== "not_found" ? "更换数据库" : "选择数据库";
+  return `${path}
+    ${candidates.map((candidate, i) => `<button class="btn small db-candidate" data-index="${i}">${esc(candidate)}</button>`).join("")}
+    <div class="row">
+      ${native ? `<button class="btn small" id="db-browse">${label}…</button>` : ""}
+      ${data.database_selected ? '<button class="btn small" id="db-reset">恢复默认位置</button>' : ""}
+    </div>
+    ${native ? "" : `<details><summary>${label}</summary>
+      <form id="db-form" class="row">
+        <input class="glass-input" required aria-label="数据库绝对路径" placeholder="请输入 webui.db 的完整路径">
+        <button class="btn small">使用此路径</button>
+      </form></details>`}`;
+}
+
+function bindDatabaseControls(card, data) {
+  const select = async path => {
+    const message = path ? `使用这个数据库？只记住路径，点击“连接”或开启自动同步后才写入。\n\n${path}`
+      : "清除已选择的路径？管理器将优先使用 config.toml 指定的位置，否则自动查找。";
+    if (!await ask(message, [{ label: path ? "使用此数据库" : "恢复默认位置", value: true, primary: true }])) return;
+    try {
+      await api("/lmm/clients/open-webui/database", { method: "PUT", body: { path } });
+      await renderClient(card);
+    } catch {
+      toast("无法切换数据库。请关闭自动同步，选择已初始化的 Open WebUI 0.13 数据库，并检查文件权限。", 6000);
+    }
+  };
+  for (const button of card.querySelectorAll(".db-candidate")) {
+    button.onclick = () => select(data.candidates[button.dataset.index]);
+  }
+  const browse = $("#db-browse", card);
+  if (browse) browse.onclick = async () => {
+    try {
+      const path = await pickPath(false, "选择 Open WebUI 的 webui.db");
+      if (path) await select(path);
+    } catch {
+      toast("无法打开文件选择器，请重试。");
+    }
+  };
+  const form = $("#db-form", card);
+  if (form) form.onsubmit = e => {
+    e.preventDefault();
+    const path = $("input", form).value.trim();
+    if (path) select(path);
+  };
+  const reset = $("#db-reset", card);
+  if (reset) reset.onclick = () => select("");
+}
+
+function takeoverPreview(data) {
+  const before = new Set(data.existing_models);
+  const provider = data.config.providers.lmm;
+  const after = new Set(Object.keys(provider.models));
+  const list = (label, ids) => ids.length ? `${label}（${ids.length}）\n${ids.join("\n")}` : "";
+  return [
+    `接管 providers.lmm？将先在原目录备份完整配置，再用管理器的配置替换这个服务商，包括原有密钥、模型参数和条目内的注释。其他服务商和默认模型保持不变。`,
+    `${data.path}\n新地址：${provider.settings.baseURL}`,
+    list("移除", [...before].filter(id => !after.has(id))),
+    list("重新配置", [...after].filter(id => before.has(id))),
+    list("新增", [...after].filter(id => !before.has(id))),
+  ].filter(Boolean).join("\n\n");
 }
 
 function openCodeDetails(provider, entries) {
@@ -1513,7 +1808,7 @@ async function renderClient(card, body = null, recheck = true) {
     data = await api("/lmm/clients/" + card.id, body ? { method: "PUT", body } : {});
   } catch {
     if (body) {
-      toast(`未能更新 ${name}，请检查配置和文件权限。`, 5500);
+      toast(body.takeover ? "未能接管，请重新核对配置和模型列表，并检查备份目录权限。" : `未能更新 ${name}，请检查配置和文件权限。`, 5500);
       return renderClient(card);
     }
     card.innerHTML = `<h3>${name}</h3><p>无法读取配置，请检查文件权限。</p>
@@ -1527,9 +1822,22 @@ async function renderClient(card, body = null, recheck = true) {
   const provider = config?.providers?.lmm;
   const entries = Object.entries(provider?.models || {});
   const labels = {
-    current: "已配置", missing: "未配置", outdated: "有变更", manual: "需手动配置", empty: "暂无可用模型",
+    current: "已连接", missing: "未配置", outdated: "有变更", manual: "需手动配置", empty: "暂无可用模型",
     limited: "压缩阈值受限", unavailable: "无法读取配置", modified: "同步已暂停", not_found: "未找到本机数据库", multiple: "找到多个实例", disabled: "连接已停用",
+    not_detected: "未检测到本机安装",
   };
+  const reasons = {
+    provider_conflict: ["已有手动配置", `已有 providers.lmm，包含 ${data.existing_models?.length} 个模型。接管前可以核对变更。`],
+    invalid_json: ["配置解析失败", `请检查第 ${data.line} 行、第 ${data.column} 列附近的 JSON 语法。`],
+    invalid_utf8: ["无法识别文件编码", "请将配置文件保存为 UTF-8。"],
+    invalid_root: ["配置格式不符", "配置文件的最外层应为 JSON 对象。"],
+    invalid_providers: ["服务商格式不符", "请将 providers 改为 JSON 对象。"],
+    duplicate_key: ["配置项重复", "请合并重复的 providers 或 lmm 字段。"],
+    legacy_provider: ["检测到旧版配置", "请先将 provider 迁移到 OpenCode 2 的 providers 格式。"],
+    multiple_configs: ["找到两份配置", "opencode.json 和 opencode.jsonc 同时存在。请先合并为一份，或手动添加服务商。"],
+    symlink: ["配置是符号链接", "请在链接指向的原文件中手动合并配置。"],
+  };
+  const reason = reasons[data.reason];
   const hint = {
     limited: "请检查自动压缩开关、阈值上限和模型容量。",
     outdated: isCode ? "更新后请重载 OpenCode 配置。" : "更新后请刷新 Open WebUI。",
@@ -1537,22 +1845,29 @@ async function renderClient(card, body = null, recheck = true) {
     empty: "请加载模型或开启自动加载。",
     unavailable: "请检查配置文件权限。",
     modified: "配置或路径有变，请关闭自动同步，核对后再开启。",
-    not_found: "可在 config.toml 中用 open_webui_db 指定数据库。",
-    multiple: "请用 open_webui_db 指定数据库绝对路径。",
+    not_detected: isCode ? (entries.length ? "安装后可重新检测，也可以先创建全局配置。" : "安装 OpenCode 后可重新检测。")
+      : "如果只用浏览器访问其他电脑上的 Open WebUI，请在那台电脑上配置连接。",
+    not_found: "请先启动本机 Open WebUI，或选择已有的 webui.db。",
+    multiple: "请选择要连接的 Open WebUI 数据库。",
     disabled: "请在 Open WebUI 中启用 OpenAI 连接。",
   };
-  const canSave = state === "missing" || state === "outdated";
+  const canSave = state === "missing" || state === "outdated" || (isCode && state === "not_detected" && entries.length > 0);
   const saveId = isCode ? "oc-save" : "webui-save";
   const scope = isCode ? "网关地址、模型列表、推理档位、上下文容量和压缩阈值" : "网关地址、推理档位和压缩阈值";
   card.innerHTML = `
-    <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : ""}">${labels[state]}</span></div>
-    ${hint[state] ? `<p>${hint[state]}</p>` : ""}
+    <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : ""}" title="${state === "current" ? "本机配置一致，尚未测试推理" : ""}">${reason?.[0] || labels[state]}</span></div>
+    ${reason || hint[state] ? `<p>${esc(reason?.[1] || hint[state])}</p>` : ""}
+    ${data.backup ? `<p class="small">原配置已备份至 <span class="mono">${esc(data.backup)}</span></p>` : ""}
+    ${!isCode ? databaseControls(data) : ""}
     ${enabled || canSave || state === "current" ? `<label class="switch-row" title="同步${scope}，关闭后保留配置">
       <input class="sync" type="checkbox" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
-    ${canSave || entries.length ? `<div class="row">
-      ${canSave ? `<button class="btn primary" id="${saveId}">${state === "missing" ? "连接" : "更新配置"}</button>` : ""}
+    <div class="row client-actions">
+      ${canSave ? `<button class="btn primary" id="${saveId}">${state === "not_detected" ? "创建配置" : state === "missing" ? "连接" : "更新配置"}</button>` : ""}
+      ${data.takeover ? '<button class="btn primary" id="oc-takeover">预览并接管…</button>' : ""}
       ${entries.length ? '<button class="btn" id="oc-copy">复制配置</button>' : ""}
-    </div>` : ""}
+      ${isCode && (reason || state === "unavailable") ? '<button class="btn small" id="oc-open">打开配置目录</button>' : ""}
+      ${(!canSave && state !== "current") || state === "not_detected" ? '<button class="btn small" id="client-retry">重新检测</button>' : ""}
+    </div>
     ${isCode ? openCodeDetails(provider, entries) : webuiDetails(data)}
     ${isCode && (entries.length || path) ? `<details class="oc-config"><summary>查看配置</summary>
       ${path ? `<p class="mono muted">${esc(path)}</p>` : ""}
@@ -1561,23 +1876,35 @@ async function renderClient(card, body = null, recheck = true) {
   if (body) {
     if (body.auto_sync === false) toast(`${name} 已关闭自动同步，保留现有配置`);
     else {
-      const result = body.auto_sync ? "已开启自动同步" : "配置已写入";
-      toast(`${name} ${result}。${isCode ? "请重载 OpenCode 配置或重启客户端。" : "请刷新 Open WebUI。"}`);
+      const result = body.takeover ? "已接管配置" : body.auto_sync ? "已开启自动同步" : "配置已写入";
+      toast(`${name} ${result}。${isCode ? "如列表未更新，请执行 /reload。" : "请刷新 Open WebUI。"}`);
     }
   } else if (recheck && enabled && state === "outdated") {
     setTimeout(() => { if (card.isConnected && $(".sync", card)?.checked) renderClient(card, null, false); }, 950);
   }
   const write = async (payload) => {
-    if (payload.auto_sync !== false) {
+    if (payload.takeover) {
+      if (!await ask(takeoverPreview(data), [{ label: "备份并接管", value: true, primary: true }])) return;
+    } else if (payload.auto_sync !== false) {
       const target = isCode ? `更新 providers.lmm，包含 ${entries.length} 个模型及可识别的推理档位。其他服务商和默认模型保持不变。`
         : `配置管理器连接 ${data.url}，为可识别的模型补充推理档位，保留手动设置。${status.gateway.auth_required ? "管理器密钥将保存在 Open WebUI 数据库中。" : ""}`;
       const message = (canSave ? target : "") + (payload.auto_sync ? `允许管理器自动同步 ${name} 的${scope}。` : "");
       const ok = await ask(`${message}\n\n${path}`, [{ label: payload.auto_sync ? "开启自动同步" : "写入配置", value: true, primary: true }]);
       if (!ok) return;
+      payload.target = path;
     }
     card.querySelectorAll("input, button").forEach(el => { el.disabled = true; });
     await renderClient(card, payload);
   };
+  if (!isCode) bindDatabaseControls(card, data);
+  const retry = $("#client-retry", card);
+  if (retry) retry.onclick = () => renderClient(card);
+  const open = $("#oc-open", card);
+  if (open) open.onclick = async () => {
+    try { await api("/lmm/clients/opencode/open", { body: {} }); }
+    catch { toast("无法打开 OpenCode 配置目录，请检查路径和权限。"); }
+  };
+  if (data.takeover) $("#oc-takeover", card).onclick = () => write({ takeover: data.takeover });
   const toggle = $(".sync", card);
   if (toggle) toggle.onchange = () => {
     toggle.checked = enabled;
@@ -2258,6 +2585,30 @@ async function wzRemoteSaveNow() {
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && wz && $("#ask").classList.contains("hidden") && wz.test?.status !== "running") closeWizard(); });
 
+$("#check-update").onclick = async (event) => {
+  const button = event.currentTarget;
+  const result = $("#update-result");
+  const link = $("#update-release");
+  button.disabled = true;
+  link.classList.add("hidden");
+  link.removeAttribute("href");
+  result.textContent = "正在检查…";
+  try {
+    const { update } = await api("/lmm/updates/check", { body: {} });
+    if (update === null) {
+      result.textContent = "没有发现更新的版本。";
+    } else {
+      result.textContent = `发现新版本 v${update.version}。`;
+      link.href = update.url;
+      link.classList.remove("hidden");
+    }
+  } catch {
+    result.textContent = "暂时无法检查更新，请检查网络后重试。";
+  } finally {
+    button.disabled = false;
+  }
+};
+
 function renderSystem() {
   if (!status) return;
   const h = status.hardware;
@@ -2267,6 +2618,7 @@ function renderSystem() {
     <div class="glass card"><h3>系统信息</h3><dl class="kv">
       <dt>系统</dt><dd>${esc(h.os)} ${esc(h.os_version || "")} ${esc(h.arch)}</dd>
       <dt>处理器</dt><dd>${esc(h.cpu)}（${h.cpu_cores} 核）</dd>
+      ${h.gpu ? `<dt>专用显存</dt><dd>${esc(h.gpu.name)}，${gb(h.gpu.total_bytes)}</dd>` : ""}
       <dt>内存</dt><dd>${gb(h.total_memory_bytes)}，可用 <span id="system-available">${gb(status.memory.available_bytes)}</span>${h.unified_memory ? "（统一内存）" : ""}</dd>
       <dt>模型内存上限</dt><dd>${gb(status.memory.budget_bytes)}</dd>
       <dt>模型加载</dt><dd><label title="关闭后，加载新模型会卸载当前模型"><input type="checkbox" id="multi" ${status.max_loaded_models === 1 ? "" : "checked"}>

@@ -16,6 +16,7 @@ mod remote;
 pub mod server;
 mod sharing;
 pub mod tune;
+mod updates;
 pub mod wizard;
 
 use std::sync::Arc;

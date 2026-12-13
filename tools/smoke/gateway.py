@@ -190,7 +190,81 @@ def check_sync(base, root):
     unrelated.unlink()
 
 
-def exercise(base, lan):
+def check_grants(base, client, key):
+    path = "/lmm/sharing/devices"
+    device = call(base, path, {"name": "desktop", "models": [A]})
+    limited = device["key"]
+    endpoint = path + "/" + device["id"]
+    state = call(base, "/lmm/sharing")
+    assert limited not in json.dumps(state) and "digest" not in json.dumps(state)
+    assert [m["id"] for m in call(client, "/v1/models", key=limited)["data"]] == [A]
+    assert call(base, "/lmm/sharing/recent")[0]["device"] == "desktop"
+    call(client, f"/v1/models/{B}", key=limited, expected=404)
+    call(client + "/opencode", CHAT, chat(B + ":on"), key=limited, expected=404)
+    call(client, "/api/show", {"model": B}, key=limited, expected=404)
+    call(client, "/api/chat", chat(B), key=limited, expected=404)
+    call(client, "/v1/messages", chat(B), key=limited, expected=404)
+    assert not call(base, "/api/ps")["models"]
+    call(base, endpoint, {"name": "desktop", "models": [B]}, method="PUT")
+    assert [m["id"] for m in call(client, "/v1/models", key=limited)["data"]] == [B]
+    assert len(call(client, "/v1/models", key=key)["data"]) == 2
+    for ids in [[A], [A, B]]:
+        call(base, "/lmm/sharing", {"enabled": True, "models": ids}, method="PUT")
+    assert not call(client, "/v1/models", key=limited)["data"]
+    call(base, endpoint, {}, method="DELETE")
+    call(client, "/v1/models", key=limited, expected=401)
+
+
+def check_pair(base, client, root, env):
+    """A second Manager must keep two credentials at one address separate."""
+    receiver = root / "receiver"
+    receiver.mkdir()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    other = f"http://127.0.0.1:{port}"
+    (receiver / "config.toml").write_text(f"gateway_port = {port}\nprobe_ports = []\n")
+    child_env = dict(env, LMM_CONFIG_DIR=str(receiver), HOME=str(receiver), XDG_CONFIG_HOME=str(receiver))
+    devices = {}
+    for model in (A, B):
+        devices[model] = call(base, "/lmm/sharing/devices", {"name": model, "models": [model]})
+    child = subprocess.Popen([MODELD], env=child_env)
+
+    def wait_for(expected):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            rows = call(other, "/lmm/remotes")["servers"]
+            actual = {r["name"]: (r["service_status"], r["models"]) for r in rows}
+            if actual == expected:
+                return
+            time.sleep(0.25)
+        raise AssertionError(actual)
+
+    try:
+        for _ in range(100):
+            try:
+                call(other, "/lmm/status")
+                break
+            except error.URLError:
+                time.sleep(0.1)
+        for name, device in devices.items():
+            call(other, "/lmm/remotes", {"name": name, "api_key": device["key"], "base_url": client + "/v1"})
+        online = {model: ("online", [model]) for model in (A, B)}
+        wait_for(online)
+        assert call(other, CHAT, chat(A))["choices"]
+        call(base, "/lmm/sharing", {"enabled": False}, method="PUT")
+        wait_for({model: ("unreachable", []) for model in (A, B)})
+        call(base, "/lmm/sharing", {"enabled": True}, method="PUT")
+        wait_for(online)
+        call(base, "/lmm/sharing/devices/" + devices[A]["id"], {}, method="DELETE")
+        wait_for({A: ("auth_required", []), B: online[B]})
+        assert call(other, CHAT, chat(B))["choices"]
+    finally:
+        child.terminate()
+        child.wait(timeout=15)
+
+
+def exercise(base, lan, pair=None):
     with HTTP.open(base + "/", timeout=5) as page:
         assert page.headers.get("X-Frame-Options") == "DENY"
         assert page.headers.get("Cache-Control") == "no-store"
@@ -204,7 +278,12 @@ def exercise(base, lan):
         client = state["addresses"][0]
         key = call(base, "/lmm/sharing/key/reveal", {})["key"]
         check_discovery(base, client, key)
+        check_grants(base, client, key)
+        if pair:
+            check_pair(base, client, *pair)
         call(client, "/v1/models", expected=401)
+        assert call(base, "/lmm/sharing/recent")[0]["status"] == 401
+        call(client, "/lmm/sharing/recent", key=key, expected=404)
         call(client, "/lmm/status", key=key, expected=404)
         call(client, "/lmm/model-dirs", key=key, expected=404)
         call(client, "/lmm/engines/llamacpp/path", {"path": ""}, method="PUT", key=key, expected=404)
@@ -224,6 +303,9 @@ def exercise(base, lan):
                 if parts == 3:
                     busy = call(client, CHAT, chat(B), key=key, expected=409)
                     assert busy["error"]["type"] == "model_busy"
+                    if lan:
+                        recent = call(base, "/lmm/sharing/recent")
+                        assert recent[0]["status"] == 409 and recent[1]["result"] == "running"
                     call(base, f"/lmm/models/{A}/unload", {}, expected=409)
         else:
             raise AssertionError("stream ended without [DONE]")
@@ -239,6 +321,24 @@ def exercise(base, lan):
     assert call(client, CHAT, chat(B), key=key)["choices"]
     if lan:
         assert call(client + "/variants", CHAT, chat(B + ":on"), key=key)["choices"]
+        recent = call(base, "/lmm/sharing/recent")
+        assert recent[0]["model"] == B and recent[0]["effort"] == "on" and recent[0]["result"] == "done"
+        assert recent[0]["api"] == "Variants" and key not in json.dumps(recent)
+        call(base, f"/lmm/models/{A}/test", {"prompt": "test", "effort": "invalid"}, expected=400)
+        assert call(base, "/api/ps")["models"][0]["model"] == B
+        with call(client, CHAT, {**chat(B), "stream": True, "max_tokens": 128}, key=key, stream=True) as response:
+            assert b"content" in response.readline()
+        for _ in range(50):
+            if call(base, "/lmm/sharing/recent")[0]["result"] == "stopped":
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("client disconnect did not stop the request")
+        with call(base, f"/lmm/models/{B}/test", {"prompt": "test", "effort": "off"}, stream=True) as response:
+            assert response.status == 200 and b"[DONE]" in response.read()
+            record = call(base, f"/lmm/models/{B}/monitor")["last"]
+            assert record["test_id"] == response.headers["x-lmm-test-id"] and record["gen_tps"] > 0
+            assert int(response.headers["x-lmm-load-ms"]) >= 0
         call(client, CHAT, chat("fake-upstream"), key=key, expected=404)
         assert call(client, "/v1/messages", chat(B), key=key)["content"]
         assert call(client, "/api/chat", {**chat(B), "stream": False}, key=key)["done"]
@@ -324,7 +424,10 @@ def main():
     mode.add_argument("--device", type=ipaddress.IPv4Address, help="private IPv4 address of an authorized test device")
     mode.add_argument("--lan", action="store_true", help="briefly share the fake models with a random key")
     parser.add_argument("--opencode", type=Path, help="with --lan, also run an isolated OpenCode 2.5 client")
+    parser.add_argument("--pair", action="store_true", help="with --lan, test a second Manager through disconnect and revocation")
     args = parser.parse_args()
+    if args.pair and (not args.lan or args.opencode):
+        parser.error("--pair requires --lan without --opencode")
     if args.opencode and not args.lan:
         parser.error("--opencode requires --lan")
     private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
@@ -391,7 +494,23 @@ llamacpp = "{root.as_posix()}/not-yet-configured"
                 else:
                     check_folders(base, root)
                     check_sync(base, root)
-                    exercise(base, args.lan)
+                    exercise(base, args.lan, (root, env) if args.pair else None)
+                    if os.name == "nt" and args.lan:
+                        # Terminate only our isolated manager, while the wrapper
+                        # and its Python child are still serving the test model.
+                        engine_port = call(base, f"/lmm/models/{B}")["instance"]["port"]
+                        engine_url = f"http://127.0.0.1:{engine_port}"
+                        assert call(engine_url, "/health")["status"] == "ok"
+                        proc.kill()
+                        proc.wait(timeout=10)
+                        for _ in range(50):
+                            with socket.socket() as probe:
+                                probe.settimeout(0.2)
+                                if probe.connect_ex(("127.0.0.1", engine_port)) != 0:
+                                    break
+                            time.sleep(0.1)
+                        else:
+                            raise AssertionError("test engine outlived the Windows manager")
             finally:
                 # Windows terminate() bypasses modeld's graceful shutdown. Wait
                 # for the fixture executable to exit before removing its folder.

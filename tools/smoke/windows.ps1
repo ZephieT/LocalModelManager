@@ -21,6 +21,13 @@ $listener.Stop()
 $base = "http://127.0.0.1:$port"
 @("gateway_port = $port", 'probe_ports = []') |
     Set-Content (Join-Path $env:LMM_CONFIG_DIR 'config.toml') -Encoding ascii
+# Simulate an upgrade from a version before device credentials existed.
+$settings = Join-Path $env:LMM_CONFIG_DIR 'settings.json'
+$sharing = Join-Path $env:LMM_CONFIG_DIR 'sharing.json'
+'{"auto_load":false}' | Set-Content $settings -Encoding ascii
+'{"enabled":false,"models":{}}' | Set-Content $sharing -Encoding ascii
+$settingsHash = (Get-FileHash $settings).Hash
+$sharingHash = (Get-FileHash $sharing).Hash
 
 # NSIS requires /D to be the final argument, without quotes even for paths with spaces.
 $installer = Start-Process $setup -ArgumentList '/S', "/D=$install" -Wait -PassThru
@@ -67,14 +74,19 @@ try {
         throw 'LM Studio CLI was mistaken for a server or a desktop app.'
     }
     Write-Host "Verified CLI-only discovery without port probing."
-    if ((Invoke-RestMethod "$base/lmm/sharing").enabled -ne $false) { throw 'LAN sharing must start disabled.' }
+    $state = Invoke-RestMethod "$base/lmm/sharing"
+    if ($state.enabled -ne $false -or $state.devices.Count -ne 0) { throw 'Unexpected sharing after upgrade.' }
+    if ($status.auto_load -ne $false -or $status.config_issues.Count -ne 0) { throw 'Legacy configuration not loaded.' }
+    if ((Get-FileHash $settings).Hash -ne $settingsHash -or (Get-FileHash $sharing).Hash -ne $sharingHash) {
+        throw 'Desktop startup changed existing configuration.'
+    }
     $plugin = Invoke-RestMethod "$base/lmm/clients/opencode/export-plugin" -Method Post -ContentType 'application/json' -Body '{}'
     if ((Get-FileHash $plugin.path).Hash -ne (Get-FileHash 'dist/lmm-remote.js').Hash) {
         throw 'Exported OpenCode plugin differs from the packaged plugin.'
     }
     if ((Invoke-RestMethod "$base/lmm/memory").used_bytes -le 0) { throw 'No system memory reading.' }
     if ((Invoke-WebRequest "$base/").Content -notmatch 'app\.js') { throw 'Missing desktop UI.' }
-    Write-Host "Installed $version and verified the local gateway, UI, memory and LAN defaults."
+    Write-Host "Installed $version and verified the local gateway, UI, memory and legacy settings."
 } finally {
     if ($app -and !$app.HasExited) {
         $app.Kill()

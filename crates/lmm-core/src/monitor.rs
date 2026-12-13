@@ -26,6 +26,8 @@ pub fn now_ms() -> u64 {
 /// One request that went through the gateway to this model.
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
 pub struct RequestRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
     /// Unix time in milliseconds.
     pub started_ms: u64,
     /// Client-side style: "openai", "anthropic" or "ollama".
@@ -233,6 +235,12 @@ impl Monitor {
         });
         self.live.lock().unwrap().push(live.clone());
         Tracker {
+            visit: crate::sharing::VISIT
+                .try_with(|visit| {
+                    visit.lock().unwrap().result = "running";
+                    visit.clone()
+                })
+                .ok(),
             live,
             mon: self.clone(),
             started: Instant::now(),
@@ -350,6 +358,7 @@ impl Monitor {
 
 /// Follows one request. Recorded when finished, or when dropped (the client went away).
 pub struct Tracker {
+    visit: Option<crate::sharing::Visit>,
     live: Arc<LiveState>,
     mon: Arc<Monitor>,
     started: Instant,
@@ -438,6 +447,10 @@ impl Tracker {
     /// Reads token counts and engine timings from one JSON object: an OpenAI response
     /// or stream chunk, an Anthropic response or event, or llama.cpp's `timings`.
     pub fn observe(&mut self, v: &Value) {
+        if crate::server::engine_error(v) {
+            self.fail("inference request failed");
+            return;
+        }
         // OpenAI and llama.cpp put usage at the top, Anthropic in message_start's message,
         // the Responses API (Open WebUI) in response.completed's response.
         let u = if v["usage"].is_object() {
@@ -484,6 +497,10 @@ impl Tracker {
         }
     }
 
+    pub(crate) fn mark_test(&mut self, id: String) {
+        self.rec.test_id = Some(id);
+    }
+
     pub fn fail(&mut self, msg: impl Into<String>) {
         self.rec.error = Some(msg.into());
     }
@@ -527,6 +544,16 @@ impl Tracker {
         });
         if r.status == 0 && r.error.is_none() && !r.aborted {
             r.error = Some("engine did not answer".into());
+        }
+        if let Some(visit) = &self.visit {
+            let mut row = visit.lock().unwrap();
+            row.result = if r.aborted {
+                "stopped"
+            } else if r.error.is_some() || r.status >= 400 {
+                "failed"
+            } else {
+                "done"
+            };
         }
         self.mon.record(r);
     }

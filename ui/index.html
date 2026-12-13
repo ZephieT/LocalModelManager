@@ -82,6 +82,12 @@
     </section>
 
     <section id="view-system" class="view hidden">
+      <div class="glass card row">
+        <b>管理器版本</b><span id="app-version">正在读取…</span>
+        <button type="button" class="btn small" id="check-update">检查更新</button>
+        <span class="small muted" id="update-result" role="status"></span>
+        <a class="btn small hidden" id="update-release" target="_blank" rel="noopener noreferrer">查看发布页</a>
+      </div>
       <div class="cards" id="system"></div>
     </section>
   </main>
@@ -90,7 +96,7 @@
 <div id="drawer" class="drawer hidden">
   <div class="drawer-panel glass" id="drawer-panel">
     <header><h2 id="d-title"></h2><button class="btn ghost" id="d-close">关闭</button></header>
-    <div class="tabs"><button data-tab="monitor">监控</button><button data-tab="params" class="on">调参</button><button data-tab="tune">自动调参</button><button data-tab="logs">日志</button></div>
+    <div class="tabs"><button data-tab="monitor">监控</button><button data-tab="test">测试对话</button><button data-tab="params" class="on">调参</button><button data-tab="tune">自动调参</button><button data-tab="logs">日志</button></div>
     <div id="d-body"></div>
   </div>
 </div>

@@ -1,6 +1,7 @@
 //! Start-up detection: hardware, engines, model files and running servers.
 
 pub mod gguf;
+pub(crate) mod gpu;
 pub mod hardware;
 pub mod models;
 pub(crate) mod programs;

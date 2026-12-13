@@ -1,14 +1,15 @@
 //! Opt-in inference on private IPv4 interfaces. The management router is
 //! never mounted on these listeners, even when this machine is the caller.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::oneshot;
 
@@ -26,11 +27,37 @@ pub(crate) struct SharedModel {
 // from the running instance or its current launch plan on each discovery.
 type Candidates = BTreeMap<String, (SharedModel, ClientModel)>;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Preferences {
     enabled: bool,
     // Reusing a catalog id for another file/program must not inherit consent.
     models: BTreeMap<String, SharedModel>,
+    #[serde(default)]
+    devices: BTreeMap<String, Device>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Device {
+    name: String,
+    models: BTreeSet<String>,
+    digest: [u8; 32],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeviceEdit {
+    name: String,
+    models: BTreeSet<String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum Principal {
+    Shared([u8; 32]),
+    Device(String),
+}
+
+tokio::task_local! {
+    pub(crate) static PRINCIPAL: Principal;
 }
 
 #[derive(Deserialize)]
@@ -46,6 +73,35 @@ pub(crate) struct Sharing {
     key: Option<String>,
     listeners: BTreeMap<Ipv4Addr, oneshot::Sender<()>>,
     errors: Vec<String>,
+    recent: VecDeque<Visit>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Access {
+    pub device: Option<String>,
+    started_ms: u64,
+    address: Ipv4Addr,
+    api: &'static str,
+    inference: bool,
+    model: Option<String>,
+    effort: Option<String>,
+    pub status: Option<u16>,
+    pub result: &'static str,
+}
+
+pub(crate) type Visit = Arc<Mutex<Access>>;
+
+tokio::task_local! {
+    pub(crate) static VISIT: Visit;
+}
+
+// Only copy catalog identifiers and validated options, never arbitrary request fields.
+pub(crate) fn record_model(id: &str, effort: Option<&str>) {
+    let _ = VISIT.try_with(|visit| {
+        let mut row = visit.lock().unwrap();
+        row.model = Some(id.to_owned());
+        row.effort = effort.map(str::to_owned);
+    });
 }
 
 fn addresses() -> BTreeSet<Ipv4Addr> {
@@ -84,13 +140,16 @@ fn windows_key(mut data: Vec<u8>, protect: bool) -> Result<Vec<u8>> {
     }
 }
 
+fn new_key() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("cannot generate key"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn key_file(dir: &Path, create: bool, rotate: bool) -> Result<String> {
     let path = dir.join("sharing.key");
     if rotate || (create && !path.try_exists()?) {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("cannot generate key"))?;
-        let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let data = key.into_bytes();
+        let data = new_key()?.into_bytes();
         #[cfg(windows)]
         let data = windows_key(data, true)?;
         config::atomic_write(&path, &data)?;
@@ -112,6 +171,47 @@ fn key_file(dir: &Path, create: bool, rotate: bool) -> Result<String> {
 }
 
 impl Sharing {
+    pub fn begin_visit(&mut self, address: Ipv4Addr, path: &str, inference: bool) -> Visit {
+        let api = if path.starts_with("/opencode/") {
+            "OpenCode"
+        } else if path.starts_with("/variants/") {
+            "Variants"
+        } else if path.starts_with("/api/") {
+            "Ollama"
+        } else if path.starts_with("/v1/messages") {
+            "Anthropic"
+        } else {
+            "OpenAI"
+        };
+        let visit = Arc::new(Mutex::new(Access {
+            device: None,
+            started_ms: crate::monitor::now_ms(),
+            address,
+            api,
+            inference,
+            model: None,
+            effort: None,
+            status: None,
+            result: "pending",
+        }));
+        self.recent.push_front(visit.clone());
+        self.recent.truncate(50);
+        visit
+    }
+
+    pub fn visits(&self) -> Vec<Value> {
+        self.recent
+            .iter()
+            .map(|v| {
+                let mut row = v.lock().unwrap();
+                if row.result == "pending" && Arc::strong_count(v) == 1 {
+                    row.result = "stopped";
+                }
+                json!(*row)
+            })
+            .collect()
+    }
+
     pub fn read(dir: &Path) -> Self {
         let prefs = match config::read_json::<Preferences>(&dir.join("sharing.json")) {
             Ok(prefs) => prefs.unwrap_or_default(),
@@ -146,8 +246,69 @@ impl Sharing {
         }
     }
 
-    pub fn authenticate(&self, presented: &str) -> bool {
-        self.prefs.enabled && self.key.as_ref().is_some_and(|key| bool::from(key.as_bytes().ct_eq(presented.as_bytes())))
+    pub fn authenticate(&self, presented: &str) -> Option<Principal> {
+        if !self.prefs.enabled || presented.len() != 64 {
+            return None;
+        }
+        let digest: [u8; 32] = Sha256::digest(presented).into();
+        if bool::from(self.key.as_ref()?.as_bytes().ct_eq(presented.as_bytes())) {
+            return Some(Principal::Shared(digest));
+        }
+        self.prefs.devices.iter().find(|(_, d)| bool::from(d.digest.ct_eq(&digest))).map(|(id, _)| Principal::Device(id.clone()))
+    }
+
+    pub fn device_name(&self, principal: &Principal) -> Option<String> {
+        match principal {
+            Principal::Device(id) => self.prefs.devices.get(id).map(|d| d.name.clone()),
+            Principal::Shared(_) => None,
+        }
+    }
+
+    fn permits(&self, principal: &Principal, model: &str) -> bool {
+        match principal {
+            Principal::Shared(hash) => self.key.as_ref().is_some_and(|key| bool::from(hash.ct_eq(&Sha256::digest(key)))),
+            Principal::Device(id) => self.prefs.devices.get(id).is_some_and(|d| d.models.contains(model)),
+        }
+    }
+
+    pub fn edit_device(&mut self, dir: &Path, id: Option<String>, edit: Option<DeviceEdit>, candidates: &Candidates) -> Result<Value> {
+        ensure!(self.ready(dir), "sharing unavailable");
+        let mut prefs = self.prefs.clone();
+        let mut key = None;
+        let id = match id {
+            Some(id) => {
+                ensure!(prefs.devices.contains_key(&id), "unknown device");
+                id
+            }
+            None => {
+                ensure!(edit.is_some() && prefs.devices.len() < 64, "device limit");
+                key = Some(new_key()?);
+                uuid::Uuid::new_v4().to_string()
+            }
+        };
+        if let Some(edit) = edit {
+            let name = edit.name.trim();
+            ensure!(!name.is_empty() && name.chars().count() <= 48 && !name.chars().any(char::is_control), "invalid name");
+            ensure!(!prefs.devices.iter().any(|(other, d)| *other != id && d.name == name), "duplicate name");
+            ensure!(
+                !edit.models.is_empty()
+                    && edit
+                        .models
+                        .iter()
+                        .all(|model| { candidates.get(model).is_some_and(|(candidate, _)| prefs.models.get(model) == Some(candidate)) }),
+                "invalid selection"
+            );
+            let digest = match &key {
+                Some(value) => Sha256::digest(value).into(),
+                None => prefs.devices[&id].digest,
+            };
+            prefs.devices.insert(id.clone(), Device { name: name.into(), models: edit.models, digest });
+        } else {
+            prefs.devices.remove(&id);
+        }
+        config::save_json(&dir.join("sharing.json"), &prefs)?;
+        self.prefs = prefs;
+        Ok(json!({"id":id,"key":key}))
     }
 
     // Reject new calls immediately on a damaged file, even between network refreshes.
@@ -170,8 +331,11 @@ impl Sharing {
         }
     }
 
-    pub fn authorized(&self, id: &str) -> Option<SharedModel> {
+    fn authorized(&self, id: &str, principal: Option<&Principal>) -> Option<SharedModel> {
         if !self.prefs.enabled || self.key.is_none() {
+            return None;
+        }
+        if principal.is_some_and(|p| !self.permits(p, id)) {
             return None;
         }
         self.prefs.models.get(id).cloned()
@@ -203,7 +367,11 @@ impl Sharing {
             }
             self.ensure_key(dir, true, false)?;
         }
-        let prefs = Preferences { enabled: request.enabled, models };
+        let mut devices = self.prefs.devices.clone();
+        for device in devices.values_mut() {
+            device.models.retain(|id| models.get(id).is_some_and(|model| self.prefs.models.get(id) == Some(model)));
+        }
+        let prefs = Preferences { enabled: request.enabled, models, devices };
         if let Err(e) = config::save_json(&dir.join("sharing.json"), &prefs) {
             self.stop("configuration");
             return Err(e);
@@ -212,6 +380,7 @@ impl Sharing {
         self.errors.clear();
         if !self.prefs.enabled {
             self.listeners.clear();
+            self.recent.clear();
         }
         Ok(())
     }
@@ -228,7 +397,16 @@ impl Sharing {
                 .insert(id, json!({"name":info.name,"context":info.context,"efforts":info.efforts(),"cap":cap,"vision":info.vision}));
         }
         let urls: Vec<_> = self.listeners.keys().map(|ip| format!("http://{ip}:{port}")).collect();
-        json!({"enabled":self.prefs.enabled, "addresses":urls, "models":models,
+        let devices: Vec<_> = self
+            .prefs
+            .devices
+            .iter()
+            .map(|(id, d)| {
+                let granted: Vec<_> = models.iter().filter(|model| d.models.contains(**model)).collect();
+                json!({"id":id,"name":d.name,"models":granted})
+            })
+            .collect();
+        json!({"enabled":self.prefs.enabled, "addresses":urls, "models":models, "devices":devices,
             "available": candidates.keys().collect::<Vec<_>>(), "capabilities":capabilities, "key_ready":self.key.is_some(),
             "errors":self.errors, "unavailable_count":self.prefs.models.len()-models.len()})
     }
@@ -274,8 +452,12 @@ impl Sharing {
         }
     }
 
-    pub fn pause_after_repair(&mut self, dir: &Path) -> Result<()> {
+    pub fn pause_after_repair(&mut self, dir: &Path, restored_sharing: bool) -> Result<()> {
         self.shutdown();
+        if restored_sharing {
+            // A backup may predate a revocation.
+            self.prefs.devices.clear();
+        }
         if dir.join("sharing.json").is_file() && !config::issues(dir).iter().any(|i| i.name == "sharing.json") {
             config::save_json(&dir.join("sharing.json"), &self.prefs)?;
         }
@@ -321,9 +503,25 @@ pub(crate) async fn candidates(mgr: &Manager) -> Candidates {
 }
 
 pub(crate) async fn approved(mgr: &Manager, id: &str) -> Option<(SharedModel, ClientModel)> {
-    let approved = mgr.sharing.lock().await.authorized(id)?;
+    let principal = PRINCIPAL.try_with(Clone::clone).ok()?;
+    let result = checked_candidate(mgr, id, Some(&principal)).await?;
+    let _ = VISIT.try_with(|visit| {
+        let mut row = visit.lock().unwrap();
+        if row.inference {
+            row.model = Some(id.to_owned());
+        }
+    });
+    Some(result)
+}
+
+pub(crate) async fn approved_local(mgr: &Manager, id: &str) -> Option<(SharedModel, ClientModel)> {
+    checked_candidate(mgr, id, None).await
+}
+
+async fn checked_candidate(mgr: &Manager, id: &str, principal: Option<&Principal>) -> Option<(SharedModel, ClientModel)> {
+    let approved = mgr.sharing.lock().await.authorized(id, principal)?;
     let (model, info) = candidate(mgr, id).await?;
-    if model != approved || mgr.sharing.lock().await.authorized(id)? != model {
+    if model != approved || mgr.sharing.lock().await.authorized(id, principal)? != model {
         return None;
     }
     Some((model, info))
@@ -360,22 +558,40 @@ mod tests {
         assert!(!dir.join("sharing.key").exists());
         state.update(dir, Update { enabled: true, models: Some(BTreeSet::from(["test".into()])) }, &choices).unwrap();
         let original = state.reveal(dir, false).unwrap();
+        // Upgrade a pre-device sharing file without replacing its credential.
+        let path = dir.join("sharing.json");
+        let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("devices");
+        config::atomic_write(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut state = Sharing::read(dir);
+        assert!(state.authenticate(&original).is_some());
+        let edit = DeviceEdit { name: "test client".into(), models: BTreeSet::from(["test".into()]) };
+        let device = state.edit_device(dir, None, Some(edit), &choices).unwrap();
+        let token = device["key"].as_str().unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(token));
+        let mut state = Sharing::read(dir);
+        let principal = state.authenticate(token).unwrap();
+        assert!(state.authorized("test", Some(&principal)).is_some());
         assert_eq!(original.len(), 64);
         #[cfg(windows)]
         assert_ne!(std::fs::read(dir.join("sharing.key")).unwrap(), original.as_bytes());
         assert!(!state.status(&choices, 11500).to_string().contains(&original));
-        assert!(state.authorized("test").is_some());
-        assert!(state.authorized("other").is_none());
+        assert!(state.authorized("test", None).is_some());
+        assert!(state.authorized("other", None).is_none());
         state.update(dir, Update { enabled: false, models: None }, &choices).unwrap();
-        assert!(!state.authenticate(&original));
+        assert!(state.authenticate(&original).is_none());
         state.update(dir, Update { enabled: true, models: None }, &choices).unwrap();
-        assert!(state.authenticate(&original));
+        assert!(state.authenticate(&original).is_some());
         let next = state.reveal(dir, true).unwrap();
-        assert!(!state.authenticate(&original));
-        assert!(Sharing::read(dir).authenticate(&next));
+        assert!(state.authenticate(token).is_some());
+        state.edit_device(dir, Some(device["id"].as_str().unwrap().into()), None, &choices).unwrap();
+        assert!(state.authorized("test", Some(&principal)).is_none());
+        assert!(Sharing::read(dir).authenticate(token).is_none());
+        assert!(state.authenticate(&original).is_none());
+        assert!(Sharing::read(dir).authenticate(&next).is_some());
         std::fs::write(dir.join("sharing.key"), "truncated").unwrap();
         assert!(state.reveal(dir, false).is_err());
         assert!(!state.prefs.enabled);
-        assert!(!Sharing::read(dir).authenticate(&next));
+        assert!(Sharing::read(dir).authenticate(&next).is_none());
     }
 }

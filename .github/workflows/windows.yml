@@ -30,7 +30,7 @@ jobs:
         if: success() || failure()
         working-directory: app/src-tauri
         run: |
-          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build/home --remap-path-prefix=$env:GITHUB_WORKSPACE=/src/local-model-manager"
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$env:GITHUB_WORKSPACE=/src"
           npx --yes @tauri-apps/cli@2.13.0 build --ci --bundles nsis -- --locked
       - name: Check the Windows shell and core
         if: success() || failure()
@@ -39,6 +39,8 @@ jobs:
         timeout-minutes: 6
         run: |
           cargo build --locked -p modeld
+          python -u tools/smoke/gateway.py --lan
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $client = Join-Path $env:RUNNER_TEMP 'OpenCode'
           npm install --prefix $client --no-save --no-audit --no-fund --ignore-scripts '@opencode/cli-windows-x64@2.5.1'
           $binary = Join-Path $client 'node_modules/@opencode/cli-windows-x64/bin/opencode.exe'
@@ -53,6 +55,13 @@ jobs:
           Copy-Item $installers[0].FullName "dist/$prefix-setup.exe"
           Copy-Item target/release/local-model-manager.exe dist/
           Copy-Item tools/opencode/lmm-remote.js dist/
+          $exe = [IO.File]::ReadAllBytes((Resolve-Path dist/local-model-manager.exe).Path)
+          $text = [Text.Encoding]::ASCII.GetString($exe)
+          foreach ($privatePath in @($env:USERPROFILE, $env:GITHUB_WORKSPACE)) {
+            if ($text.Contains($privatePath, [StringComparison]::OrdinalIgnoreCase)) {
+              throw 'The desktop executable contains a private build path.'
+            }
+          }
           Get-ChildItem -Path dist/*.exe,dist/*.js -File | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)" | Set-Content "$($_.FullName).sha256" -Encoding ascii

@@ -12,6 +12,7 @@ pub struct Hardware {
     pub available_memory_bytes: u64,
     /// True on Apple silicon, where GPU and CPU share one memory pool.
     pub unified_memory: bool,
+    pub gpu: Option<super::gpu::Adapter>,
 }
 
 pub fn detect_hardware() -> Hardware {
@@ -28,6 +29,7 @@ pub fn detect_hardware() -> Hardware {
         total_memory_bytes: sys.total_memory(),
         available_memory_bytes: available(&sys),
         unified_memory: cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        gpu: super::gpu::adapter(),
     }
 }
 

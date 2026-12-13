@@ -227,6 +227,8 @@ impl FolderSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_webui_db: Option<PathBuf>,
     #[serde(skip_serializing_if = "FolderSettings::is_empty")]
     pub folders: FolderSettings,
     pub max_loaded_models: Option<usize>,
@@ -247,6 +249,9 @@ pub struct AppSettings {
 impl AppSettings {
     /// Applies the settings over config.toml. Safe to call again on an already applied config.
     pub fn apply(&self, cfg: &mut AppConfig) {
+        if self.open_webui_db.is_some() {
+            cfg.open_webui_db.clone_from(&self.open_webui_db);
+        }
         cfg.folders.clone_from(&self.folders);
         if let Some(n) = self.max_loaded_models {
             cfg.max_loaded_models = n;

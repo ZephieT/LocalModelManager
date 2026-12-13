@@ -74,6 +74,7 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             // An old daemon may still expose management on every interface.
             // Never silently attach a new shell to an incompatible gateway.

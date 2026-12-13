@@ -71,7 +71,14 @@ pub(crate) fn lan_router(mgr: Shared) -> Router {
 pub fn router(mgr: Shared) -> Router {
     let manage = Router::new()
         .route("/lmm/status", get(status))
+        .route("/lmm/updates/check", post(check_updates))
         .route("/lmm/sharing", get(sharing_get).put(sharing_put))
+        .route("/lmm/sharing/devices", post(|s, Json(edit)| device_edit(s, None, Some(edit))))
+        .route(
+            "/lmm/sharing/devices/{id}",
+            put(|s, Path(id), Json(edit)| device_edit(s, Some(id), Some(edit))).delete(|s, Path(id)| device_edit(s, Some(id), None)),
+        )
+        .route("/lmm/sharing/recent", get(|State(mgr): State<Shared>| async move { Json(mgr.sharing.lock().await.visits()) }))
         .route("/lmm/sharing/key/reveal", post(|s| sharing_key(s, false)))
         .route("/lmm/sharing/key/rotate", post(|s| sharing_key(s, true)))
         .route("/lmm/config/recover", post(config_recover))
@@ -82,6 +89,8 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/settings", put(settings_put))
         .route("/lmm/clients/compaction", get(compaction_get).put(compaction_put))
         .route("/lmm/clients/opencode/export-plugin", post(export_plugin))
+        .route("/lmm/clients/opencode/open", post(opencode_open))
+        .route("/lmm/clients/open-webui/database", put(webui_database))
         .route("/lmm/clients/{client}", get(client_get).put(client_put))
         .route("/lmm/engines", get(engines_list).post(engine_install))
         .route("/lmm/engines/validate", post(engine_validate))
@@ -97,6 +106,7 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/models", get(models_list))
         .route("/lmm/models/{id}", get(model_get))
         .route("/lmm/models/{id}/load", post(model_load))
+        .route("/lmm/models/{id}/test", post(test_chat))
         .route("/lmm/models/{id}/unload", post(model_unload))
         .route("/lmm/models/{id}/logs", get(model_logs))
         .route("/lmm/models/{id}/monitor", get(model_monitor))
@@ -150,7 +160,10 @@ async fn lan_guard(State(mgr): State<Shared>, req: Request, next: Next) -> Respo
     let Some(peer) = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if !matches!(peer.0.ip(), std::net::IpAddr::V4(ip) if ip.is_private()) {
+    let std::net::IpAddr::V4(ip) = peer.0.ip() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !ip.is_private() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).map(str::to_owned);
@@ -162,13 +175,31 @@ async fn lan_guard(State(mgr): State<Shared>, req: Request, next: Next) -> Respo
             return cors(Response::new(Body::empty()), Some(o));
         }
     }
-    {
+    let (visit, principal) = {
         let mut sharing = mgr.sharing.lock().await;
-        if !credentials(req.headers()).any(|k| sharing.authenticate(k)) || !sharing.ready(&mgr.config_dir) {
+        let path = req.extensions().get::<axum::extract::OriginalUri>().map_or(req.uri(), |uri| &uri.0).path();
+        let visit = sharing.begin_visit(ip, path, req.method() == Method::POST && path != "/api/show");
+        let principal = credentials(req.headers()).find_map(|k| sharing.authenticate(k));
+        let Some(principal) = principal.filter(|_| sharing.ready(&mgr.config_dir)) else {
+            let mut row = visit.lock().unwrap();
+            row.status = Some(401);
+            row.result = "failed";
             return err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
+        };
+        visit.lock().unwrap().device = sharing.device_name(&principal);
+        (visit, principal)
+    };
+    let response = sharing::PRINCIPAL.scope(principal, sharing::VISIT.scope(visit.clone(), next.run(req))).await;
+    {
+        let mut row = visit.lock().unwrap();
+        row.status = Some(response.status().as_u16());
+        if !response.status().is_success() {
+            row.result = "failed";
+        } else if row.result == "pending" {
+            row.result = "done";
         }
     }
-    cors(next.run(req).await, origin.as_deref())
+    cors(response, origin.as_deref())
 }
 
 /// API key, browser-origin and CORS checks for every request.
@@ -511,7 +542,15 @@ fn apply_reasoning(model: &ClientModel, body: &mut Value, ollama: bool) -> Resul
 async fn chat_instance(mgr: &Shared, id: &str, remote: bool, body: &mut Value, ollama: bool) -> anyhow::Result<RequestLease> {
     if body.get("reasoning_effort").is_some() || body.get("chat_template_kwargs").is_some() {
         if remote {
-            return mgr.checked_instance_for(id, true, |model| Ok(apply_reasoning(model, body, ollama)?)).await;
+            return mgr
+                .checked_instance_for(id, true, |model| {
+                    let effort = body["reasoning_effort"].as_str().map(str::to_owned);
+                    let thinking = body["chat_template_kwargs"]["enable_thinking"].as_bool();
+                    apply_reasoning(model, body, ollama)?;
+                    sharing::record_model(id, effort.as_deref().or(thinking.map(|on| if on { "on" } else { "off" })));
+                    Ok(())
+                })
+                .await;
         }
         if ollama {
             let model = clients::local_model(mgr, id, "", Client::OpenCode).await;
@@ -519,6 +558,53 @@ async fn chat_instance(mgr: &Shared, id: &str, remote: bool, body: &mut Value, o
         }
     }
     mgr.instance_for(id, remote).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestChat {
+    prompt: String,
+    effort: Option<String>,
+}
+
+async fn test_chat(State(mgr): State<Shared>, Path(id): Path<String>, Json(test): Json<TestChat>) -> Response {
+    if test.prompt.trim().is_empty() || test.prompt.chars().count() > 1024 {
+        return err(StatusCode::BAD_REQUEST, "expected a short prompt");
+    }
+    if let Some(effort) = test.effort.as_deref() {
+        let model = clients::local_model(&mgr, &id, "", Client::OpenCode).await;
+        if !model.efforts().contains(&effort) {
+            return err(StatusCode::BAD_REQUEST, InvalidReasoning.to_string());
+        }
+    }
+    let start = Instant::now();
+    let inst = match mgr.test_instance(&id).await {
+        Ok(lease) => lease,
+        Err(e) => return request_error(e, false),
+    };
+    let load_ms = start.elapsed().as_millis();
+    let mut body = json!({"model":*inst.upstream_model.read().await,"stream":true,"max_tokens":128,
+        "messages":[{"role":"user","content":test.prompt}]});
+    if let Some(effort) = test.effort {
+        body["reasoning_effort"] = json!(effort);
+        if !ClientModel::running(&inst).is_some_and(|model| apply_reasoning(&model, &mut body, false).is_ok()) {
+            return err(StatusCode::BAD_REQUEST, InvalidReasoning.to_string());
+        }
+    }
+    mgr.profile(&id).await.sampling.apply(body.as_object_mut().unwrap());
+    let mut req = mgr.http.post(format!("{}/chat/completions", inst.base_url)).timeout(Duration::from_secs(300)).json(&body);
+    if let Some(key) = &inst.api_key {
+        req = req.bearer_auth(key);
+    }
+    let test_id = uuid::Uuid::new_v4().to_string();
+    let mut tracker = inst.monitor.begin("openai", "/v1/chat/completions", true);
+    tracker.mark_test(test_id.clone());
+    tracker.estimate_prompt(&body);
+    tracker.set_log_mark(inst.logs.total());
+    let mut response = relay(req, tracker, inst, false).await;
+    response.headers_mut().insert("x-lmm-test-id", test_id.parse().unwrap());
+    response.headers_mut().insert("x-lmm-load-ms", load_ms.to_string().parse().unwrap());
+    response
 }
 
 async fn forward(
@@ -577,7 +663,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
 
 // Some engines send an error event after HTTP 200. Never proxy diagnostics
 // (which may include paths or command lines) through a successful response.
-fn engine_error(value: &Value) -> bool {
+pub(crate) fn engine_error(value: &Value) -> bool {
     !value["error"].is_null()
         || !value["response"]["error"].is_null()
         || matches!(value["type"].as_str(), Some("error" | "response.failed"))
@@ -1133,24 +1219,40 @@ async fn export_plugin() -> Response {
 #[serde(deny_unknown_fields)]
 struct ClientBody {
     auto_sync: Option<bool>,
+    takeover: Option<String>,
+    target: Option<std::path::PathBuf>,
 }
 
 async fn client_put(State(mgr): State<Shared>, Path(client): Path<Client>, Json(body): Json<ClientBody>) -> Response {
-    let action = match body.auto_sync {
-        Some(true) => Action::Enable,
-        Some(false) => Action::Disable,
-        None => Action::Apply,
+    let action = match (body.auto_sync, body.takeover, body.target) {
+        (Some(false), None, None) => Action::Disable,
+        (Some(true) | None, None, target) => Action::Apply { target, enable: body.auto_sync == Some(true) },
+        (None, Some(token), None) if matches!(client, Client::OpenCode) => Action::Takeover(token),
+        _ => return err(StatusCode::UNPROCESSABLE_ENTITY, "invalid client action"),
     };
     client_config(&mgr, client, action).await
 }
 
 async fn client_config(mgr: &Manager, client: Client, action: Action) -> Response {
+    let write = action.writes_client();
     match clients::configure(mgr, client, action).await {
-        Ok(data) if matches!(action, Action::Apply | Action::Enable) && data["state"] != "current" => {
-            err(StatusCode::CONFLICT, "client configuration cannot be updated safely")
-        }
+        Ok(data) if write && data["state"] != "current" => err(StatusCode::CONFLICT, "client configuration cannot be updated safely"),
         Ok(data) => Json(data).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatabaseBody {
+    path: String,
+}
+
+async fn webui_database(State(mgr): State<Shared>, Json(body): Json<DatabaseBody>) -> Response {
+    let path = (!body.path.is_empty()).then(|| body.path.into());
+    match clients::select_database(&mgr, path).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e.to_string()),
     }
 }
 
@@ -1179,6 +1281,16 @@ async fn sharing_put(State(mgr): State<Shared>, Json(update): Json<sharing::Upda
     }
     state.refresh(&mgr).await;
     Json(state.status(&choices, port)).into_response()
+}
+
+async fn device_edit(State(mgr): State<Shared>, id: Option<String>, edit: Option<sharing::DeviceEdit>) -> Response {
+    let _guard = mgr.load_lock.lock().await;
+    let choices = if edit.is_some() { sharing::candidates(&mgr).await } else { Default::default() };
+    let mut state = mgr.sharing.lock().await;
+    match state.edit_device(&mgr.config_dir, id, edit, &choices) {
+        Ok(data) => Json(data).into_response(),
+        Err(_) => err(StatusCode::CONFLICT, "check device name, sharing and model selection"),
+    }
 }
 
 async fn sharing_key(State(mgr): State<Shared>, rotate: bool) -> Response {
@@ -1214,7 +1326,7 @@ async fn config_recover(State(mgr): State<Shared>, Json(body): Json<RecoverBody>
     if body.name == "sharing.json" {
         *sharing = sharing::Sharing::read(&mgr.config_dir);
     }
-    if let Err(e) = sharing.pause_after_repair(&mgr.config_dir) {
+    if let Err(e) = sharing.pause_after_repair(&mgr.config_dir, body.name == "sharing.json") {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     drop(sharing);
@@ -1236,15 +1348,37 @@ async fn config_recover(State(mgr): State<Shared>, Json(body): Json<RecoverBody>
 
 // Fixed directory and executable, never a path supplied by the request.
 async fn config_open(State(mgr): State<Shared>) -> Response {
+    open_directory(&mgr.config_dir).await
+}
+
+async fn opencode_open() -> Response {
+    match crate::opencode::config_dir() {
+        Ok(dir) if dir.is_dir() => open_directory(&dir).await,
+        _ => err(StatusCode::NOT_FOUND, "OpenCode configuration directory not found"),
+    }
+}
+
+async fn open_directory(dir: &std::path::Path) -> Response {
     #[cfg(target_os = "macos")]
     let opener = "/usr/bin/open";
     #[cfg(windows)]
     let opener = "explorer.exe";
     #[cfg(not(any(target_os = "macos", windows)))]
     let opener = "xdg-open";
-    match tokio::process::Command::new(opener).arg(&mgr.config_dir).status().await {
+    match tokio::process::Command::new(opener).arg(dir).status().await {
         Ok(s) if s.success() => Json(json!({"ok":true})).into_response(),
         _ => err(StatusCode::INTERNAL_SERVER_ERROR, "cannot open config directory"),
+    }
+}
+
+async fn check_updates() -> Response {
+    match tokio::time::timeout(Duration::from_secs(15), crate::updates::check()).await {
+        Ok(Ok(update)) => Json(json!({ "update": update })).into_response(),
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": {"code": "update_check_failed", "message": "Could not check GitHub releases."}})),
+        )
+            .into_response(),
     }
 }
 
@@ -1673,7 +1807,10 @@ async fn remotes_list(State(mgr): State<Shared>) -> Response {
         .iter()
         .map(|r| {
             let base = r.base_url.trim_end_matches('/');
-            let mut models: Vec<&String> = instances.iter().filter(|(_, i)| !i.managed && i.base_url == base).map(|(id, _)| id).collect();
+            let engine = format!("external:{}", r.name);
+            let mut models: Vec<_> = instances.iter()
+                .filter(|(_, i)| !i.managed && i.engine_id == engine && i.base_url == base)
+                .map(|(id, _)| id).collect();
             models.sort();
             json!({
                 "name": r.name, "base_url": r.base_url, "service_status": remotes.get(&r.name).map(|c| c.status),
@@ -1819,6 +1956,7 @@ async fn model_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Respons
             drop(engines);
             r["effective"] = effective_view(&mgr, &id).await;
             r["running"] = running_view(&mgr, &id).await;
+            r["efforts"] = json!(clients::local_model(&mgr, &id, "", Client::OpenCode).await.efforts());
             Json(r).into_response()
         }
         None => err(StatusCode::NOT_FOUND, format!("unknown model {id}")),
@@ -2291,6 +2429,26 @@ async fn model_import(State(mgr): State<Shared>, Path(id): Path<String>, Json(b)
     }
 }
 
+async fn gpu_preview(mgr: &Manager, id: &str, spec: &engine::LaunchSpec) -> Option<crate::detect::gpu::Estimate> {
+    mgr.hardware.gpu.as_ref()?;
+    let entry = mgr.entry(id).await?;
+    let layers = entry.gguf.as_ref()?.block_count?;
+    let parsed = {
+        let engines = mgr.engines.read().await;
+        let engine = engines.iter().find(|e| e.id() == spec.engine_id)?;
+        if !engine.manifest.params.iter().any(|p| p.key == "gpu_layers") {
+            return None;
+        }
+        engine::params_from_args(&engine.manifest, &spec.args)
+    };
+    let count = parsed.values.get("gpu_layers").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+    if count == Some(0) {
+        return None;
+    }
+    let gpu = tokio::task::spawn_blocking(crate::detect::gpu::adapter).await.ok()??;
+    gpu.estimate(entry.size_bytes, spec.uncapped_bytes, layers, count)
+}
+
 /// Shows the command line and memory estimate for given parameters without starting anything.
 async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: Option<Json<LoadBody>>) -> Response {
     let overrides = body.and_then(|j| j.0.params);
@@ -2304,6 +2462,7 @@ async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: 
             "in_use_bytes": mgr.memory_in_use().await,
             "kv_bytes": spec.kv_bytes, "projector_bytes": spec.projector_bytes,
             "memory_warning": mgr.launch_warning(&spec, est),
+            "gpu": gpu_preview(&mgr, &id, &spec).await,
         }))
         .into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),

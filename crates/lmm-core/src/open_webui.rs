@@ -14,32 +14,74 @@ use crate::{
     reasoning::Reasoning,
 };
 
-fn databases(cfg: &AppConfig) -> Vec<PathBuf> {
-    if let Some(path) = &cfg.open_webui_db {
-        return vec![path.clone()];
+#[derive(Default)]
+struct Discovery {
+    installed: bool,
+    paths: Vec<PathBuf>,
+}
+
+impl Discovery {
+    fn desktop(&mut self, root: &Path) {
+        if !root.is_dir() {
+            return;
+        }
+        self.installed = true;
+        // Desktop uses dataDir, then installDir/data, then userData/data.
+        // Don't offer a stale default database after the user moved their data.
+        let config =
+            std::fs::read(root.join("config.json")).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).unwrap_or_default();
+        let directory = |key: &str| config[key].as_str().map(PathBuf::from).filter(|p| p.is_absolute());
+        let data = directory("dataDir").or_else(|| directory("installDir").map(|dir| dir.join("data")));
+        if let Some(data) = data {
+            self.paths.push(data.join("webui.db"));
+        } else {
+            self.paths.push(root.join("webui.db"));
+            self.paths.push(root.join("data/webui.db"));
+        }
     }
-    let mut paths = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        paths.push(home.join(".open-webui/webui.db"));
-        paths.push(home.join(".open-webui/data/webui.db"));
-    }
-    if let Some(data) = dirs::data_dir() {
-        paths.push(data.join("open-webui/webui.db"));
-        paths.push(data.join("open-webui/data/webui.db"));
-        // Self-contained installations keep their runtime and data side by side.
+
+    fn scan(&mut self, data: &Path) {
+        for name in ["open-webui", "Open WebUI"] {
+            self.desktop(&data.join(name));
+        }
         if let Ok(entries) = data.read_dir() {
             for entry in entries.flatten() {
                 let root = entry.path();
                 if entry.file_type().is_ok_and(|t| t.is_dir()) && root.join("runtime/webui").is_dir() {
-                    paths.push(root.join("data/webui.db"));
+                    self.desktop(&root);
                 }
             }
         }
     }
-    paths.retain(|path| path.is_file() && !path.is_symlink());
-    paths.sort();
-    paths.dedup();
-    paths
+}
+
+fn databases(cfg: &AppConfig) -> Discovery {
+    if let Some(path) = &cfg.open_webui_db {
+        return Discovery { installed: true, paths: vec![path.clone()] };
+    }
+    let mut found = Discovery::default();
+    if let Some(home) = dirs::home_dir() {
+        found.desktop(&home.join(".open-webui"));
+    }
+    if let Some(data) = dirs::data_dir() {
+        found.scan(&data);
+    }
+    #[cfg(windows)]
+    if let Some(local) = dirs::data_local_dir() {
+        found.scan(&local);
+        for base in [Some(local.join("Programs")), std::env::var_os("ProgramFiles").map(PathBuf::from)].into_iter().flatten() {
+            found.installed |= base.join("open-webui/open-webui.exe").is_file() || base.join("Open WebUI/Open WebUI.exe").is_file();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        found.installed |= Path::new("/Applications/Open WebUI.app").is_dir();
+    }
+    found.installed |= crate::engine::find_executable("open-webui", &[], None).is_some();
+    found.paths.retain(|path| path.is_file() && !path.is_symlink());
+    found.paths.sort();
+    found.paths.dedup();
+    found
 }
 
 pub fn configure(
@@ -50,19 +92,26 @@ pub fn configure(
     desired: &Thresholds,
     last: &mut WebSettings,
 ) -> Result<Value> {
-    let paths = databases(cfg);
+    let Discovery { paths, installed } = databases(cfg);
     let url = cfg.local_openai_url();
     let [path] = paths.as_slice() else {
-        return Ok(json!({"state":if paths.is_empty() { "not_found" } else { "multiple" }, "url":url}));
+        let state = if !paths.is_empty() {
+            "multiple"
+        } else if installed || previous.is_some() {
+            "not_found"
+        } else {
+            "not_detected"
+        };
+        return Ok(json!({"state":state, "url":url, "candidates":paths}));
     };
     let mut result = json!({"path":path,"url":url});
-    let state = if previous.as_ref().is_some_and(|(old, _)| old != path) {
+    let state = if action.target_changed(path) || previous.as_ref().is_some_and(|(old, _)| old != path) {
         "modified"
     } else if !path.is_absolute() || !path.is_file() || path.is_symlink() {
         "not_found"
     } else {
         let key = cfg.api_key.as_deref().filter(|key| !key.is_empty());
-        let save = matches!(action, Action::Apply | Action::Enable | Action::Refresh);
+        let save = action.writes_client();
         let mut db = open_database(path, save)?;
         let tx = db.transaction()?;
         let mut state = sync_address(&tx, &url, key, save, previous.as_ref().map(|(_, url)| url.as_str()))?;
@@ -300,14 +349,24 @@ fn sync_models(
     Ok(state)
 }
 
+pub(crate) fn validate_database(path: &Path) -> Result<()> {
+    anyhow::ensure!(path.is_absolute() && path.is_file() && !path.is_symlink(), "invalid database path");
+    let db = open_database(path, false)?;
+    anyhow::ensure!(supported_schema(&db)?, "unsupported Open WebUI database");
+    Ok(())
+}
+
+fn supported_schema(db: &Connection) -> rusqlite::Result<bool> {
+    Ok(db.table_exists(None, "config")?
+        && db.table_exists(None, "chat")?
+        && db.table_exists(None, "user")?
+        && db.column_exists(None, "config", "key")?
+        && db.column_exists(None, "config", "value")?
+        && db.column_exists(None, "config", "updated_at")?)
+}
+
 fn sync_address(tx: &Connection, url: &str, key: Option<&str>, save: bool, previous: Option<&str>) -> Result<&'static str> {
-    if !tx.table_exists(None, "config")? || !tx.table_exists(None, "chat")? || !tx.table_exists(None, "user")? {
-        return Ok("manual");
-    }
-    if !tx.column_exists(None, "config", "key")?
-        || !tx.column_exists(None, "config", "value")?
-        || !tx.column_exists(None, "config", "updated_at")?
-    {
+    if !supported_schema(tx)? {
         return Ok("manual");
     }
     let mut config = Map::new();
@@ -413,6 +472,8 @@ fn sync_address(tx: &Connection, url: &str, key: Option<&str>, save: bool, previ
 mod tests {
     use super::*;
 
+    const ENABLE: Action = Action::Apply { target: None, enable: true };
+
     fn sync(path: &Path, url: &str, key: Option<&str>, action: Action, previous: Option<&str>) -> Result<&'static str> {
         let save = action != Action::Preview;
         let mut db = open_database(path, save)?;
@@ -422,6 +483,29 @@ mod tests {
             tx.commit()?;
         }
         Ok(state)
+    }
+
+    #[test]
+    fn desktop_prefers_its_active_data_location_over_an_old_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Open WebUI");
+        let install = dir.path().join("runtime");
+        let custom = dir.path().join("数据库");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/webui.db"), b"old").unwrap();
+        for (config, expected) in [
+            (json!({"installDir":install}), install.join("data/webui.db")),
+            (json!({"installDir":install,"dataDir":custom}), custom.join("webui.db")),
+        ] {
+            std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+            let mut found = Discovery::default();
+            found.scan(dir.path());
+            assert!(found.installed);
+            assert_eq!(found.paths, std::slice::from_ref(&expected));
+            assert!(validate_database(&expected).is_err());
+            assert!(!expected.exists());
+        }
+        assert!(validate_database(&root.join("data/webui.db")).is_err());
     }
 
     #[test]
@@ -462,8 +546,7 @@ mod tests {
         let empty = Thresholds::new();
         let high = Thresholds::from([("model".to_string(), 65000)]);
         let apply = |next: &Thresholds, old: &Thresholds| {
-            configure(&cfg, Action::Enable, None, &models, next, &mut WebSettings { thresholds: old.clone(), ..Default::default() })
-                .unwrap()
+            configure(&cfg, ENABLE, None, &models, next, &mut WebSettings { thresholds: old.clone(), ..Default::default() }).unwrap()
         };
         assert_eq!(apply(&high, &empty)["state"], "limited");
         let urls: String = db.query_row("SELECT value FROM config WHERE key='openai.api_base_urls'", [], |r| r.get(0)).unwrap();
@@ -501,7 +584,7 @@ mod tests {
         let key = Some("test-key");
         assert_eq!(sync(&path, first, key, Action::Preview, None).unwrap(), "missing");
         assert_eq!(read("openai.api_keys"), json!(["other-key"]));
-        assert_eq!(sync(&path, first, key, Action::Enable, None).unwrap(), "current");
+        assert_eq!(sync(&path, first, key, ENABLE, None).unwrap(), "current");
         assert_eq!(read("openai.api_keys"), json!(["other-key", "test-key"]));
         assert_eq!(read("openai.api_configs")["0"], json!({"tags":["keep"]}));
         db.execute(
@@ -518,6 +601,6 @@ mod tests {
         db.execute("UPDATE config SET value='[]' WHERE key IN ('openai.api_base_urls','openai.api_keys')", []).unwrap();
         assert_eq!(sync(&path, next, key, Action::Refresh, Some(next)).unwrap(), "modified");
         db.execute("UPDATE config SET value='false' WHERE key='openai.enable'", []).unwrap();
-        assert_eq!(sync(&path, next, key, Action::Enable, None).unwrap(), "disabled");
+        assert_eq!(sync(&path, next, key, ENABLE, None).unwrap(), "disabled");
     }
 }
