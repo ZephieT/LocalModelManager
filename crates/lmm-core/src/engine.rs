@@ -1259,11 +1259,14 @@ pub fn params_from_args(m: &EngineManifest, args: &[String]) -> ParsedArgs {
         }
         match flags.iter().find(|(f, _, _)| f == t) {
             Some((_, kind, takes)) => {
-                let val = if *takes { next.cloned() } else { None };
+                // A flag that takes a value but is followed by another flag has none
+                // (llama.cpp's `-fa` was once a plain switch).
+                let val = if *takes && takes_next { next.cloned() } else { None };
                 match kind {
                     Kind::Param(p) => {
                         let v = match (p.kind.as_str(), &val) {
                             ("bool", _) => Some(Value::Bool(true)),
+                            ("choice", None) if p.choices.iter().any(|c| c == "on") => Some(Value::from("on")),
                             (_, None) => None,
                             (_, Some(s)) if unresolved_var(s) => {
                                 out.unresolved.push(p.key.clone());
@@ -1291,7 +1294,7 @@ pub fn params_from_args(m: &EngineManifest, args: &[String]) -> ParsedArgs {
                     }
                     Kind::Skip => {}
                 }
-                i += if *takes { 2 } else { 1 };
+                i += if *takes && takes_next { 2 } else { 1 };
             }
             None if t.starts_with('-') && t.len() > 1 && t.parse::<f64>().is_err() => {
                 let val = if takes_next { next.cloned() } else { None };
@@ -1339,8 +1342,10 @@ pub fn split_shell(text: &str, ctx: &ShellContext) -> Vec<Vec<String>> {
 
 fn run_lines(text: &str, ctx: &ShellContext, vars: &mut BTreeMap<String, String>, out: &mut Vec<Vec<String>>, depth: usize) {
     let text = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    for line in text.lines() {
-        let words = split_words(line, vars);
+    // `cd "$dir" && exec ./llama-server …` puts the engine after the first command of a
+    // line. Each command is read after the ones before it, so `X=1 && cmd "$X"` works.
+    for command in text.lines().flat_map(command_texts) {
+        let words = split_words(command, vars);
         if words.is_empty() {
             continue;
         }
@@ -1448,6 +1453,43 @@ fn eval_subst(inner: &str, vars: &BTreeMap<String, String>) -> Option<String> {
     last
 }
 
+/// The commands of one line, split at `;`, `&&`, `||`, `|` and `&` outside quotes and
+/// `$(…)`, up to a comment.
+fn command_texts(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut quote, mut depth, mut word_start) = (0, None::<char>, 0usize, true);
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next();
+            }
+            (Some(q), c) if c == q => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (_, '$') if chars.peek().is_some_and(|(_, n)| *n == '(') => {
+                chars.next();
+                depth += 1;
+            }
+            (_, '(') if depth > 0 => depth += 1,
+            (_, ')') if depth > 0 => depth -= 1,
+            (None, '#') if depth == 0 && word_start => {
+                out.push(&line[start..i]);
+                return out;
+            }
+            (None, ';' | '&' | '|') if depth == 0 => {
+                out.push(&line[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+        word_start = c.is_whitespace() || matches!(c, ';' | '&' | '|');
+    }
+    out.push(&line[start..]);
+    out
+}
+
 fn split_words(line: &str, vars: &BTreeMap<String, String>) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
@@ -1468,7 +1510,7 @@ fn split_words(line: &str, vars: &BTreeMap<String, String>) -> Vec<String> {
                     words.push(std::mem::take(&mut cur));
                     has = false;
                 }
-                // Only the first command of a line matters here.
+                // Only the first command matters here.
                 break;
             }
             (None, '\'' | '"') => {
@@ -1658,6 +1700,32 @@ exec "$RUNTIME/python/bin/python3" "$RUNTIME/install/launcher.py" serve \
         let back = params_from_args(&eng.manifest, &spec.args);
         assert_eq!(back.values["ctx_size"], Value::from(8192));
         assert!(back.extra_args.is_empty(), "{:?}", back.extra_args);
+    }
+
+    #[test]
+    fn import_finds_the_engine_after_other_commands_on_its_line() {
+        let eng = installed("llamacpp", "--flash-attn --cache-type-k --parallel");
+        let script = "#!/bin/sh\ncd \"$(dirname \"$0\")\" && exec ./llama-server -m /m/g.gguf -c 16384 --port 9 2>&1 | tee server.log\n";
+        let p = import_command(&eng.manifest, script, &ShellContext::default()).unwrap();
+        assert_eq!(p.values["ctx_size"], Value::from(16384));
+        let p = import_command(&eng.manifest, "ulimit -n 4096; llama-server -c 8192 -np 2", &ShellContext::default()).unwrap();
+        assert_eq!(p.values["parallel"], Value::from(2));
+        // Variables set earlier on the same line still apply.
+        let p = import_command(&eng.manifest, "CTX=4096 && llama-server -c \"$CTX\"", &ShellContext::default()).unwrap();
+        assert_eq!(p.values["ctx_size"], Value::from(4096));
+    }
+
+    #[test]
+    fn a_value_flag_followed_by_another_flag_takes_no_value() {
+        let eng = installed("llamacpp", "--flash-attn --cache-type-k --parallel");
+        // Older llama.cpp took -fa as a plain switch for "on".
+        let p = import_command(&eng.manifest, "llama-server -fa -c 8192 --cache-ram -1", &ShellContext::default()).unwrap();
+        assert_eq!(p.values["flash_attn"], Value::from("on"));
+        assert_eq!(p.values["ctx_size"], Value::from(8192));
+        assert_eq!(p.values["cache_ram"], Value::from(-1));
+        let p = import_command(&eng.manifest, "llama-server -b -c 4096", &ShellContext::default()).unwrap();
+        assert!(!p.values.contains_key("batch_size"));
+        assert_eq!(p.values["ctx_size"], Value::from(4096));
     }
 
     #[test]

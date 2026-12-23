@@ -38,7 +38,7 @@ version_args = ["--version"]  # 默认 ["--version"]
 help_args = ["--help"]        # 默认 ["--help"]；输出用来判断支持哪些参数（见 requires）
 api = ["openai"]              # 加上 "anthropic" 表示引擎自己支持 /v1/messages
 search_dirs = ["~/venvs/mlx/bin"]
-# 可选：健康检查通过后仍出现这些日志时，把模型标成失败并停止进程（例如预热时显存不足）
+# 可选：加载中或健康检查通过后出现这些日志时，把模型标成失败并停止进程（例如预热时显存不足）。行首是 warning 的不算
 fatal_logs = ["Insufficient Memory"]
 # 可选：引擎把模型文件映射进内存而不是读进来（llama.cpp 默认如此）。设为 true 后，监控会把模型文件在内存里的页
 # 算作这个模型的内存；命令行里出现 no_mmap_flags 中的参数时不算

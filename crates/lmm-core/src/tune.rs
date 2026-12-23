@@ -3,8 +3,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const GIB: f64 = 1073741824.0;
-
 use anyhow::{anyhow, bail, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -171,37 +169,32 @@ async fn run_trial(mgr: &Arc<Manager>, id: &str, params: &LoadParams, max_tokens
         bench: None,
     };
     let cfg = mgr.config.read().await.clone();
-    let taken: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
-    let port = match process::free_port(cfg.backend_port_start + 200, &taken) {
-        Ok(p) => p,
-        Err(e) => {
-            trial.error = Some(e.to_string());
-            return trial;
+    // Same admission as a load, under the same lock, so a load can't start beside a
+    // trial that doesn't fit with it (and the other way round).
+    let admitted = async {
+        let _guard = mgr.load_lock.lock().await;
+        let taken: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
+        let port = process::free_port(cfg.backend_port_start + 200, &taken).map_err(|e| (0, e))?;
+        let (free, _) = mgr.unlisted_budget().await;
+        let (spec, est, _) = mgr.plan_with_budget(id, params, port, free).await.map_err(|e| (0, e))?;
+        let required = spec.required_bytes();
+        if required > free {
+            return Err((est, anyhow!("skipped: {}", crate::manager::unlisted_over_budget(required))));
         }
-    };
-    let budget = mgr.admission_budget().await;
-    let (spec, est, _) = match mgr.plan_for_limit(id, params, port, budget).await {
+        let proc_ = process::spawn(&spec).map_err(|e| (est, e))?;
+        Ok((spec, est, proc_, mgr.reserve(est), Instant::now()))
+    }
+    .await;
+    let (spec, est, proc_, _reserved, started) = match admitted {
         Ok(x) => x,
-        Err(e) => {
+        Err((est, e)) => {
+            trial.est_memory_bytes = est;
             trial.error = Some(e.to_string());
             return trial;
         }
     };
     trial.est_memory_bytes = est;
-    let required = spec.required_bytes();
-    let used = mgr.memory_in_use().await;
-    if required > 0 && used.saturating_add(required) > budget {
-        trial.error = Some(format!("skipped: needs about {:.1} GiB, over the memory budget", required as f64 / GIB));
-        return trial;
-    }
-    let started = Instant::now();
-    let proc_ = match process::spawn(&spec) {
-        Ok(p) => p,
-        Err(e) => {
-            trial.error = Some(e.to_string());
-            return trial;
-        }
-    };
+    let port = spec.port;
     let ready = process::wait_ready(&mgr.http, &spec, &proc_, Duration::from_secs(cfg.load_timeout_secs)).await;
     trial.load_secs = started.elapsed().as_secs_f64();
     match ready {
