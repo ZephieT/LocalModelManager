@@ -28,6 +28,10 @@ pub struct GgufInfo {
     /// Sum of KV heads over all layers when the file lists them per layer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_count_kv_total: Option<u64>,
+    /// Layers with at least one KV head, when the file lists them per layer. Hybrid models
+    /// write 0 for layers without a KV cache.
+    #[serde(skip)]
+    pub kv_layers: Option<u64>,
     /// Global and sliding layers can have both different KV head counts and different head widths.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swa_kv_heads: Option<u64>,
@@ -93,6 +97,9 @@ impl GgufInfo {
         let (full, swa) = self.attention_layers()?;
         let (global_heads, local_heads) = match (self.head_count_kv_total, self.swa_kv_heads) {
             (Some(total), Some(local)) if swa > 0 => ((total - local) as f64, local as f64),
+            // The list already leaves out layers without a KV cache, so its sum is the
+            // whole count even when `full_attention_interval` also says which layers keep one.
+            (Some(total), _) if swa == 0 && self.kv_layers.zip(self.block_count).is_some_and(|(n, l)| n < l) => (total as f64, 0.0),
             _ => {
                 let per_layer = match self.head_count_kv_total {
                     Some(total) => total as f64 / self.block_count?.max(1) as f64,
@@ -197,6 +204,11 @@ impl<T: Read> R<T> {
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
     fn value(&mut self, ty: u32) -> Result<Val> {
+        self.value_at(ty, 0)
+    }
+    /// `depth` counts arrays inside arrays: a damaged or hostile file could nest them
+    /// deep enough to overflow the stack of the scan.
+    fn value_at(&mut self, ty: u32, depth: usize) -> Result<Val> {
         Ok(match ty {
             0 => Val::Uint(self.bytes::<1>()?[0] as u64),
             1 => Val::Int(self.bytes::<1>()?[0] as i8 as i64),
@@ -211,12 +223,15 @@ impl<T: Read> R<T> {
             7 => Val::Uint(self.bytes::<1>()?[0] as u64),
             8 => Val::Str(self.string()?),
             9 => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    bail!("GGUF arrays are nested too deeply");
+                }
                 let elem = self.u32()?;
                 let n = self.u64()?;
                 if n <= 4096 && matches!(elem, 0 | 1 | 2 | 3 | 4 | 5 | 7 | 10 | 11) {
                     let mut v = Vec::with_capacity(n as usize);
                     for _ in 0..n {
-                        v.push(match self.value(elem)? {
+                        v.push(match self.value_at(elem, depth + 1)? {
                             Val::Uint(x) => x as i64,
                             Val::Int(x) => x,
                             _ => 0,
@@ -225,10 +240,10 @@ impl<T: Read> R<T> {
                     return Ok(Val::Arr(v));
                 }
                 match fixed_size(elem) {
-                    Some(sz) => self.skip(sz * n)?,
+                    Some(sz) => self.skip(sz.checked_mul(n).ok_or_else(|| anyhow::anyhow!("GGUF array is too large"))?)?,
                     None => {
                         for _ in 0..n {
-                            self.value(elem)?;
+                            self.value_at(elem, depth + 1)?;
                         }
                     }
                 }
@@ -244,6 +259,9 @@ impl<T: Read> R<T> {
         })
     }
 }
+
+/// Real files use plain arrays; nothing needs more than a few levels.
+const MAX_ARRAY_DEPTH: usize = 8;
 
 fn fixed_size(ty: u32) -> Option<u64> {
     Some(match ty {
@@ -316,6 +334,7 @@ pub fn read_gguf(path: &Path) -> Result<GgufInfo> {
         key_length_swa: u("attention.key_length_swa"),
         value_length_swa: u("attention.value_length_swa"),
         head_count_kv_total: kv_heads_arr.as_ref().map(|v| v.iter().map(|x| (*x).max(0) as u64).sum()),
+        kv_layers: kv_heads_arr.as_ref().map(|v| v.iter().filter(|x| **x > 0).count() as u64),
         sliding_window: u("attention.sliding_window"),
         swa_layer_count: swa_arr.as_ref().map(|v| v.iter().filter(|x| **x != 0).count() as u64),
         swa_pattern: u("attention.sliding_window_pattern"),
@@ -431,6 +450,52 @@ pub(crate) mod tests {
         let mut q = info("qwen3next");
         q.full_attention_interval = Some(4);
         assert_eq!(q.attention_layers(), Some((8, 0)));
+        assert_eq!(q.kv_bytes_for_context(8192, 2.0), Some(per_layer * 8.0 * 8192.0));
+        // The same model with a per-layer list that writes 0 for the linear layers.
+        q.head_count_kv_total = Some(8 * 8);
+        q.kv_layers = Some(8);
+        assert_eq!(q.kv_bytes_for_context(8192, 2.0), Some(per_layer * 8.0 * 8192.0));
+        // A list with every layer filled in keeps meaning heads per layer.
+        q.head_count_kv_total = Some(30 * 8);
+        q.kv_layers = Some(30);
+        assert_eq!(q.kv_bytes_for_context(8192, 2.0), Some(per_layer * 8.0 * 8192.0));
+        // Without the interval, the zeros alone say which layers keep a cache.
+        q.full_attention_interval = None;
+        q.head_count_kv_total = Some(8 * 8);
+        q.kv_layers = Some(8);
+        assert_eq!(q.kv_bytes_for_context(8192, 2.0), Some(per_layer * 8.0 * 8192.0));
+    }
+
+    #[test]
+    fn damaged_arrays_are_errors_not_crashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = |kv: &[u8]| {
+            let mut b = Vec::new();
+            b.extend(b"GGUF");
+            b.extend(3u32.to_le_bytes());
+            b.extend(0u64.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            put_str(&mut b, "x");
+            b.extend(kv);
+            b
+        };
+        // Arrays of arrays, a hundred thousand levels deep.
+        let mut deep = Vec::from(9u32.to_le_bytes());
+        for _ in 0..100_000 {
+            deep.extend(9u32.to_le_bytes());
+            deep.extend(1u64.to_le_bytes());
+        }
+        let p = dir.path().join("deep.gguf");
+        std::fs::write(&p, header(&deep)).unwrap();
+        assert!(read_gguf(&p).is_err());
+        // An element count whose byte size doesn't fit in 64 bits.
+        let mut huge = Vec::new();
+        huge.extend(9u32.to_le_bytes());
+        huge.extend(10u32.to_le_bytes());
+        huge.extend((u64::MAX / 4).to_le_bytes());
+        let p = dir.path().join("huge.gguf");
+        std::fs::write(&p, header(&huge)).unwrap();
+        assert!(read_gguf(&p).is_err());
     }
 
     #[test]
