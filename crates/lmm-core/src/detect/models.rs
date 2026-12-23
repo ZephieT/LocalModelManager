@@ -119,6 +119,32 @@ fn split_shard(stem: &str) -> (&str, Option<(u32, u32)>) {
     (stem, None)
 }
 
+/// Size (all shards) and metadata of a custom model whose reference is a local GGUF file.
+/// None for a Hugging Face reference or any other name the engine resolves itself.
+fn local_gguf(model_ref: &str) -> Option<(u64, Option<GgufInfo>)> {
+    let path = crate::engine::expand_home(model_ref.trim());
+    let is_gguf = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !path.is_absolute() || !is_gguf || !path.is_file() {
+        return None;
+    }
+    let stem = path.file_stem()?.to_string_lossy().to_string();
+    let size = match (split_shard(&stem), path.parent()) {
+        ((base, Some(_)), Some(dir)) => std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|f| {
+                let p = f.path();
+                let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) && matches!(split_shard(&name), (b, Some(_)) if b == base)
+            })
+            .filter_map(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .sum(),
+        _ => std::fs::metadata(&path).ok()?.len(),
+    };
+    Some((size, read_gguf(&path).ok()))
+}
+
 /// For `.../hub/models--owner--repo/snapshots/<rev>/x.gguf` returns "owner/repo".
 fn hf_repo(path: &Path) -> Option<String> {
     path.ancestors().find_map(|a| {
@@ -388,18 +414,21 @@ fn scan_report(roots: &[ScanRoot], cfg: &AppConfig) -> (Vec<CatalogEntry>, Vec<F
     }
 
     for m in &cfg.custom_models {
+        // The engine still gets `model_ref` by name; a local GGUF behind it only
+        // gives the catalog real size and metadata for memory estimates.
+        let (size_bytes, gguf) = local_gguf(&m.model_ref).unwrap_or_default();
         entries.push(CatalogEntry {
             id: slugify(&m.id),
             display_name: m.id.clone(),
             format: ModelFormat::Remote,
             path: None,
             shard_count: 0,
-            size_bytes: 0,
+            size_bytes,
             source: "config".into(),
             repo: None,
             model_ref: Some(m.model_ref.clone()),
-            gguf: None,
-            quant: None,
+            quant: gguf.as_ref().and_then(|i| i.quant_name()).map(str::to_string),
+            gguf,
             is_draft: false,
             mmproj: None,
             draft_candidates: m.draft_model.iter().cloned().collect(),
@@ -472,6 +501,34 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(folders[0].models, 1);
         assert_eq!(folders[1].models, 0);
+    }
+
+    #[test]
+    fn custom_model_with_a_local_gguf_gets_size_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fake_gguf(&dir.path().join("Muse-30B-Q4_K_M-00001-of-00002.gguf"), "qwen4");
+        write_fake_gguf(&dir.path().join("Muse-30B-Q4_K_M-00002-of-00002.gguf"), "qwen4");
+        write_fake_gguf(&dir.path().join("Other-Q8_0.gguf"), "qwen4");
+        let first = dir.path().join("Muse-30B-Q4_K_M-00001-of-00002.gguf");
+        let shard = std::fs::metadata(&first).unwrap().len();
+        let mut cfg = AppConfig::default();
+        for (id, model_ref) in [("local", first.to_string_lossy().to_string()), ("hf", "OWNER/REPO:Q4_K_M".to_string())] {
+            cfg.custom_models.push(crate::config::CustomModel {
+                id: id.into(),
+                engine: "custom".into(),
+                model_ref,
+                draft_model: None,
+                notes: None,
+            });
+        }
+        let found = scan_roots(&[], &cfg);
+        let local = found.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(local.format, ModelFormat::Remote);
+        assert!(local.path.is_none());
+        assert_eq!(local.size_bytes, 2 * shard);
+        assert!(local.gguf.is_some());
+        let hf = found.iter().find(|e| e.id == "hf").unwrap();
+        assert_eq!((hf.size_bytes, hf.gguf.is_none()), (0, true));
     }
 
     #[test]

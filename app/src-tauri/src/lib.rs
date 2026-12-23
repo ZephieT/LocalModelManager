@@ -93,6 +93,10 @@ pub fn run() {
     init_logging();
 
     let app = tauri::Builder::default()
+        // Registered first: a second launch (a copy still in a mounted dmg, or the installed
+        // app next to the standalone Windows exe) focuses this window and exits before it
+        // touches the gateway, so there is one tray and one quit path that stops the models.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
