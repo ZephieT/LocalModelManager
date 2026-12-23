@@ -17,11 +17,9 @@ impl Reasoning {
     pub fn from_template(template: &str, architecture: Option<&str>) -> Option<Self> {
         let mut toggle = false;
         let mut effort = false;
-        let mut levels = Vec::new();
         // Only inspect Jinja expressions and statements, ignoring prose and comments.
-        for block in template.split('}') {
-            let Some((_, expression)) = block.split_once('{') else { continue };
-            let Some(code) = expression.strip_prefix(['%', '{']) else { continue };
+        let blocks = jinja_code(template);
+        for code in &blocks {
             for token in code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
                 match token {
                     "enable_thinking" => toggle = true,
@@ -29,10 +27,13 @@ impl Reasoning {
                     _ => {}
                 }
             }
-            if code.contains("reasoning_effort") && levels.is_empty() {
-                levels = declared_levels(code);
-            }
         }
+        let mut levels = blocks
+            .iter()
+            .filter(|code| code.contains("reasoning_effort"))
+            .map(|code| declared_levels(code, &blocks))
+            .find(|l| !l.is_empty())
+            .unwrap_or_default();
         // Harmony templates interpolate the effort without checking an allowlist.
         if levels.is_empty() && effort && matches!(architecture, Some("gpt-oss" | "gptoss")) {
             levels = vec!["low".into(), "medium".into(), "high".into()];
@@ -138,13 +139,204 @@ impl Reasoning {
     }
 }
 
-// Qwen4 and similar templates validate the request against a literal tuple
-// or list. A default or a comparison with one value does not imply a range.
-fn declared_levels(code: &str) -> Vec<String> {
+// The code inside each `{{ }}` and `{% %}` block, skipping `{# #}` comments.
+// Closing delimiters inside strings or nested brackets do not end a block, so a
+// dict literal such as `{'low': 8}` stays inside its statement.
+fn jinja_code(template: &str) -> Vec<&str> {
+    let bytes = template.as_bytes();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let close = match (bytes[i], bytes[i + 1]) {
+            (b'{', b'{') => b'}',
+            (b'{', b'%') => b'%',
+            (b'{', b'#') => {
+                let Some(end) = template[i + 2..].find("#}") else { break };
+                i += end + 4;
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let start = i + 2;
+        let (mut j, mut depth, mut quote) = (start, 0usize, None);
+        let end = loop {
+            let Some(&c) = bytes.get(j) else { break None };
+            match quote {
+                Some(_) if c == b'\\' => j += 1,
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None => match c {
+                    b'\'' | b'"' => quote = Some(c),
+                    _ if depth == 0 && c == close && bytes.get(j + 1) == Some(&b'}') => break Some(j),
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                },
+            }
+            j += 1;
+        };
+        let Some(end) = end else { break };
+        blocks.push(&template[start..end]);
+        i = end + 2;
+    }
+    blocks
+}
+
+// Templates validate the request against an allowlist: a literal tuple or list
+// after `not in` (Qwen4 and similar), or a collection the template assigns to
+// a variable, such as `reasoning_effort in reasoning_effort_map` (Muse Glimmer).
+// A default, a comparison with one value or an inline `in [...]` branch does
+// not imply a range.
+fn declared_levels(code: &str, blocks: &[&str]) -> Vec<String> {
     let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
-    let Some((_, list)) = words.split_once("reasoning_effort not in") else { return Vec::new() };
-    let Some(list) = list.trim_start().strip_prefix(['(', '[']) else { return Vec::new() };
-    let Some((items, _)) = list.split_once([')', ']']) else { return Vec::new() };
-    let values: Vec<_> = items.split(',').map(|s| s.trim().trim_matches(['\'', '"'])).collect();
-    LEVELS.into_iter().filter(|level| values.contains(level)).map(String::from).collect()
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (at, _) in words.match_indices("reasoning_effort") {
+        if words[..at].chars().next_back().is_some_and(ident) {
+            continue;
+        }
+        let rest = &words[at + "reasoning_effort".len()..];
+        let (negated, rest) = match rest.strip_prefix(" not") {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let Some(rest) = rest.strip_prefix(" in") else { continue };
+        if rest.starts_with(ident) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let values = if rest.starts_with(['(', '[']) {
+            if !negated {
+                continue;
+            }
+            literal_items(rest)
+        } else {
+            let name: String = rest.chars().take_while(|&c| ident(c)).collect();
+            let after = &rest[name.len()..];
+            if name.is_empty() || (after.starts_with('.') && !after.starts_with(".keys()")) {
+                continue;
+            }
+            assigned(&name, blocks).and_then(literal_items)
+        };
+        let values = values.unwrap_or_default();
+        let levels: Vec<_> = LEVELS.into_iter().filter(|level| values.contains(level)).map(String::from).collect();
+        if !levels.is_empty() {
+            return levels;
+        }
+    }
+    Vec::new()
+}
+
+// The literal assigned by `set name = ...` anywhere in the template.
+fn assigned<'a>(name: &str, blocks: &[&'a str]) -> Option<&'a str> {
+    blocks.iter().find_map(|code| {
+        let code = code.trim_start_matches(['-', '+']).trim_start();
+        let value = code.strip_prefix("set")?.trim_start().strip_prefix(name)?.trim_start().strip_prefix('=')?.trim_start();
+        value.starts_with(['(', '[', '{']).then_some(value)
+    })
+}
+
+// Top-level items of a tuple, list or dict literal, unquoted. For a dict, the keys.
+fn literal_items(literal: &str) -> Option<Vec<&str>> {
+    let dict = literal.starts_with('{');
+    let mut items = Vec::new();
+    let (mut depth, mut quote, mut start) = (0usize, None, 1);
+    for (i, c) in literal.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        items.push(&literal[start..i]);
+                        let items = items.into_iter().map(|item| if dict { item.split_once(':').map_or(item, |(k, _)| k) } else { item });
+                        return Some(items.map(|item| item.trim().trim_matches(['\'', '"'])).collect());
+                    }
+                }
+                ',' if depth == 1 => {
+                    items.push(&literal[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn levels(template: &str) -> Option<Vec<String>> {
+        Reasoning::from_template(template, None).map(|r| r.levels)
+    }
+
+    #[test]
+    fn reads_levels_from_a_mapping_the_template_checks_against() {
+        // From the chat template of Muse Glimmer 1.5 30B GGUF.
+        let template = r#"{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
+{%- set cutoff_date = cutoff_date | default('2026-02-28') -%}
+{%- set current_date = current_date | default(strftime_now('%Y-%m-%d') if strftime_now is defined else none) -%}
+{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
+    {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: low, medium, high, xhigh.') -}}
+{%- endif -%}
+{{- bos_token }}"#;
+        assert_eq!(
+            Reasoning::from_template(template, None),
+            Some(Reasoning { toggle: false, levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()], default: None })
+        );
+    }
+
+    #[test]
+    fn mapping_may_be_declared_after_the_check_and_hold_nested_values() {
+        let template = "{% if reasoning_effort not in budgets.keys() %}{{ raise_exception('bad') }}{% endif %}\
+                        {% set budgets = {\"high\": {'tokens': 256}, \"low\": {'tokens': 8}} %}";
+        assert_eq!(levels(template), Some(vec!["low".into(), "high".into()]));
+        let list = "{% set allowed = ['minimal', 'max'] %}{% if reasoning_effort not in allowed %}{% endif %}";
+        assert_eq!(levels(list), Some(vec!["minimal".into(), "max".into()]));
+    }
+
+    #[test]
+    fn keeps_reading_literal_allowlists() {
+        let qwen = "{%- if enable_thinking and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}";
+        assert_eq!(
+            Reasoning::from_template(qwen, None),
+            Some(Reasoning { toggle: true, levels: vec!["off".into(), "low".into(), "high".into(), "xhigh".into()], default: None })
+        );
+        assert_eq!(levels("{% if reasoning_effort not in ['low', 'high'] %}"), Some(vec!["low".into(), "high".into()]));
+    }
+
+    #[test]
+    fn a_mapping_or_branch_without_an_allowlist_check_declares_nothing() {
+        // A map named after the effort, a lookup or an inline branch does not list every level.
+        assert_eq!(levels("{% set reasoning_effort_map = {'low': 8, 'high': 256} %}{{ reasoning_effort_map[reasoning_effort] }}"), None);
+        assert_eq!(levels("{% if reasoning_effort in ['high', 'xhigh'] %}think hard{% endif %}"), None);
+        assert_eq!(levels("{% if default_reasoning_effort in levels %}{% endif %}{% set levels = ['low'] %}"), None);
+        assert_eq!(levels("{% if reasoning_effort in config.levels %}{% endif %}{% set config = {'low': 1} %}"), None);
+    }
+
+    #[test]
+    fn ignores_comments_prose_and_braces_inside_strings() {
+        assert_eq!(levels("{# enable_thinking reasoning_effort not in ('low') #}{{ message.content }}"), None);
+        assert_eq!(levels(r#"Reply as {"name": "reasoning_effort not in ('low')"} {{ content }}"#), None);
+        let strings = "{{ '}}' ~ enable_thinking }}{% set note = '%}' %}{% if reasoning_effort not in ('medium',) %}{% endif %}";
+        assert_eq!(Reasoning::from_template(strings, None), Some(Reasoning { toggle: true, levels: vec!["medium".into()], default: None }));
+    }
+
+    #[test]
+    fn harmony_templates_still_use_the_fixed_levels() {
+        let harmony = "Reasoning: {{ reasoning_effort }}";
+        assert_eq!(
+            Reasoning::from_template(harmony, Some("gpt-oss")).map(|r| r.levels),
+            Some(vec!["low".into(), "medium".into(), "high".into()])
+        );
+        assert_eq!(Reasoning::from_template(harmony, None), None);
+    }
 }
