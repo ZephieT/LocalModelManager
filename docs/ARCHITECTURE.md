@@ -53,7 +53,9 @@
 2. `Manager::effective_params`：保存的参数（`profiles.json`）+ 这次请求的覆盖值
 3. `Manager::plan_launch`：选引擎、配草稿模型（`resolve_draft`）、按引擎描述文件拼出命令（`engine::build_launch`），估算内存
 4. 在加载锁内检查待卸载实例、参数和内存预算。忙时返回 409 `model_busy`，超过预算返回 409 `not_enough_memory`。预检通过后才停止待替换实例。
-5. `process.rs` 启动子进程，轮询 `health_path`；日志里出现 `fatal_logs` 时标为失败并停止进程（行首是 warning 的不算）
+5. `process.rs` 启动子进程，轮询 `health_path`；加载中和就绪后日志里出现 `fatal_logs` 时都标为失败并停止进程（行首是 warning 的不算）。引擎输出里不是 UTF-8 的字节会被替换，不会让读日志的任务停下
+
+停止引擎时先对整个进程组发 Ctrl+C，超时后强制结束。引擎本身退出后，同组里还没退出的子进程（例如启动器拉起的服务进程）再等 3 秒，然后强制结束。引擎自己崩溃退出时，同组残留的子进程会立即结束。
 6. 就绪后，网关按请求里的 `model` 字段转发到对应端口（`Manager::instance_for`；`auto_load = true` 时会自动加载）
 
 网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
