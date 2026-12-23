@@ -24,6 +24,16 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/v1/messages":
             return self.j(200, {"type":"message","model":body["model"],"content":[{"type":"text","text":"anthropic ok"}]})
         if self.path == "/v1/chat/completions":
+            last = str((body.get("messages") or [{}])[-1].get("content"))
+            if last == "overflow":
+                # llama.cpp's reply when the prompt does not fit, including a private path.
+                return self.j(400, {"error":{"code":400,"message":"%s: the request exceeds the available context size, try increasing it" % model,
+                    "type":"exceed_context_size_error","n_prompt_tokens":9000,"n_ctx":4096}})
+            if last == "break" and body.get("stream"):
+                # Promise more bytes than we send, so the client sees a broken stream.
+                self.send_response(200); self.send_header("Content-Type","text/event-stream"); self.send_header("Content-Length","100000"); self.end_headers()
+                self.wfile.write(("data: "+json.dumps({"choices":[{"delta":{"content":"partial"}}]})+"\n\n").encode()); self.wfile.flush()
+                self.close_connection = True; return
             capture = os.getenv("LMM_SMOKE_CAPTURE")
             if capture:
                 with open(capture, "a") as log:

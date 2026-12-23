@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -24,6 +25,10 @@ use crate::tune;
 use crate::{config, monitor, sharing};
 
 type Shared = Arc<Manager>;
+
+/// Inference bodies carry whole conversations and base64 images. axum's 2 MiB
+/// default rejects a single phone photo, so match OpenAI's 50 MB request cap.
+const GATEWAY_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 fn gateway(remote: bool) -> Router<Shared> {
     Router::new()
@@ -46,9 +51,16 @@ fn gateway(remote: bool) -> Router<Shared> {
         .route("/api/version", get(|| async { Json(json!({"version": "0.12.0"})) }))
         .route("/api/tags", get(move |s| ollama_tags(s, remote)))
         .route("/api/ps", get(move |s| ollama_ps(s, remote)))
-        .route("/api/show", post(move |s, b| ollama_show(s, remote, b)))
-        .route("/api/chat", post(move |s: State<Shared>, b: Bytes| ollama_chat(s, remote, b, false)))
-        .route("/api/generate", post(move |s: State<Shared>, b: Bytes| ollama_chat(s, remote, b, true)))
+        .route("/api/show", post(move |s, b: Bytes| async move { ollama_error(ollama_show(s, remote, b).await).await }))
+        .route(
+            "/api/chat",
+            post(move |s: State<Shared>, b: Bytes| async move { ollama_error(ollama_chat(s, remote, b, false).await).await }),
+        )
+        .route(
+            "/api/generate",
+            post(move |s: State<Shared>, b: Bytes| async move { ollama_error(ollama_chat(s, remote, b, true).await).await }),
+        )
+        .layer(DefaultBodyLimit::max(GATEWAY_BODY_LIMIT))
 }
 
 pub(crate) fn lan_router(mgr: Shared) -> Router {
@@ -64,6 +76,7 @@ pub(crate) fn lan_router(mgr: Shared) -> Router {
         // OpenCode uses the configured baseURL verbatim for chat, even though
         // its LiteLLM discovery adds /v1 to the same URL.
         .route("/opencode/chat/completions", post(variant_chat))
+        .layer(DefaultBodyLimit::max(GATEWAY_BODY_LIMIT))
         .route_layer(middleware::from_fn_with_state(mgr.clone(), lan_guard))
         .with_state(mgr)
 }
@@ -399,7 +412,12 @@ async fn variant_catalog(State(mgr): State<Shared>, listed: bool) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(catalog)).into_response()
 }
 
-async fn variant_chat(State(mgr): State<Shared>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
+async fn variant_chat(State(mgr): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    // Parse like /v1/chat/completions: no Content-Type requirement, OpenAI-style errors.
+    let mut body: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
+    };
     // Local model IDs are slugs without ':'. Turn the suffix into an
     // untrusted effort; chat_instance validates it under the load lock.
     if let Some((id, level)) = body["model"].as_str().and_then(|name| name.split_once(':')) {
@@ -669,6 +687,26 @@ pub(crate) fn engine_error(value: &Value) -> bool {
         || matches!(value["type"].as_str(), Some("error" | "response.failed"))
 }
 
+/// A shared device only sees a generic failure, except for a context overflow:
+/// clients such as OpenCode compact or trim the conversation when they can tell.
+/// Rebuild llama.cpp's error from fixed text and the two counts, never the engine body.
+fn remote_rejection(status: StatusCode, detail: Option<&Value>) -> Response {
+    let error = detail.map(|v| &v["error"]);
+    if status == StatusCode::BAD_REQUEST && error.is_some_and(|e| e["type"] == "exceed_context_size_error") {
+        let mut body = json!({"error":{
+            "message":"the request exceeds the available context size, try increasing it",
+            "type":"exceed_context_size_error", "code":"context_length_exceeded"
+        }});
+        for key in ["n_prompt_tokens", "n_ctx"] {
+            if let Some(n) = error.and_then(|e| e[key].as_u64()) {
+                body["error"][key] = json!(n);
+            }
+        }
+        return (status, Json(body)).into_response();
+    }
+    err(status, "inference request failed")
+}
+
 fn public_event(line: &[u8], output: &mut Vec<u8>) {
     let Some(data) = line.strip_prefix(b"data:") else {
         if line.starts_with(b"event:") || line.trim_ascii().is_empty() {
@@ -700,9 +738,10 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
             let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             t.set_status(status.as_u16());
             if remote && !status.is_success() {
+                let detail = up.json::<Value>().await.ok();
                 t.fail("upstream rejected inference request");
                 t.finish();
-                return err(status, "inference request failed");
+                return remote_rejection(status, detail.as_ref());
             }
             let ct = up
                 .headers()
@@ -852,7 +891,25 @@ async fn ollama_ps(State(mgr): State<Shared>, remote: bool) -> Response {
     Json(json!({"models": models})).into_response()
 }
 
-async fn ollama_show(State(mgr): State<Shared>, remote: bool, Json(v): Json<Value>) -> Response {
+// Ollama clients read `error` as a string, unlike the OpenAI-style object.
+async fn ollama_error(resp: Response) -> Response {
+    let status = resp.status();
+    if status.is_success() {
+        return resp;
+    }
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap_or_default();
+    let message = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or("request failed").to_lowercase());
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+async fn ollama_show(State(mgr): State<Shared>, remote: bool, body: Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
+    };
     let name = v["model"].as_str().or(v["name"].as_str()).unwrap_or_default();
     let model = if remote {
         let Some((_, model)) = sharing::approved(&mgr, name).await else {
@@ -1022,9 +1079,11 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     if !up.status().is_success() {
         let st = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let text = up.text().await.unwrap_or_default();
-        t.fail(monitor::error_text(serde_json::from_str(&text).ok().as_ref(), text.as_bytes()));
+        let detail = serde_json::from_str(&text).ok();
+        let message = monitor::error_text(detail.as_ref(), text.as_bytes());
+        t.fail(message.clone());
         t.finish();
-        return err(st, if remote { "inference request failed".to_string() } else { text });
+        return if remote { remote_rejection(st, detail.as_ref()) } else { err(st, message) };
     }
     let field = if generate { "response" } else { "message" };
     let wrap = move |text: &str| -> Value {
@@ -1096,8 +1155,11 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
             let part = match part {
                 Ok(p) => p,
                 Err(e) => {
+                    // Do not end a truncated answer with done:true.
                     t.fail(format!("engine stream broke: {e}"));
-                    break;
+                    t.finish();
+                    let _ = tx.send(send(json!({"error":"inference request failed"}))).await;
+                    return;
                 }
             };
             buf.extend_from_slice(&part);
@@ -2511,6 +2573,41 @@ mod tests {
         assert!(!text.contains("/private"));
         assert!(text.contains("inference request failed"));
         assert!(text.ends_with("\n\ndata: [DONE]\n"));
+    }
+
+    async fn body(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        (status, serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn remote_rejections_only_keep_a_rebuilt_context_overflow() {
+        let overflow = json!({"error":{"code":400,"type":"exceed_context_size_error","n_prompt_tokens":9000,"n_ctx":8192,
+            "message":"/private/model.gguf: the request exceeds the available context size"}});
+        let (status, v) = body(remote_rejection(StatusCode::BAD_REQUEST, Some(&overflow))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"]["code"], "context_length_exceeded");
+        assert_eq!(v["error"]["type"], "exceed_context_size_error");
+        assert_eq!((v["error"]["n_prompt_tokens"].as_u64(), v["error"]["n_ctx"].as_u64()), (Some(9000), Some(8192)));
+        assert!(!v.to_string().contains("/private"));
+        let other = json!({"error":{"type":"server_error","message":"/private/model.gguf failed"}});
+        for (status, detail) in
+            [(StatusCode::BAD_REQUEST, Some(&other)), (StatusCode::INTERNAL_SERVER_ERROR, Some(&overflow)), (StatusCode::BAD_REQUEST, None)]
+        {
+            let (code, v) = body(remote_rejection(status, detail)).await;
+            assert_eq!(code, status);
+            assert_eq!(v, json!({"error":{"message":"inference request failed","type":"lmm_error"}}));
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_errors_are_strings() {
+        let (status, v) = body(ollama_error(err(StatusCode::NOT_FOUND, "model 'x' not found")).await).await;
+        assert_eq!((status, v), (StatusCode::NOT_FOUND, json!({"error":"model 'x' not found"})));
+        let (status, v) = body(ollama_error(request_error(ModelBusy.into(), true)).await).await;
+        assert_eq!((status, v), (StatusCode::CONFLICT, json!({"error":"model is serving another request"})));
+        let ok = ollama_error(Json(json!({"done":true})).into_response()).await;
+        assert_eq!(body(ok).await, (StatusCode::OK, json!({"done":true})));
     }
 
     #[test]

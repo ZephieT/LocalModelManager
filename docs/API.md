@@ -7,14 +7,14 @@
 
 在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接，须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
 
-共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400，不可见的模型和未提供的接口返回 404。切换会打断在途请求时返回 409 和 `error.type = "model_busy"`。引擎启动或连接失败返回 503。
+共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400，不可见的模型和未提供的接口返回 404。切换会打断在途请求时返回 409 和 `error.type = "model_busy"`。引擎启动或连接失败返回 503。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
 
 本机 `GET /lmm/status` 返回 `legacy_bind` 迁移标志和 `config_issues` 列表。每项包含文件名 `name`、原因 `reason`（invalid 或 unreadable）及是否有可恢复的 `backup`。
 
 ## 客户端接口
 
 按请求里的 `model` 字段转给对应的引擎进程。模型 id 就是界面上显示的 id（仅本机可以用引擎报告的上游名字）。
-本机 `auto_load = true` 时，请求没加载的模型会先加载再回答。
+本机 `auto_load = true` 时，请求没加载的模型会先加载再回答。推理接口的请求体上限为 64 MiB，超过时返回 413。
 
 ### OpenAI 兼容
 
@@ -115,7 +115,7 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 | GET | `/api/version`、`/api/tags`、`/api/ps` |
 | POST | `/api/show`、`/api/chat`、`/api/generate` |
 
-支持流式（NDJSON）、`options` 里的常用采样参数、`images`、`tools`、`format`。不支持 `/api/pull`、`/api/create` 等管理模型文件的接口。
+支持流式（NDJSON）、`options` 里的常用采样参数、`images`、`tools`、`format`。不支持 `/api/pull`、`/api/create` 等管理模型文件的接口。出错时按 Ollama 的格式返回字符串 `{"error":"…"}`。流式回答中途断开时，最后一行是 `{"error":"inference request failed"}`，不会以 `done: true` 结束。
 
 `/api/tags` 返回可供缓存的元数据摘要。`/api/show` 返回相同的 `details`、有效的 `model_info.general.context_length` 和 `capabilities`。可调思考的模型包含 `thinking` 能力。默认值可确定时返回 `thinking.values` 和 `thinking.default`。[聊天](https://docs.ollama.com/api/chat)和[生成](https://docs.ollama.com/api/generate)均可传 `think` 选择布尔开关或模型支持的强度字符串。`null` 和省略该字段都会使用引擎默认值。引擎返回的思考内容分别放在 `message.thinking` 和 `thinking`。
 

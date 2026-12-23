@@ -4,6 +4,11 @@
 
 - 能识别用字典声明推理档位的聊天模板（例如 Muse Glimmer 1.5 的 `reasoning_effort_map`）。这类模型现在会在 `/v1/models` 中列出 low、medium、high、xhigh 等档位，OpenCode 同步也会写入对应的推理选项。之前已在 `opencode.json` 中手动添加推理选项、导致同步暂停的，请在「连接客户端」关闭自动同步再重新开启。
 
+- 推理接口的请求体上限从 2 MiB 提高到 64 MiB。之前带一张手机照片或很长的对话会直接返回 413。
+- 共享设备的请求超出上下文长度时，返回与 llama.cpp 相同的 `exceed_context_size_error`，客户端可以据此压缩对话。其他引擎错误仍只返回通用说明。
+- Ollama 接口的错误改为 Ollama 客户端能读懂的字符串格式。流式回答中途断开时返回错误，不再显示为正常结束。
+- `/variants/v1/chat/completions` 和 `/api/show` 不再要求 `Content-Type`，请求体格式错误时返回与其他接口一致的 JSON 错误。
+
 ## 1.1.0-rc.2（公开预发布）
 
 - 「连接客户端」区分未检测到本机安装、未找到数据库和配置冲突。Open WebUI 支持选择并记住本机数据库，能识别桌面版自定义数据目录。
