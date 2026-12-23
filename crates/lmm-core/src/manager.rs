@@ -312,6 +312,22 @@ pub struct Manager {
     strays: std::sync::RwLock<Vec<crate::orphans::Stray>>,
     /// Engines a previous run left behind that this run stopped at startup, and when.
     cleaned: std::sync::Mutex<(Vec<crate::orphans::RunningRecord>, u64)>,
+    /// Memory of engines started outside the model list (auto-tuning trials, engine tests).
+    reserved: Arc<AtomicU64>,
+}
+
+/// Memory an engine outside the model list holds against the budget until this drops.
+pub(crate) struct Reservation(Arc<AtomicU64>, u64);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::AcqRel);
+    }
+}
+
+/// Why an engine outside the model list wasn't started.
+pub(crate) fn unlisted_over_budget(required: u64) -> anyhow::Error {
+    anyhow!("needs about {:.1} GiB, more than the memory budget that loaded models leave", required as f64 / GIB)
 }
 
 impl Manager {
@@ -354,6 +370,7 @@ impl Manager {
             own_start: tokio::task::spawn_blocking(crate::orphans::own_start).await.unwrap_or(0),
             strays: Default::default(),
             cleaned: std::sync::Mutex::new((cleaned, now())),
+            reserved: Arc::default(),
         });
         m.rescan().await;
         m.scan_strays().await;
@@ -810,11 +827,11 @@ impl Manager {
         let max_loaded = self.config.read().await.max_loaded_models;
         let staying = self.others_by_lru(id).await;
         let excess = if max_loaded > 0 { (staying.len() + 1).saturating_sub(max_loaded) } else { 0 };
-        let others: u64 = staying.iter().skip(excess).map(|(_, m)| m).sum::<u64>() + self.stray_bytes();
+        let others: u64 = staying.iter().skip(excess).map(|(_, m)| m).sum::<u64>() + self.stray_bytes() + self.reserved_bytes();
         self.plan_with_budget(id, params, port, budget.saturating_sub(others)).await
     }
 
-    async fn plan_with_budget(
+    pub(crate) async fn plan_with_budget(
         &self,
         id: &str,
         params: &LoadParams,
@@ -899,7 +916,8 @@ impl Manager {
         let taken: Vec<u16> = self.instances.read().await.values().filter_map(|i| i.port).collect();
         let port = process::free_port(cfg.backend_port_start, &taken)?;
         let budget = self.admission_budget().await;
-        let mut used = staying.iter().map(|(_, m)| m).sum::<u64>().saturating_add(self.stray_bytes());
+        // Tuning trials and engine tests can't be unloaded to make room, so they always count.
+        let mut used = staying.iter().map(|(_, m)| m).sum::<u64>().saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
         let plan_budget = if opts.force { self.memory_budget().await } else { budget };
         let (mut spec, mut est, mut api) = self.plan_with_budget(id, &params, port, plan_budget.saturating_sub(used)).await?;
         let mut warnings = Vec::new();
@@ -1196,6 +1214,25 @@ impl Manager {
         .await;
     }
 
+    /// Memory of tuning trials and engine tests that are running.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved.load(Ordering::Acquire)
+    }
+
+    /// Budget still free for an engine started outside the model list, and the whole
+    /// admission budget. Call with `load_lock` held, plan and spawn under it, and keep
+    /// the `reserve` guard until the engine has stopped, so loads and other trials see it.
+    pub(crate) async fn unlisted_budget(&self) -> (u64, u64) {
+        let budget = self.admission_budget().await;
+        let used = self.memory_in_use().await.saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
+        (budget.saturating_sub(used), budget)
+    }
+
+    pub(crate) fn reserve(&self, bytes: u64) -> Reservation {
+        self.reserved.fetch_add(bytes, Ordering::AcqRel);
+        Reservation(self.reserved.clone(), bytes)
+    }
+
     /// Memory held by engines nobody manages.
     pub fn stray_bytes(&self) -> u64 {
         self.strays.read().unwrap().iter().map(|s| s.memory_bytes).sum()
@@ -1400,5 +1437,99 @@ impl Manager {
             ModelFormat::Mlx => "mlx",
             ModelFormat::Remote => "remote",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB_BYTES: u64 = 1 << 30;
+
+    fn test_manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
+        let llama = engine::BUILTIN.iter().find(|(n, _)| *n == "llamacpp.toml").unwrap().1;
+        let eng = InstalledEngine {
+            manifest: toml::from_str(llama).unwrap(),
+            path: dir.join("llama-server"),
+            prefix_args: vec![],
+            runtime_dir: None,
+            model_dirs: vec![],
+            version: None,
+            manifest_source: "builtin".into(),
+            help_text: String::new(),
+        };
+        let entry = CatalogEntry {
+            id: "big".into(),
+            display_name: "Big".into(),
+            format: ModelFormat::Gguf,
+            path: Some(dir.join("big.gguf")),
+            shard_count: 1,
+            size_bytes: 10 * GIB_BYTES,
+            source: "folder".into(),
+            repo: None,
+            model_ref: None,
+            gguf: None,
+            quant: None,
+            is_draft: false,
+            mmproj: None,
+            draft_candidates: vec![],
+            engines: vec!["llamacpp".into()],
+            preferred_engine: None,
+        };
+        let mut hardware = detect::detect_hardware();
+        hardware.total_memory_bytes = total;
+        hardware.unified_memory = false;
+        Arc::new(Manager {
+            settings_lock: Mutex::new(()),
+            sharing: Mutex::new(Sharing::read(dir)),
+            config_dir: dir.to_path_buf(),
+            config: RwLock::new(AppConfig::default()),
+            hardware,
+            engines: RwLock::new(vec![eng]),
+            engine_status: RwLock::new(vec![]),
+            discovered: RwLock::new(vec![]),
+            catalog: RwLock::new(vec![entry]),
+            folders: RwLock::new(vec![]),
+            running_found: RwLock::new(vec![]),
+            remotes: RwLock::new(HashMap::new()),
+            profiles: RwLock::new(Profiles::default()),
+            instances: RwLock::new(HashMap::new()),
+            jobs: RwLock::new(HashMap::new()),
+            load_lock: Mutex::new(()),
+            client_lock: Mutex::new(()),
+            clients_changed: tokio::sync::Notify::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            job_seq: AtomicU64::new(1),
+            own_start: 0,
+            strays: Default::default(),
+            cleaned: std::sync::Mutex::new((vec![], 0)),
+            reserved: Arc::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn tuning_and_engine_tests_hold_their_memory_until_they_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        // 32 GiB with the default 85% budget: 27.2 GiB. The model needs about 10.8 GiB.
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        let (free, budget) = mgr.unlisted_budget().await;
+        assert_eq!(free, budget);
+
+        let trial = mgr.reserve(20 * GIB_BYTES);
+        assert_eq!(mgr.unlisted_budget().await.0, budget - 20 * GIB_BYTES);
+        // A load can't take the room a trial uses; a trial isn't unloaded to make room.
+        let err = mgr.load("big", None, LoadOptions { make_room: true, ..Default::default() }).await.err().unwrap();
+        let short = err.downcast_ref::<NotEnoughMemory>().expect("not enough memory");
+        assert_eq!(short.in_use_bytes, 20 * GIB_BYTES);
+        assert!(short.would_unload.is_empty());
+        // The preview leaves the same room.
+        let (spec, _, _) = mgr.plan_launch("big", &LoadParams::default(), 1).await.unwrap();
+        assert!(spec.required_bytes() > budget - 20 * GIB_BYTES);
+
+        drop(trial);
+        assert_eq!(mgr.reserved_bytes(), 0);
+        // With the trial gone the load passes the memory check and stops at the missing program.
+        let err = mgr.load("big", None, LoadOptions::default()).await.err().unwrap();
+        assert!(err.to_string().contains("engine executable is missing"), "{err}");
     }
 }
