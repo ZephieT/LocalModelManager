@@ -38,6 +38,26 @@ fn quit(app: &tauri::AppHandle) {
     });
 }
 
+/// On macOS the Dock's Quit and the app menu's Quit (Cmd+Q) end the app through
+/// `applicationWillTerminate`, which arrives as `RunEvent::Exit` with no `ExitRequested`
+/// before it, and the process ends as soon as this returns. Stop the models here first.
+/// After a quit from the tray the receiver is already taken, so this does nothing.
+fn stop_models_before_exit(app: &tauri::AppHandle) {
+    let Some(s) = app.try_state::<Shutdown>() else {
+        return;
+    };
+    // A tray quit in progress holds the lock while it waits; its own timeout covers the models.
+    let Some(rx) = s.done.try_lock().ok().and_then(|mut done| done.take()) else {
+        return;
+    };
+    tracing::info!("app is terminating; stopping models first");
+    s.signal.notify_one();
+    // Shorter than the tray quit's wait, because nothing is drawn while the main thread waits
+    // here. An engine still running afterwards is stopped by its watcher.
+    // The timeout is created inside the runtime: building it on this thread would panic.
+    let _ = tauri::async_runtime::block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(20), rx).await });
+}
+
 /// The log goes to the terminal and to `logs/app.log` in the config folder, so that
 /// when the app ends unexpectedly the reason can be read afterwards. The previous
 /// file is kept as `app.log.1` once it passes 5 MB.
@@ -196,12 +216,15 @@ pub fn run() {
             show_main(handle);
         }
         if let RunEvent::ExitRequested { api, code, .. } = &event {
-            // Cmd+Q or the OS asking us to quit: stop models first.
+            // The OS asking us to quit through the event loop: stop models first.
             if code.is_none() {
                 tracing::info!("quit requested; stopping models");
                 api.prevent_exit();
                 quit(handle);
             }
+        }
+        if let RunEvent::Exit = event {
+            stop_models_before_exit(handle);
         }
     });
 }
