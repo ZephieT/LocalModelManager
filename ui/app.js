@@ -990,9 +990,15 @@ async function runJob(path, body) {
       if (j.status !== "running") {
         const apply = $("#apply");
         if (apply) apply.addEventListener("click", async () => {
-          detail.profile.load = { ...detail.profile.load, ...j.result.best };
-          await api(`/lmm/models/${encodeURIComponent(current)}/profile`, { method: "PUT", body: detail.profile });
-          toast("已采用，下次加载时生效");
+          apply.disabled = true;
+          try {
+            const profile = { ...detail.profile, load: { ...detail.profile.load, ...j.result.best } };
+            detail.profile = await api(`/lmm/models/${encodeURIComponent(current)}/profile`, { method: "PUT", body: profile });
+            toast("已采用，下次加载时生效");
+          } catch (e) {
+            toast(e.message, 5000);
+            apply.disabled = false;
+          }
         });
         break;
       }
@@ -1017,18 +1023,22 @@ function jobHtml(j) {
   return `<div class="glass-inset logs" style="min-height:120px">${lines || "开始…"}</div>${res}`;
 }
 
+let logsRun = 0;
 async function renderLogs() {
   $("#d-body").innerHTML = `<div class="glass-inset logs" id="logbox">…</div>`;
+  // Only the newest logs tab polls; an older loop stops at its next turn.
+  const run = ++logsRun;
+  const id = current;
   const pull = async () => {
-    if (tab !== "logs" || !current) return;
+    if (run !== logsRun || tab !== "logs" || current !== id) return;
     try {
-      const r = await api(`/lmm/models/${encodeURIComponent(current)}/logs`);
+      const r = await api(`/lmm/models/${encodeURIComponent(id)}/logs`);
       const box = $("#logbox");
-      if (!box) return;
+      if (!box || run !== logsRun) return;
       const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
       box.textContent = logText(r.lines.join("\n")) || "暂无输出";
       if (stick) box.scrollTop = box.scrollHeight;
-    } catch (e) { const box = $("#logbox"); if (box) box.textContent = "模型未加载"; return; }
+    } catch { const box = $("#logbox"); if (box && run === logsRun) box.textContent = "模型未加载"; return; }
     setTimeout(pull, 1500);
   };
   pull();
@@ -1176,24 +1186,29 @@ function statTile(label, value, unit, sub, spark = "") {
 let mon = { id: null, logNext: 0, timer: null };
 function renderMonitor() {
   $("#drawer-panel").classList.add("wide");
+  // Opening the tab again replaces the previous poll instead of running a second one beside it,
+  // which would fetch the same log lines twice.
+  clearTimeout(mon.timer);
   mon = { id: current, logNext: 0, timer: null, logs: [] };
   $("#d-body").innerHTML = `<div id="mon"><div class="mon-wait muted">正在读取…</div></div>`;
-  pollMonitor();
+  pollMonitor(mon);
 }
 
-async function pollMonitor() {
-  if (tab !== "monitor" || current !== mon.id || $("#drawer").classList.contains("hidden")) return;
+async function pollMonitor(run) {
+  const live = () => run === mon && tab === "monitor" && current === run.id && !$("#drawer").classList.contains("hidden");
+  if (!live()) return;
   let d = null;
   try {
-    d = await api(`/lmm/models/${encodeURIComponent(mon.id)}/monitor?logs_since=${mon.logNext}`);
+    d = await api(`/lmm/models/${encodeURIComponent(run.id)}/monitor?logs_since=${run.logNext}`);
   } catch (e) {
-    if (tab === "monitor" && current === mon.id) monitorEmpty(e);
-    mon.timer = setTimeout(pollMonitor, 2000);
+    if (!live()) return;
+    monitorEmpty(e);
+    run.timer = setTimeout(pollMonitor, 2000, run);
     return;
   }
-  if (tab !== "monitor" || current !== mon.id) return;
+  if (!live()) return;
   drawMonitor(d);
-  mon.timer = setTimeout(pollMonitor, 1000);
+  run.timer = setTimeout(pollMonitor, 1000, run);
 }
 
 function monitorEmpty(e) {
@@ -2584,6 +2599,14 @@ async function wzRemoteSaveNow() {
 }
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && wz && $("#ask").classList.contains("hidden") && wz.test?.status !== "running") closeWizard(); });
+
+// The native window opens no new windows, so a release page goes to the default browser.
+$("#update-release").onclick = (event) => {
+  const openUrl = window.__TAURI__?.opener?.openUrl;
+  if (!openUrl || !event.currentTarget.href) return;
+  event.preventDefault();
+  openUrl(event.currentTarget.href).catch(() => toast("无法打开浏览器，请到 GitHub 的 Releases 页面查看新版本。", 6000));
+};
 
 $("#check-update").onclick = async (event) => {
   const button = event.currentTarget;
