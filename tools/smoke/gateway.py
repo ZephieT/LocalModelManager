@@ -311,6 +311,8 @@ def exercise(base, lan, pair=None):
             raise AssertionError("stream ended without [DONE]")
         assert parts == 70
 
+    check_client_errors(base, client, key, lan)
+
     configured = next(f for f in call(base, "/lmm/model-dirs")["folders"] if f["source"] == "folder")
     active = call(base, "/lmm/model-dirs", {"action": "pause", "path": configured["path"]}, expected=409)
     assert active["error"]["code"] == "in_use"
@@ -354,6 +356,32 @@ def exercise(base, lan, pair=None):
         call(client, "/v1/models", key=key, expected=401)
         call(client + "/opencode", CHAT, chat(A + ":high"), key=key, expected=401)
         call(base, "/lmm/sharing", {"enabled": False}, method="PUT")
+
+
+def check_client_errors(base, client, key, lan):
+    # Conversations with photos exceed axum's 2 MiB default body limit.
+    big = {**chat(A), "messages": [{"role": "user", "content": "x" * (3 << 20)}]}
+    assert call(client, CHAT, big, key=key)["choices"]
+    if lan:
+        assert call(client + "/variants", CHAT, {**big, "model": A + ":high"}, key=key)["choices"]
+    overflow = call(client, CHAT, {**chat(A), "messages": [{"role": "user", "content": "overflow"}]}, key=key, expected=400)
+    assert overflow["error"]["type"] == "exceed_context_size_error" and overflow["error"]["n_ctx"] == 4096
+    if lan:
+        assert overflow["error"]["code"] == "context_length_exceeded" and "models" not in json.dumps(overflow)
+        native = call(client + "/opencode", CHAT, {**chat(A + ":high"), "messages": [{"role": "user", "content": "overflow"}]}, key=key, expected=400)
+        assert native == overflow
+    ollama = {"model": A, "messages": [{"role": "user", "content": "overflow"}], "stream": False}
+    assert isinstance(call(client, "/api/chat", ollama, key=key, expected=400)["error"], str)
+    # Ollama clients read error as a string, also when a stream breaks.
+    assert call(client, "/api/show", {"model": "missing-model"}, key=key, expected=404) in (
+        {"error": "model 'missing-model' not found"},
+        {"error": "model not available"},
+    )
+    with call(client, "/api/chat", {**ollama, "stream": True, "messages": [{"role": "user", "content": "break"}]}, key=key, stream=True) as r:
+        lines = [json.loads(line) for line in r if line.strip()]
+    assert lines[-1] == {"error": "inference request failed"} and not any(row.get("done") for row in lines), lines
+    if not lan:
+        assert call(base, "/api/chat", {**ollama, "model": "missing-model"}, expected=404) == {"error": "model not available"}
 
 
 def device_page(peer):
