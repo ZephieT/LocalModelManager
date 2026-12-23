@@ -1,5 +1,9 @@
 # 更新记录
 
+## 未发布
+
+- Anthropic 接口（`/v1/messages`）的推理设置现在会生效。`thinking` 的开关和 `output_config.effort` 的档位按模型的聊天模板换成和 OpenAI 接口相同的参数。之前这两个字段原样交给引擎，llama.cpp 会忽略“关闭思考”，部分档位也不起作用。共享设备的请求带 `output_config` 时不再被拒绝。
+
 ## 1.1.0（2026-12-23）
 
 1.1 的正式版，包含 1.1.0-alpha.4 和 1.1.0-rc.2 的全部内容。Apple Silicon Mac 版转为稳定版，Windows x64 安装包和独立程序仍是预发布版。安装包仍为 ad-hoc 签名，第一次打开的方法见[安装与升级](README.md#安装与升级)。

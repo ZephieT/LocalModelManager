@@ -22,7 +22,11 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/v1/messages":
-            return self.j(200, {"type":"message","model":body["model"],"content":[{"type":"text","text":"anthropic ok"}]})
+            # Echo what reached the engine, so the gateway test can check the reasoning mapping.
+            seen = {k: body[k] for k in ("chat_template_kwargs", "output_config", "thinking", "reasoning_effort") if k in body}
+            blocks = [b for m in body.get("messages", []) if isinstance(m.get("content"), list) for b in m["content"]]
+            seen["images"] = sum(1 for b in blocks if b.get("type") == "image")
+            return self.j(200, {"type":"message","model":body["model"],"content":[{"type":"text","text":"anthropic ok"}],"seen":seen})
         if self.path == "/v1/chat/completions":
             last = str((body.get("messages") or [{}])[-1].get("content"))
             if last == "overflow":
