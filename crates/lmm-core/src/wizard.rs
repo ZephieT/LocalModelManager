@@ -257,18 +257,31 @@ pub async fn test_engine(
         bail!("{} runs {:?} models, {} is {:?}", eng.manifest.name, eng.manifest.formats, model_id, entry.format);
     }
     r.model_id = Some(model_id.clone());
-    let taken: Vec<u16> = {
-        let mut t: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
-        t.push(mgr.config.read().await.gateway_port);
-        t
+    // Same admission as a load, under the same lock: the test runs beside what is
+    // loaded, so it gets only the budget those models leave, and loads see it too.
+    let (spec, proc_, _reserved) = {
+        let _guard = mgr.load_lock.lock().await;
+        let taken: Vec<u16> = {
+            let mut t: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
+            t.push(mgr.config.read().await.gateway_port);
+            t
+        };
+        let start = mgr.config.read().await.backend_port_start.saturating_add(400);
+        let port = process::free_port(start, &taken)?;
+        let (free, _) = mgr.unlisted_budget().await;
+        let mem = engine::MemInfo { total_bytes: mgr.hardware.total_memory_bytes, free_budget_bytes: free };
+        let spec = engine::build_launch(&eng, &entry, &LoadParams::default(), None, port, mem)?;
+        r.command_line = Some(spec.command_line());
+        let required = spec.required_bytes();
+        if required > free {
+            return Err(crate::manager::unlisted_over_budget(required));
+        }
+        p(format!("starting: {}", spec.command_line())).await;
+        let proc_ = process::spawn(&spec)?;
+        let reserved = mgr.reserve(spec.memory_limit.unwrap_or(spec.uncapped_bytes));
+        (spec, proc_, reserved)
     };
-    let start = mgr.config.read().await.backend_port_start.saturating_add(400);
-    let port = process::free_port(start, &taken)?;
-    let mem = engine::MemInfo { total_bytes: mgr.hardware.total_memory_bytes, free_budget_bytes: mgr.memory_budget().await };
-    let spec = engine::build_launch(&eng, &entry, &LoadParams::default(), None, port, mem)?;
-    r.command_line = Some(spec.command_line());
-    p(format!("starting: {}", spec.command_line())).await;
-    let proc_ = process::spawn(&spec)?;
+    let port = spec.port;
     let started = Instant::now();
     let timeout = Duration::from_secs(mgr.config.read().await.load_timeout_secs.min(600));
     let outcome = async {

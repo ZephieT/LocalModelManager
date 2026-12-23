@@ -1,11 +1,12 @@
 //! Spawning, health-checking and stopping engine processes.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -48,6 +49,26 @@ pub struct ProcHandle {
     pub pid: Option<u32>,
     pub child: Mutex<Option<Child>>,
     pub logs: LogBuffer,
+    /// Set once what was left of the engine's process group after it ended has been stopped.
+    group_done: AtomicBool,
+}
+
+/// Copies an engine's output into the log, one line at a time. Bytes that aren't
+/// UTF-8 are replaced instead of ending the copy: a reader that stopped would close
+/// the pipe, and the engine's next write would fail or kill it.
+async fn copy_lines(out: impl AsyncBufRead + Unpin, logs: LogBuffer) {
+    let mut out = out;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match out.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                logs.push(line.trim_end_matches(['\n', '\r']).to_string());
+            }
+        }
+    }
 }
 
 pub fn spawn(spec: &LaunchSpec) -> Result<Arc<ProcHandle>> {
@@ -73,24 +94,12 @@ pub fn spawn(spec: &LaunchSpec) -> Result<Arc<ProcHandle>> {
     let logs = LogBuffer::default();
     logs.push(format!("$ {}", spec.command_line()));
     if let Some(out) = child.stdout.take() {
-        let l = logs.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                l.push(line);
-            }
-        });
+        tokio::spawn(copy_lines(BufReader::new(out), logs.clone()));
     }
     if let Some(err) = child.stderr.take() {
-        let l = logs.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                l.push(line);
-            }
-        });
+        tokio::spawn(copy_lines(BufReader::new(err), logs.clone()));
     }
-    Ok(Arc::new(ProcHandle { pid: child.id(), child: Mutex::new(Some(child)), logs }))
+    Ok(Arc::new(ProcHandle { pid: child.id(), child: Mutex::new(Some(child)), logs, group_done: AtomicBool::new(false) }))
 }
 
 impl ProcHandle {
@@ -100,9 +109,26 @@ impl ProcHandle {
         match guard.as_mut() {
             None => Some("stopped".into()),
             Some(c) => match c.try_wait() {
-                Ok(Some(st)) => Some(st.to_string()),
+                Ok(Some(st)) => {
+                    self.stop_leftovers();
+                    Some(st.to_string())
+                }
                 _ => None,
             },
+        }
+    }
+
+    /// The engine ended by itself: stop helper processes it left in its group, once,
+    /// right after it was collected (later the number could belong to someone else).
+    fn stop_leftovers(&self) {
+        if self.group_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
         }
     }
 
@@ -110,6 +136,12 @@ impl ProcHandle {
     pub async fn stop(&self, grace: Duration) {
         let mut guard = self.child.lock().await;
         let Some(child) = guard.as_mut() else { return };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            // Already ended; signalling its old number now could reach another process.
+            self.stop_leftovers();
+            *guard = None;
+            return;
+        }
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             unsafe {
@@ -129,18 +161,48 @@ impl ProcHandle {
             }
             let _ = child.kill().await;
         }
+        // The engine can exit on Ctrl+C before helpers it started (a launcher's server
+        // process). They share its process group, which keeps its number while any of
+        // them runs, so give them a moment and then stop what is left.
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let start = Instant::now();
+            while unsafe { libc::kill(-(pid as i32), 0) } == 0 {
+                if start.elapsed() >= LEFTOVER_GRACE {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        self.group_done.store(true, Ordering::Release);
         *guard = None;
     }
 }
 
-/// Waits until `GET health_path` returns 200, the process exits, or the timeout passes.
+/// How long helpers may outlive a stopped engine before they are killed.
+#[cfg(unix)]
+const LEFTOVER_GRACE: Duration = Duration::from_secs(3);
+
+/// Waits until `GET health_path` returns 200, the process exits, it logs one of the
+/// manifest's fatal errors, or the timeout passes.
 pub async fn wait_ready(http: &reqwest::Client, spec: &LaunchSpec, proc_: &ProcHandle, timeout: Duration) -> Result<()> {
     let url = format!("http://127.0.0.1:{}{}", spec.port, spec.health_path);
     let start = Instant::now();
+    let mut seen = 0;
     loop {
         if let Some(status) = proc_.exited().await {
             let tail = proc_.logs.tail(15).join("\n");
             bail!("engine exited ({status}) before it was ready:\n{tail}");
+        }
+        // An engine that stays up after a fatal error would otherwise hold the load
+        // until the timeout (ten minutes by default).
+        let (fatal, next) = find_fatal(&proc_.logs, &spec.fatal_logs, seen);
+        seen = next;
+        if let Some(line) = fatal {
+            bail!("engine reported an error: {line}");
         }
         if let Ok(r) = http.get(&url).timeout(Duration::from_secs(3)).send().await {
             if r.status().is_success() {
@@ -195,6 +257,85 @@ pub fn free_port(start: u16, taken: &[u16]) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn shell(script: &str, fatal: &[&str]) -> LaunchSpec {
+        LaunchSpec {
+            shared_model: None,
+            engine_id: "test".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            port: free_port(19500, &[]).unwrap(),
+            health_path: "/health".into(),
+            context: None,
+            context_source: "engine",
+            memory_limit: None,
+            uncapped_bytes: 0,
+            kv_bytes: None,
+            projector_bytes: 0,
+            fatal_logs: fatal.iter().map(|s| s.to_string()).collect(),
+            mapped_files: vec![],
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_log(logs: &LogBuffer, text: &str) -> bool {
+        for _ in 0..100 {
+            // The first line is the command itself, which quotes the script.
+            if logs.tail(LOG_LINES).iter().skip(1).any(|l| l.starts_with(text)) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_that_is_not_utf8_keeps_the_log_going() {
+        let p = spawn(&shell("printf 'bad \\377\\376 bytes\\n'; echo after; sleep 5", &[])).unwrap();
+        assert!(wait_for_log(&p.logs, "after").await, "{:?}", p.logs.tail(10));
+        assert!(p.logs.tail(10).iter().any(|l| l.starts_with("bad ") && l.ends_with(" bytes")));
+        p.stop(Duration::from_secs(2)).await;
+    }
+
+    /// A launcher that exits on Ctrl+C before the server it started (which ignores it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_also_stops_helpers_left_in_the_group() {
+        let p = spawn(&shell("trap 'exit 0' INT; sleep 60 & echo helper=$!; wait", &[])).unwrap();
+        assert!(wait_for_log(&p.logs, "helper=").await);
+        let line = p.logs.tail(10).into_iter().find(|l| l.starts_with("helper=")).unwrap();
+        let helper: i32 = line["helper=".len()..].trim().parse().unwrap();
+        // Still running (not a zombie) before the stop.
+        let state =
+            |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.split(' ').nth(2).map(str::to_string));
+        if cfg!(target_os = "linux") {
+            assert_ne!(state(helper).as_deref(), Some("Z"));
+        }
+        p.stop(Duration::from_secs(5)).await;
+        // A killed process takes a moment to end; an orphan may stay a zombie here.
+        let gone = || unsafe { libc::kill(helper, 0) } != 0 || (cfg!(target_os = "linux") && state(helper).as_deref() == Some("Z"));
+        let mut tries = 0;
+        while !gone() && tries < 40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tries += 1;
+        }
+        assert!(gone(), "helper {helper} still runs: {:?}", state(helper));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fatal_log_line_ends_the_wait_before_the_timeout() {
+        let spec = shell("echo 'Error: not enough free memory to start the model'; sleep 60", &["not enough free memory to start"]);
+        let p = spawn(&spec).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let started = Instant::now();
+        let err = wait_ready(&http, &spec, &p, Duration::from_secs(30)).await.unwrap_err();
+        assert!(err.to_string().contains("engine reported an error"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        p.stop(Duration::from_secs(2)).await;
+    }
 
     #[test]
     fn fatal_lines_are_found_once() {
