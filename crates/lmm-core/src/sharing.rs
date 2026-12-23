@@ -392,9 +392,7 @@ impl Sharing {
             if self.prefs.models.get(id) == Some(model) {
                 models.push(id);
             }
-            let cap = info.context.map(|size| crate::opencode::input_window(size, 0, &Value::Null).0);
-            capabilities
-                .insert(id, json!({"name":info.name,"context":info.context,"efforts":info.efforts(),"cap":cap,"vision":info.vision}));
+            capabilities.insert(id, json!({"name":info.name,"context":info.context,"efforts":info.efforts(),"vision":info.vision}));
         }
         let urls: Vec<_> = self.listeners.keys().map(|ip| format!("http://{ip}:{port}")).collect();
         let devices: Vec<_> = self
@@ -512,10 +510,6 @@ pub(crate) async fn approved(mgr: &Manager, id: &str) -> Option<(SharedModel, Cl
         }
     });
     Some(result)
-}
-
-pub(crate) async fn approved_local(mgr: &Manager, id: &str) -> Option<(SharedModel, ClientModel)> {
-    checked_candidate(mgr, id, None).await
 }
 
 async fn checked_candidate(mgr: &Manager, id: &str, principal: Option<&Principal>) -> Option<(SharedModel, ClientModel)> {

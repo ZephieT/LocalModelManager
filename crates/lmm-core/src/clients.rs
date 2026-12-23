@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 use crate::{config, detect::CatalogEntry, manager::Instance, open_webui, opencode, reasoning::Reasoning, Manager};
 
+// Per-model compaction thresholds that older versions wrote to Open WebUI.
+// Kept only so the values this app wrote can be handed back to Open WebUI.
 pub type Thresholds = BTreeMap<String, u64>;
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -66,7 +68,6 @@ pub struct ClientModel {
     pub vision: Option<bool>,
     pub explicit_variants: bool,
     pub reasoning: Option<Reasoning>,
-    pub remote_threshold: Option<u64>,
 }
 
 impl ClientModel {
@@ -80,7 +81,7 @@ impl ClientModel {
             entry.gguf.as_ref().filter(|_| explicit_variants).and_then(|info| info.reasoning.clone()).map(|r| r.with_default(args));
         let vision =
             matches!(engine, "llamacpp" | "splash").then(|| args.iter().any(|arg| arg == "--mmproj" || arg.starts_with("--mmproj=")));
-        Self { name: entry.display_name.clone(), context, vision, explicit_variants, reasoning, remote_threshold: None }
+        Self { name: entry.display_name.clone(), context, vision, explicit_variants, reasoning }
     }
 
     pub fn remote(row: &Value) -> Option<Self> {
@@ -98,10 +99,9 @@ impl ClientModel {
             .unwrap_or(id)
             .to_owned();
         let context = row["max_input_tokens"].as_u64().filter(|n| (1..=u32::MAX as u64).contains(n));
-        let remote_threshold = row["lmm"]["threshold"].as_u64().filter(|&target| context.is_some_and(|n| target > 0 && target < n));
         let reasoning = Reasoning::from_remote(&row["lmm"]["reasoning"]);
         let vision = row["supports_vision"].as_bool();
-        Some(Self { name, context, vision, explicit_variants: true, reasoning, remote_threshold })
+        Some(Self { name, context, vision, explicit_variants: true, reasoning })
     }
 
     pub fn running(instance: &Instance) -> Option<Self> {
@@ -148,14 +148,6 @@ pub async fn select_database(mgr: &Manager, path: Option<PathBuf>) -> Result<()>
     mgr.reload_config().await
 }
 
-pub fn load_thresholds(mgr: &Manager) -> Result<Thresholds> {
-    let file = mgr.config_dir.join("compaction.json");
-    if !file.try_exists()? {
-        return Ok(Thresholds::new());
-    }
-    Ok(serde_json::from_slice(&std::fs::read(file)?)?)
-}
-
 async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Result<Value> {
     if action.writes_client() && !config::issues(&mgr.config_dir).is_empty() {
         anyhow::bail!("repair the local configuration before changing client settings");
@@ -175,10 +167,6 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
     }
 
     let save = action.writes_client();
-    let thresholds = match load_thresholds(mgr) {
-        Err(_) if action == Action::Disable => Thresholds::new(),
-        result => result?,
-    };
     let cfg = mgr.config.read().await.clone();
     let url = cfg.local_openai_url();
     let mut models = BTreeMap::new();
@@ -190,22 +178,19 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
     }
     let mut applied = WebSettings::default();
     let probe = match client {
-        Client::OpenCode => opencode::configure(models, &cfg, &action, previous.as_ref(), &thresholds),
+        Client::OpenCode => opencode::configure(models, &cfg, &action, previous.as_ref()),
         Client::OpenWebUi => {
             let old = previous.as_ref().map(|link| (link.path.clone(), link.url.clone()));
             let mut last = previous.as_ref().map(|link| link.web.clone()).unwrap_or_default();
-            // Hidden models retain their last successful write until they reappear.
-            last.thresholds.retain(|id, _| thresholds.contains_key(id) || models.get(id).is_none_or(|m| m.remote_threshold.is_some()));
-            let unchanged = models.iter().all(|(id, model)| {
-                let target = thresholds.get(id).copied().or(model.remote_threshold);
-                last.thresholds.get(id).copied() == target && last.reasoning.get(id) == model.reasoning.as_ref()
-            });
+            // A threshold an older version wrote is released once its model is visible again.
+            let unchanged =
+                models.iter().all(|(id, model)| !last.thresholds.contains_key(id) && last.reasoning.get(id) == model.reasoning.as_ref());
             if action == Action::Refresh && unchanged && previous.as_ref().is_some_and(|link| link.url == url && link.web == last) {
                 return Ok(Value::Null);
             }
             let action = action.clone();
             let (result, settings) = tokio::task::spawn_blocking(move || {
-                let result = open_webui::configure(&cfg, action, old, &models, &thresholds, &mut last);
+                let result = open_webui::configure(&cfg, action, old, &models, &mut last);
                 (result, last)
             })
             .await?;
@@ -238,50 +223,6 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
         data["database_selected"] = json!(config::load_settings(&mgr.config_dir).is_ok_and(|s| s.open_webui_db.is_some()));
     }
     Ok(data)
-}
-
-/// Validate the complete edit before persisting it. A failed client write
-/// leaves the saved intent available for retry without changing engine settings.
-pub async fn update_thresholds(mgr: &Manager, edits: BTreeMap<String, Option<u64>>) -> Result<Value> {
-    let _guard = mgr.client_lock.lock().await;
-    anyhow::ensure!(config::issues(&mgr.config_dir).is_empty(), "repair the local configuration before changing client settings");
-    let mut values = load_thresholds(mgr)?;
-    let code = configure_locked(mgr, Client::OpenCode, Action::Preview).await?;
-    let web = configure_locked(mgr, Client::OpenWebUi, Action::Preview).await?;
-    let models = &code["config"]["providers"]["lmm"]["models"];
-    for (id, target) in edits {
-        let Some(n) = target else {
-            values.remove(&id);
-            continue;
-        };
-        let shared = crate::sharing::approved_local(mgr, &id).await;
-        let local = models.get(&id);
-        let context = local.and_then(|m| m["limit"]["context"].as_u64()).or_else(|| shared.as_ref()?.1.context).unwrap_or_default();
-        anyhow::ensure!(n > 0 && n < context, "threshold must be positive and below the model context");
-        if shared.is_some() {
-            anyhow::ensure!(opencode::input_window(context, n, &Value::Null).1.is_some(), "threshold exceeds remote OpenCode input budget");
-        }
-        if local.is_some() && code["auto_sync"] == true {
-            anyhow::ensure!(code["caps"][&id].as_u64().is_some_and(|cap| n <= cap), "threshold exceeds OpenCode input budget");
-        }
-        if local.is_some() && web["auto_sync"] == true && web["cap"].as_u64().is_some_and(|cap| n > cap) {
-            anyhow::bail!("threshold exceeds Open WebUI cap");
-        }
-        values.insert(id, n);
-    }
-    config::save_json(&mgr.config_dir.join("compaction.json"), &values)?;
-    let mut result = json!({"thresholds":values});
-    for (client, name, preview) in [(Client::OpenCode, "opencode", code), (Client::OpenWebUi, "open-webui", web)] {
-        if preview["auto_sync"] != true {
-            result[name] = json!("off");
-            continue;
-        }
-        result[name] = match configure_locked(mgr, client, Action::Apply { target: None, enable: false }).await {
-            Ok(data) => data["state"].clone(),
-            Err(_) => json!("unavailable"),
-        };
-    }
-    Ok(result)
 }
 
 /// Rescan (including startup), profile edits and model transitions signal this

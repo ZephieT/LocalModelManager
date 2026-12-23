@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Map, Value};
 
 use crate::{
-    clients::{Action, ClientModel, Thresholds, WebSettings},
+    clients::{Action, ClientModel, WebSettings},
     config::AppConfig,
     reasoning::Reasoning,
 };
@@ -89,7 +89,6 @@ pub fn configure(
     action: Action,
     previous: Option<(PathBuf, String)>,
     models: &BTreeMap<String, ClientModel>,
-    desired: &Thresholds,
     last: &mut WebSettings,
 ) -> Result<Value> {
     let Discovery { paths, installed } = databases(cfg);
@@ -116,7 +115,7 @@ pub fn configure(
         let tx = db.transaction()?;
         let mut state = sync_address(&tx, &url, key, save, previous.as_ref().map(|(_, url)| url.as_str()))?;
         if state == "current" {
-            state = sync_models(&tx, &url, save, models, desired, last, &mut result)?;
+            state = sync_models(&tx, &url, save, models, last)?;
         }
         if save && state == "current" {
             tx.commit()?;
@@ -192,28 +191,21 @@ fn update_reasoning(params: &mut Value, next: Option<&Reasoning>, previous: Opti
 
 // Open WebUI 0.13 stores production model settings and immutable historical
 // snapshots separately. Keep both changes inside the same SQLite transaction.
+// When to compact is Open WebUI's own policy. Only hand back thresholds that an
+// older version of this app wrote and that nobody has changed since.
 fn sync_models(
     tx: &Connection,
     url: &str,
     save: bool,
     models: &BTreeMap<String, ClientModel>,
-    desired: &Thresholds,
     last: &mut WebSettings,
-    result: &mut Value,
 ) -> Result<&'static str> {
     let config = |key: &str| -> Result<Value> {
         let text: Option<String> = tx.query_row("SELECT CAST(value AS TEXT) FROM config WHERE key=?", [key], |r| r.get(0)).optional()?;
         Ok(serde_json::from_str(text.as_deref().unwrap_or("null"))?)
     };
-    let enabled = config("chat.context_compaction.enable")? == true;
-    let cap = config("chat.context_compaction.token_cap")?
-        .as_u64()
-        .filter(|&n| n > 0)
-        .or(config("chat.context_compaction.token_threshold")?.as_u64().filter(|&n| n > 0))
-        .unwrap_or(80000);
-    result["cap"] = json!(if enabled { cap } else { 0 });
     if !tx.table_exists(None, "model")? || !tx.table_exists(None, "model_history")? {
-        return Ok(if desired.is_empty() { "current" } else { "manual" });
+        return Ok("current");
     }
     let urls = config("openai.api_base_urls")?;
     let Some(index) = urls.as_array().and_then(|items| items.iter().position(|u| u.as_str().is_some_and(|s| same_endpoint(s, url)))) else {
@@ -223,24 +215,17 @@ fn sync_models(
     let entry = options.get(index.to_string()).unwrap_or(&options[urls[index].as_str().unwrap()]);
     let prefix = entry["prefix_id"].as_str().unwrap_or_default();
     let allowed = entry["model_ids"].as_array().filter(|list| !list.is_empty());
-    let mut actual = Thresholds::new();
     let mut state = "current";
     // A global, unprefixed row may belong to another provider.
     let unique = !prefix.is_empty() || urls.as_array().is_some_and(|items| items.len() == 1);
     for (id, model) in models {
-        let target = desired.get(id).copied();
         let previous = last.reasoning.get(id);
         let next = model.reasoning.as_ref();
+        let written = last.thresholds.get(id).copied();
         if allowed.is_some_and(|list| !list.iter().any(|v| v == id)) {
-            if target.is_some() {
-                return Ok("manual");
-            }
+            last.thresholds.remove(id);
             continue;
         }
-        // A host threshold is a suggestion. An incompatible WebUI policy or
-        // a hand-edited value must not prevent the reasoning menu from syncing.
-        let inherited = target.is_none() && model.remote_threshold.is_some();
-        let mut target = target.or_else(|| model.remote_threshold.filter(|&n| unique && enabled && n <= cap));
         let model_id = if prefix.is_empty() { id.clone() } else { format!("{prefix}.{id}") };
         let existing = tx
             .query_row("SELECT name,params,meta,user_id,version_id,base_model_id,is_active FROM model WHERE id=?", [&model_id], |r| {
@@ -256,8 +241,7 @@ fn sync_models(
             })
             .optional()?;
         let create = existing.is_none();
-        let new_threshold = target.is_some() && !last.thresholds.contains_key(id);
-        let new_control = unique && next.is_some() && previous.is_none() && target.is_none();
+        let new_control = unique && next.is_some() && previous.is_none();
         let (name, mut params, mut meta, owner, parent) = match existing {
             Some((name, params, meta, owner, parent, None, true)) => (
                 name,
@@ -266,7 +250,7 @@ fn sync_models(
                 owner,
                 parent,
             ),
-            None if new_threshold || new_control => {
+            None if new_control => {
                 // Only create a base model when the owner and connection are unambiguous.
                 if !unique {
                     return Ok("manual");
@@ -276,32 +260,23 @@ fn sync_models(
                     .optional()?;
                 (model_id.clone(), json!({}), json!({}), owner, None)
             }
-            _ if target.is_some() && !inherited => return Ok("modified"),
-            _ => continue,
+            _ => {
+                last.thresholds.remove(id);
+                continue;
+            }
         };
-        let current = params["compact_token_threshold"].as_u64();
-        if inherited && (owner.is_none() || current != last.thresholds.get(id).copied()) {
-            target = None;
+        // A value someone changed in Open WebUI is theirs to keep.
+        let release = written.is_some() && params["compact_token_threshold"].as_u64() == written;
+        if !release {
+            last.thresholds.remove(id);
         }
-        if let Some(value) = current {
-            actual.insert(id.clone(), value);
-        }
-        if let Some(value) = target {
-            if !enabled || value > cap {
-                return Ok("limited");
-            }
-            if current != target && last.thresholds.contains_key(id) && last.thresholds.get(id).copied() != current {
-                return Ok("modified");
-            }
-            last.thresholds.insert(id.clone(), value);
-        }
-        let threshold_changed = target.is_some() && current != target;
         let controls_changed = unique && owner.is_some() && update_reasoning(&mut params, next, previous);
-        if !threshold_changed && !controls_changed {
+        if !release && !controls_changed {
             continue;
         }
         let Some(owner) = owner else {
-            return Ok("manual");
+            last.thresholds.remove(id);
+            continue;
         };
         if !params.is_object() || !meta.is_object() {
             return Ok("manual");
@@ -310,9 +285,9 @@ fn sync_models(
             state = "outdated";
             continue;
         }
-        if let Some(value) = target {
-            params["compact_token_threshold"] = json!(value);
-            actual.insert(id.clone(), value);
+        if release {
+            params.as_object_mut().unwrap().remove("compact_token_threshold");
+            last.thresholds.remove(id);
         }
         let version = uuid::Uuid::new_v4().to_string();
         let fields = meta.as_object_mut().unwrap();
@@ -345,7 +320,6 @@ fn sync_models(
             }
         }
     }
-    result["thresholds"] = json!(actual);
     Ok(state)
 }
 
@@ -526,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn threshold_is_versioned_and_does_not_overwrite_manual_changes() {
+    fn hands_back_only_unchanged_thresholds_written_by_older_versions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("webui.db");
         let db = Connection::open(&path).unwrap();
@@ -541,22 +515,39 @@ mod tests {
             ('openai.api_keys','[]',1),('openai.api_configs','{}',1),
             ('chat.context_compaction.enable','true',1),('chat.context_compaction.token_cap',61440,1);"#).unwrap();
         let cfg = AppConfig { open_webui_db: Some(path), ..Default::default() };
-        let models = BTreeMap::from([("model".to_string(), ClientModel { name: "model".into(), ..Default::default() })]);
-        let target = Thresholds::from([("model".to_string(), 32000)]);
-        let empty = Thresholds::new();
-        let high = Thresholds::from([("model".to_string(), 65000)]);
-        let apply = |next: &Thresholds, old: &Thresholds| {
-            configure(&cfg, ENABLE, None, &models, next, &mut WebSettings { thresholds: old.clone(), ..Default::default() }).unwrap()
+        let models = BTreeMap::from([
+            ("model".to_string(), ClientModel { name: "model".into(), ..Default::default() }),
+            ("edited".to_string(), ClientModel { name: "edited".into(), ..Default::default() }),
+            ("other".to_string(), ClientModel { name: "other".into(), ..Default::default() }),
+        ]);
+        let insert = |id: &str, params: &str| {
+            db.execute(
+                "INSERT INTO model(id,user_id,name,params,meta,version_id,is_active) VALUES(?1,'user',?1,?2,'{}','v0',1)",
+                [id, params],
+            )
+            .unwrap();
         };
-        assert_eq!(apply(&high, &empty)["state"], "limited");
-        let urls: String = db.query_row("SELECT value FROM config WHERE key='openai.api_base_urls'", [], |r| r.get(0)).unwrap();
-        assert_eq!(urls, "[]");
-        assert_eq!(apply(&target, &empty)["state"], "current");
-        assert_eq!(apply(&target, &target)["state"], "current");
+        insert("model", r#"{"compact_token_threshold":32000,"temperature":0.5}"#);
+        insert("edited", r#"{"compact_token_threshold":40000}"#);
+        insert("other", r#"{"compact_token_threshold":20000}"#);
+        let params = |id: &str| -> Value {
+            let raw: String = db.query_row("SELECT params FROM model WHERE id=?", [id], |r| r.get(0)).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let written = crate::clients::Thresholds::from([("model".to_string(), 32000), ("edited".to_string(), 32000)]);
+        let mut last = WebSettings { thresholds: written.clone(), ..Default::default() };
+        let preview = configure(&cfg, Action::Preview, None, &models, &mut last.clone()).unwrap();
+        assert_eq!(preview["state"], "missing");
+        assert_eq!(configure(&cfg, ENABLE, None, &models, &mut last).unwrap()["state"], "current");
+        assert!(last.thresholds.is_empty());
+        assert_eq!(params("model"), json!({"temperature":0.5}));
+        assert_eq!(params("edited"), json!({"compact_token_threshold":40000}));
+        assert_eq!(params("other"), json!({"compact_token_threshold":20000}));
         let count: i32 = db.query_row("SELECT count(*) FROM model_history", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1);
-        db.execute("UPDATE model SET params='{}'", []).unwrap();
-        assert_eq!(apply(&target, &target)["state"], "modified");
+        assert_eq!(configure(&cfg, ENABLE, None, &models, &mut last).unwrap()["state"], "current");
+        let count: i32 = db.query_row("SELECT count(*) FROM model_history", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

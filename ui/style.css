@@ -111,12 +111,7 @@ textarea.glass-input { width: 100%; resize: vertical; }
 .cards > .card { margin: 0; }
 .cards .card h3 { margin: 0 0 12px; }
 .cards .kv { margin: 0; gap: 10px 16px; grid-template-columns: max-content 1fr; font-size: 14px; }
-.endpoints, #compaction { grid-column: 1 / -1; }
-.threshold-row { display: grid; grid-template-columns: minmax(0,1fr) 120px auto auto; gap: 9px; align-items: center; margin: 12px 0; }
-.threshold-row label { overflow-wrap: anywhere; }
-.threshold-row label span { display: block; margin-top: 3px; font-variant-numeric: tabular-nums; }
-.threshold-row input { width: 100%; min-width: 0; font-variant-numeric: tabular-nums; }
-@media (max-width: 760px) { .threshold-row { grid-template-columns: 1fr auto auto; } .threshold-row label { grid-column: 1 / -1; } }
+.endpoints { grid-column: 1 / -1; }
 #connect { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 @media (max-width: 1020px) { #connect { grid-template-columns: 1fr; } }
 #connect > .switch-row { grid-column: 1 / -1; margin: 0; }

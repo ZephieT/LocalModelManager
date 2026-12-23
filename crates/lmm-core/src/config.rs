@@ -326,7 +326,7 @@ pub(crate) fn save_json<T: Serialize + serde::de::DeserializeOwned>(path: &Path,
     atomic_write(path, &new)
 }
 
-const FILES: &[&str] = &["settings.json", "profiles.json", "compaction.json", "open-webui-sync.json", "opencode-sync.json", "sharing.json"];
+const FILES: &[&str] = &["settings.json", "profiles.json", "open-webui-sync.json", "opencode-sync.json", "sharing.json"];
 
 fn validate(name: &str, bytes: &[u8]) -> Result<()> {
     match name {
@@ -335,9 +335,6 @@ fn validate(name: &str, bytes: &[u8]) -> Result<()> {
         }
         "profiles.json" => {
             parse_config::<Profiles>(bytes)?;
-        }
-        "compaction.json" => {
-            parse_config::<crate::clients::Thresholds>(bytes)?;
         }
         "open-webui-sync.json" | "opencode-sync.json" => {
             parse_config::<crate::clients::Link>(bytes)?;
