@@ -121,15 +121,16 @@ impl ProcHandle {
     /// The engine ended by itself: stop helper processes it left in its group, once,
     /// right after it was collected (later the number could belong to someone else).
     fn stop_leftovers(&self) {
-        if self.group_done.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        let already = self.group_done.swap(true, Ordering::AcqRel);
         #[cfg(unix)]
-        if let Some(pid) = self.pid {
+        if let (false, Some(pid)) = (already, self.pid) {
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGKILL);
             }
         }
+        // Elsewhere the job object stops the helpers; only the flag matters.
+        #[cfg(not(unix))]
+        let _ = already;
     }
 
     /// Polite stop (SIGINT, like Ctrl+C), then a hard kill after `grace`.
