@@ -39,7 +39,8 @@ function readModel(row) {
   const context = info.max_input_tokens
   if (Number.isSafeInteger(context) && context > 0 && context <= 0xffffffff) {
     model.limit.context = context
-    model.limit.output = Math.min(context, model.limit.output)
+    const output = info.max_output_tokens
+    model.limit.output = Math.min(context, Number.isSafeInteger(output) && output > 0 ? output : model.limit.output)
   }
   return [model]
 }

@@ -325,6 +325,9 @@ fn capabilities(model: &ClientModel, fixed_effort: bool) -> Value {
         info["context_length"] = json!(context);
         info["max_input_tokens"] = json!(context);
     }
+    if let Some(output) = model.output_limit() {
+        info["max_output_tokens"] = json!(output);
+    }
     if let Some(vision) = model.vision {
         info["supports_vision"] = json!(vision);
     }
@@ -2545,7 +2548,14 @@ mod tests {
             assert_eq!(info["max_input_tokens"], 51200);
             assert_eq!(info["lmm"], if fixed_effort { json!({"name":"Test"}) } else { json!({"name":"Test","reasoning":null}) });
         }
+        assert!(capabilities(&model, false).get("max_output_tokens").is_none());
         assert!(capabilities(&ClientModel::default(), false).get("max_input_tokens").is_none());
+        let limited = ClientModel { output: Some(8192), ..model.clone() };
+        assert_eq!(capabilities(&limited, true)["max_output_tokens"], 8192);
+        let large = ClientModel { output: Some(65536), ..model };
+        assert_eq!(capabilities(&large, false)["max_output_tokens"], 51200);
+        let row = listed_model("test", "fake", capabilities(&limited, false), None);
+        assert_eq!(ClientModel::remote(&row).unwrap().output, Some(8192));
     }
 
     #[test]

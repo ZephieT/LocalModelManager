@@ -3,6 +3,7 @@
 ## 未发布
 
 - 管理器不再替 OpenCode 和 Open WebUI 决定什么时候压缩对话，只同步模型实际加载的上下文容量。“连接客户端”里的“上下文压缩阈值”已去掉，`/lmm/clients/compaction` 接口也已删除。之前填了阈值时，OpenCode 拿到的 `limit.input` 是按阈值倒推的值（例如容量 51,200、阈值 32,000 时写成 48,000），共享给另一台电脑时 LiteLLM 直连的 `max_input_tokens` 也是这个值。现在两处都是实际容量。升级后下一次同步会删掉管理器写进 `opencode.json` 的 `limit.input`，以及管理器写进 Open WebUI、之后没人改过的模型压缩阈值。想调整压缩时机，请用 OpenCode 的 `compaction.buffer` 或 Open WebUI 自己的设置。
+- 模型的默认采样参数里填了“最大输出 token”时，这个值会作为 OpenCode 的 `limit.output` 同步过去（不超过实际上下文），共享目录里也会给出 `max_output_tokens`。没填的模型不写输出上限，OpenCode 照旧按它自己的默认值。
 
 ## 1.1.0（2026-12-23）
 

@@ -274,7 +274,7 @@ opencode models
 
 管理器只把模型实际加载的上下文容量告诉客户端，不替客户端决定什么时候压缩对话。容量来自引擎报告的上下文长度，没有加载时用下次加载的计划值，可能比模型标称的最大上下文小。
 
-- OpenCode 的本机同步和插件写入 `limit.context`。什么时候压缩由 OpenCode 自己按[压缩规则](https://opencode.ai/docs/compaction/)计算，想提前或推后压缩，请在 OpenCode 配置里调 `compaction.buffer`。
+- OpenCode 的本机同步和插件写入 `limit.context`。模型的默认采样参数里填了“最大输出 token”时，同时写入 `limit.output`，不超过实际上下文。没填时不写，OpenCode 按它自己的默认值。什么时候压缩由 OpenCode 自己按[压缩规则](https://opencode.ai/docs/compaction/)计算，想提前或推后压缩，请在 OpenCode 配置里调 `compaction.buffer`。
 - Open WebUI 的压缩阈值在 Open WebUI 的模型设置或全局设置里调整。
 
 1.1.0 及更早版本可以在“连接客户端”里按模型填写压缩阈值，这个功能已经去掉。升级后，OpenCode 里由管理器换算出的 `limit.input` 会在下一次同步时删除。Open WebUI 里管理器写入、之后没人改过的 `compact_token_threshold` 也会删除，恢复为 Open WebUI 自己的设置。你在 Open WebUI 里改过的值保持不变。

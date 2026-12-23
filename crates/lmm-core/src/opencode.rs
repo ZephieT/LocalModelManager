@@ -56,7 +56,9 @@ fn provider(cfg: &AppConfig, models: Map<String, Value>) -> Value {
 
 fn model_config(available: BTreeMap<String, ClientModel>) -> Result<Map<String, Value>> {
     let mut models = Map::new();
-    for (id, ClientModel { name, context, vision, explicit_variants, reasoning, .. }) in available {
+    for (id, model_info) in available {
+        let output = model_info.output_limit();
+        let ClientModel { name, context, vision, explicit_variants, reasoning, .. } = model_info;
         let mut model = json!({"capabilities":{"tools":true}});
         if let Some(vision) = vision {
             model["capabilities"]["input"] = if vision { json!(["text", "image"]) } else { json!(["text"]) };
@@ -71,7 +73,10 @@ fn model_config(available: BTreeMap<String, ClientModel>) -> Result<Map<String, 
             model["variants"] = json!([]);
         }
         if let Some(size) = context.filter(|&size| size > 0) {
-            model["limit"] = json!({"context":size});
+            model["limit"]["context"] = json!(size);
+        }
+        if let Some(size) = output {
+            model["limit"]["output"] = json!(size);
         }
         // OpenCode expands file and environment references inside configuration strings.
         anyhow::ensure!(!id.contains('{') && !name.contains('{'), "model contains an unsupported configuration placeholder");
@@ -285,6 +290,7 @@ mod tests {
         let model = |template| ClientModel {
             name: "Test".into(),
             context: Some(51200),
+            output: None,
             vision: None,
             explicit_variants: true,
             reasoning: crate::reasoning::Reasoning::from_template(template, None),
@@ -413,6 +419,22 @@ mod tests {
         std::fs::write(path.with_extension("jsonc"), "{}").unwrap();
         assert_eq!(sync(&path, &spec, true, None).unwrap(), "manual");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
+    fn the_saved_output_limit_is_synced_only_when_set_and_never_above_the_context() {
+        let model = |context, output| ClientModel { name: "Test".into(), context, output, ..Default::default() };
+        let models = model_config(BTreeMap::from([
+            ("unset".into(), model(Some(51200), None)),
+            ("set".into(), model(Some(51200), Some(8192))),
+            ("large".into(), model(Some(32768), Some(65536))),
+            ("unknown".into(), model(None, Some(4096))),
+        ]))
+        .unwrap();
+        assert_eq!(models["unset"]["limit"], json!({"context":51200}));
+        assert_eq!(models["set"]["limit"], json!({"context":51200,"output":8192}));
+        assert_eq!(models["large"]["limit"], json!({"context":32768,"output":32768}));
+        assert_eq!(models["unknown"]["limit"], json!({"output":4096}));
     }
 
     #[test]

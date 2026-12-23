@@ -65,6 +65,8 @@ pub struct Link {
 pub struct ClientModel {
     pub name: String,
     pub context: Option<u64>,
+    // The model's saved "最大输出 token". Never derived from the context.
+    pub output: Option<u64>,
     pub vision: Option<bool>,
     pub explicit_variants: bool,
     pub reasoning: Option<Reasoning>,
@@ -81,7 +83,7 @@ impl ClientModel {
             entry.gguf.as_ref().filter(|_| explicit_variants).and_then(|info| info.reasoning.clone()).map(|r| r.with_default(args));
         let vision =
             matches!(engine, "llamacpp" | "splash").then(|| args.iter().any(|arg| arg == "--mmproj" || arg.starts_with("--mmproj=")));
-        Self { name: entry.display_name.clone(), context, vision, explicit_variants, reasoning }
+        Self { name: entry.display_name.clone(), context, output: None, vision, explicit_variants, reasoning }
     }
 
     pub fn remote(row: &Value) -> Option<Self> {
@@ -99,9 +101,16 @@ impl ClientModel {
             .unwrap_or(id)
             .to_owned();
         let context = row["max_input_tokens"].as_u64().filter(|n| (1..=u32::MAX as u64).contains(n));
+        let output = row["max_output_tokens"].as_u64().filter(|n| (1..=u32::MAX as u64).contains(n));
         let reasoning = Reasoning::from_remote(&row["lmm"]["reasoning"]);
         let vision = row["supports_vision"].as_bool();
-        Some(Self { name, context, vision, explicit_variants: true, reasoning })
+        Some(Self { name, context, output, vision, explicit_variants: true, reasoning })
+    }
+
+    /// The output limit to report, never above the loaded context.
+    pub fn output_limit(&self) -> Option<u64> {
+        let output = self.output.filter(|&n| n > 0)?;
+        Some(self.context.filter(|&n| n > 0).map_or(output, |context| output.min(context)))
     }
 
     pub fn running(instance: &Instance) -> Option<Self> {
@@ -112,6 +121,16 @@ impl ClientModel {
 }
 
 pub(crate) async fn local_model(mgr: &Manager, id: &str, engine: &str, client: Client) -> ClientModel {
+    let mut model = capacity(mgr, id, engine, client).await;
+    // The gateway caps output with this value for every request that omits one,
+    // so it is the output limit on this computer, also for a shared model.
+    if let Some(n) = mgr.profile(id).await.sampling.max_tokens.filter(|&n| n > 0) {
+        model.output = Some(n.into());
+    }
+    model
+}
+
+async fn capacity(mgr: &Manager, id: &str, engine: &str, client: Client) -> ClientModel {
     let entry = mgr.entry(id).await;
     let instance = mgr.instances.read().await.get(id).cloned();
     let active = instance.as_ref().filter(|i| !i.failed.load(std::sync::atomic::Ordering::Relaxed));
