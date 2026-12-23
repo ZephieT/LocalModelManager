@@ -408,7 +408,8 @@ if (window.__TAURI__?.core) {
 function modelCard(m) {
   const inst = m.instance;
   const st = inst ? inst.state : null;
-  const fmt = (m.format || "").toUpperCase();
+  // A [[custom_models]] entry: show GGUF when it points at a local file, otherwise that it is user-defined.
+  const fmt = m.format === "remote" ? (m.gguf ? "GGUF" : "自定义") : (m.format || "").toUpperCase();
   const specs = [...new Set([fmt, m.quant, m.size_bytes && gb(m.size_bytes)].filter(Boolean))];
   const source = [m.repo || m.source, m.gguf?.size_label, ...(m.engines || [])].filter(Boolean).join("\n");
   const stateHtml = inst
@@ -1948,7 +1949,8 @@ const NOTICE_TEXT = {
   unsupported_here: "这台电脑的系统或芯片不在它支持的范围里。",
   replaces_builtin: "ID 和自带的引擎相同，保存后会替换自带的那一份（删除后恢复）。",
 };
-const FORMAT_NAMES = { gguf: "GGUF", mlx: "MLX", remote: "远程" };
+// "remote" is a model the engine gets by name (a Hugging Face reference or a [[custom_models]] entry), not a network service.
+const FORMAT_NAMES = { gguf: "GGUF", mlx: "MLX", remote: "按名称引用" };
 const API_NAMES = { openai: "OpenAI 接口", anthropic: "Anthropic 接口" };
 const PLACEHOLDERS = [
   ["{model_path}", "模型文件路径"], ["{model_dir_or_file}", "分片模型给文件夹"], ["{model_id}", "模型 ID"],
