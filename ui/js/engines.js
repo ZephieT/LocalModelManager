@@ -1,0 +1,664 @@
+"use strict";
+// The engines view and the add-engine wizard.
+// Part of the built-in UI: index.html loads these files in order and they share one global scope.
+
+const NOTICE_TEXT = {
+  no_model_placeholder: "启动参数里没有 {model_path} 这类占位符，引擎不会知道要加载哪个模型。",
+  no_formats: "还没选模型格式，这个引擎不会出现在任何模型的选项里。",
+  no_program: "还没指定程序：填程序名或程序文件的路径。",
+  program_missing: "这个路径不是一个程序文件。",
+  unsupported_here: "这台电脑的系统或芯片不在它支持的范围里。",
+  replaces_builtin: "ID 和自带的引擎相同，保存后会替换自带的那一份（删除后恢复）。",
+};
+// "remote" is a model the engine gets by name (a Hugging Face reference or a [[custom_models]] entry), not a network service.
+const FORMAT_NAMES = { gguf: "GGUF", mlx: "MLX", remote: "按名称引用" };
+const API_NAMES = { openai: "OpenAI 接口", anthropic: "Anthropic 接口" };
+const PLACEHOLDERS = [
+  ["{model_path}", "模型文件路径"], ["{model_dir_or_file}", "分片模型给文件夹"], ["{model_id}", "模型 ID"],
+  ["{host}", "监听地址"], ["{port}", "端口"], ["{model_repo}", "OWNER/REPO 名称"],
+];
+const STEP_NAMES = ["选类型", "填写", "试启动", "保存"];
+const REMOTE_STEP_NAMES = ["选类型", "填写", "测试连接", "保存"];
+
+let wz = null;
+
+// Splits an argument line like a shell would for quotes and spaces (no variables).
+function splitArgs(line) {
+  const out = [];
+  let cur = "", q = null, has = false;
+  for (const ch of line) {
+    if (q) { if (ch === q) q = null; else cur += ch; continue; }
+    if (ch === '"' || ch === "'") { q = ch; has = true; continue; }
+    if (/\s/.test(ch)) { if (cur || has) out.push(cur); cur = ""; has = false; continue; }
+    cur += ch;
+  }
+  if (cur || has) out.push(cur);
+  return out;
+}
+const joinArgs = (a) => (a || []).map((x) => (/\s/.test(x) || x === "" ? `"${x}"` : x)).join(" ");
+const slug = (s) => String(s || "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+
+function engineErrorText(msg) {
+  const m = String(msg || "");
+  const rules = [
+    [/was not found in PATH/, "没找到这个程序。填程序文件的完整路径试试。"],
+    [/is not a program file/, "这个路径不是程序文件。"],
+    [/runs .* models, .* is/, "这个引擎不支持所选模型的格式。"],
+    [/did not become ready|timed out|timeout/i, "等了很久程序还没准备好。看下面的日志找原因。"],
+    [/exited|exit status|terminated/i, "程序启动后退出了。看下面的日志找原因。"],
+    [/answered the test question with HTTP/, "程序起来了，但回答测试问题时出错了。"],
+    [/wants an API key/, "这个服务需要 API 密钥。"],
+    [/own gateway address/, "这是本程序自己的地址。这里要填另一个服务的地址。"],
+    [/cannot reach/, "连不上这个地址。确认服务已经在运行，地址和端口没写错。"],
+    [/must start with http/, "地址要以 http:// 或 https:// 开头。"],
+    [/returned an invalid model list/, "服务没有返回有效的模型列表。请确认地址指向 OpenAI 兼容接口。"],
+    [/answered HTTP/, "服务回答了，但不像 OpenAI 兼容接口（/models 出错）。"],
+    [/is not valid|TOML|expected|missing field|unknown field/i, "描述文件有格式错误。"],
+  ];
+  const hit = rules.find(([re]) => re.test(m));
+  return hit ? hit[1] : "没成功。";
+}
+
+const serviceLabels = {
+  unchecked: "未探测",
+  unreachable: "未响应",
+  invalid_response: "未返回有效的模型列表",
+  auth_required: "需要验证访问权限",
+  online: "已连接",
+};
+
+function renderProgram(program, servers) {
+  const url = program.base_url;
+  const configured = url && servers.find(s => s.base_url.replace(/\/$/, "") === url);
+  const state = configured?.service_status || program.service_status;
+  const card = document.createElement("div");
+  card.className = "glass card engine-row";
+  const port = url && new URL(url).port;
+  let hint = "可添加为本机引擎";
+  if (url) {
+    const source = program.cli_only ? "仅发现命令行工具" : "已找到程序";
+    const summary = serviceLabels[state] || "未探测";
+    if (configured) hint = `${source}，默认地址已配置，${summary}`;
+    else if (state === "online") hint = `${source}，默认端口 ${port} 检测到兼容服务`;
+    else hint = `${source}，默认端口 ${port} ${summary}`;
+  }
+  card.innerHTML = `<div style="flex:1;min-width:0">
+      <b>${esc(program.name)}</b> <span class="small muted">${esc(hint)}</span>
+      <div class="small muted mono ellipsis" title="${esc(program.path)}">${esc(program.path)}</div>
+    </div>`;
+  if (configured || state === "online") return card;
+
+  const action = document.createElement("button");
+  action.className = "btn small";
+  if (!url) {
+    action.textContent = "添加引擎";
+    action.onclick = () => openWizard(program);
+  } else {
+    const name = servers.some(s => s.name === program.name) ? "" : program.name;
+    if (state === "auth_required" || (state === "unchecked" && !program.cli_only)) {
+      action.textContent = state === "auth_required" ? "填写密钥" : "手动连接";
+      action.onclick = () => openWizard({ ...program, name });
+    } else {
+      action.textContent = state === "unchecked" ? "输入服务地址" : "使用其他地址";
+      action.onclick = () => openWizard({ ...program, name, base_url: "" });
+    }
+  }
+  card.append(action);
+  if (url && (state === "unreachable" || (program.cli_only && state === "unchecked"))) {
+    const help = document.createElement("div");
+    help.className = "small muted program-path";
+    if (program.cli_only) {
+      help.textContent = "请先通过 LM Studio 或 llmster 开启本地服务。";
+    }
+    help.textContent += state === "unchecked" ? "此端口未参与自动探测，请手动输入地址。" : "服务启动后点「重新检测」。";
+    card.append(help);
+  }
+  return card;
+}
+
+function renderConnection(s) {
+  const online = s.service_status === "online";
+  const summary = online && s.models.length
+    ? `${s.models.length} 个模型：${s.models.join("、")}`
+    : online ? "已连接，暂无模型" : serviceLabels[s.service_status] || "未探测";
+  const source = s.source === "app"
+    ? `${s.lmm_catalog ? `<button class="btn small" data-remote-edit="${esc(s.name)}" data-url="${esc(s.base_url)}">重新连接</button>` : ""}
+       <button class="btn small danger" data-remote-del="${esc(s.name)}">删除</button>`
+    : `<span class="small muted">${s.source === "auto" ? "自动检测" : "配置文件"}</span>`;
+  return `<div class="glass card engine-row">
+      <span class="dot ${online ? "ready" : "failed"}"></span>
+      <div style="flex:1;min-width:0"><b>${esc(s.name)}</b> <span class="muted small mono">${esc(s.base_url)}</span>${s.has_key ? ' <span class="tag">有密钥</span>' : ""}
+        <div class="small muted ellipsis">${esc(summary)}</div>
+        ${s.lmm_catalog ? `<div class="small muted">${online ? "自动同步共享模型和推理档位" : s.service_status === "auth_required" ? "请重新连接并输入新的共享密钥" : "恢复连接后自动同步"}</div>` : ""}</div>
+      ${source}</div>`;
+}
+
+async function renderEngines() {
+  const [r, rem] = await Promise.all([api("/lmm/engines"), api("/lmm/remotes").catch(() => ({ servers: [] }))]);
+  const rows = r.status.map((e) => {
+    const user = e.manifest_source && e.manifest_source !== "builtin";
+    const formats = (e.formats || []).map((f) => FORMAT_NAMES[f] || f);
+    const apis = (e.api || []).map((a) => API_NAMES[a] || a);
+    const info = [e.id, e.path, e.version, apis.join("、")].filter(Boolean).join("\n");
+    const state = e.installed ? formats.join("、") : e.supported_here ? "未找到程序" : "本机不支持";
+    return `<div class="glass card engine-row">
+      <span class="dot ${e.installed ? "ready" : e.supported_here ? "" : "failed"}"></span>
+      <div class="row engine-info" title="${esc(info)}">
+        <b>${esc(e.name)}</b>
+        <span class="muted">${esc(state)}</span>
+        ${user ? '<span class="tag">自定义</span>' : ""}
+      </div>
+      <div class="row" style="flex:none">
+        ${!user && e.supported_here ? `<button class="btn small ${e.installed ? "" : "primary"}" data-eng-path="${esc(e.id)}">设置路径</button>` : ""}
+        <button class="btn small" data-eng-edit="${esc(e.id)}">${user ? "修改" : "自定义"}</button>
+        ${user ? `<button class="btn small danger" data-eng-del="${esc(e.id)}">删除</button>` : ""}
+      </div></div>`;
+  }).join("");
+  $("#engines").innerHTML = rows || `<p class="muted">暂无引擎</p>`;
+  const servers = rem.servers || [];
+  const programs = r.discovered || [];
+  const list = $("#discovered");
+  list.innerHTML = programs.length ? "<h3>本机发现的其他程序</h3>" : "";
+  for (const program of programs) list.append(renderProgram(program, servers));
+  renderRemotes(rem);
+}
+
+function renderRemotes({ servers = [], found = [] }) {
+  const urls = new Set(servers.map(s => s.base_url.replace(/\/$/, "")));
+  const detected = found.filter(s => !urls.has(s.base_url));
+  const connections = servers.concat(detected.map(s => ({ ...s, name: s.kind, source: "auto", service_status: "online" })));
+  const panel = $("#remotes");
+  const html = connections.length
+    ? connections.map(renderConnection).join("")
+    : `<p class="muted">暂无连接</p>`;
+  if (html !== panel.snapshot) panel.innerHTML = html;
+  panel.snapshot = html;
+  panel.hasPeers = servers.some(s => s.lmm_catalog);
+}
+
+setInterval(async () => {
+  if (location.hash !== "#engines" || !$("#remotes")?.hasPeers || wz) return;
+  try {
+    renderRemotes(await api("/lmm/remotes"));
+  } catch { /* The main status poll reports gateway disconnections. */ }
+}, 10000);
+
+async function showProgramPath(button) {
+  const row = button.closest(".engine-row");
+  const existing = $(".program-path", row);
+  if (existing) { existing.remove(); return; }
+  const id = button.dataset.engPath;
+  const endpoint = "/lmm/engines/" + encodeURIComponent(id);
+  const info = await api(endpoint + "/manifest");
+  const program = info.manifest.executable;
+  const form = document.createElement("form");
+  form.className = "program-path";
+  form.innerHTML = `<div class="row">
+    <input class="glass-input mono" aria-label="程序路径" placeholder="输入 ${esc(program)} 的完整路径" value="${esc(info.program_path || "")}">
+    ${window.__TAURI__?.core ? '<button class="btn small" type="button">选择程序…</button>' : ""}
+    <button class="btn small primary" type="submit">保存路径</button></div>
+    <p class="small muted">仅选择可信的 ${esc(program)} 程序。保存时会运行程序检测版本。留空可恢复默认查找方式。</p>
+    <div class="small fail" role="alert"></div>`;
+  row.append(form);
+  const input = $("input", form);
+  const pick = $("button[type=button]", form);
+  const warning = $(".fail", form);
+  if (pick) pick.onclick = async () => {
+    try {
+      const path = await pickPath(false, "选择 " + program);
+      if (path) input.value = String(path);
+    } catch { warning.textContent = "无法打开选择窗口，请直接填写程序路径。"; }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const save = $("button[type=submit]", form);
+    save.disabled = true;
+    save.textContent = "检测中…";
+    warning.textContent = "";
+    try {
+      await api(endpoint + "/path", { method: "PUT", body: { path: input.value.trim() } });
+      await Promise.all([renderEngines(), tick()]);
+      toast("路径设置已保存，已重新检测引擎和模型。");
+    } catch (e) {
+      warning.textContent = e.message === "unexpected engine program"
+        ? `请填写 ${program} 程序的完整路径。其他程序请用「添加引擎」。`
+        : loadHint(e.message) || "保存失败，请到「本机状态」检查配置和写入权限。";
+    } finally {
+      save.disabled = false;
+      save.textContent = "保存路径";
+    }
+  };
+  input.focus();
+}
+
+document.addEventListener("click", async (e) => {
+  const t = e.target.closest("[data-eng-path],[data-eng-edit],[data-eng-del],[data-remote-del],[data-remote-edit],#add-engine");
+  if (!t) return;
+  if (t.id === "add-engine") return openWizard();
+  if (t.dataset.remoteEdit) return openWizard({ preset: "remote", name: t.dataset.remoteEdit, base_url: t.dataset.url });
+  if (t.dataset.engPath) {
+    t.disabled = true;
+    try { await showProgramPath(t); }
+    catch { toast("无法读取引擎设置，请重新检测。"); }
+    finally { t.disabled = false; }
+    return;
+  }
+  if (t.dataset.engEdit) return editEngine(t.dataset.engEdit);
+  if (t.dataset.engDel) {
+    const id = t.dataset.engDel;
+    let info = null;
+    try { info = await api(`/lmm/engines/${encodeURIComponent(id)}/manifest`); } catch {}
+    const restore = info?.overrides_builtin;
+    const ok = await ask(restore ? `删除你对 ${id} 的修改，恢复成自带的设置？` : `删除引擎 ${id}？它的描述文件会从配置目录里删掉。`,
+      [{ label: restore ? "恢复自带" : "删除", value: true, danger: true }]);
+    if (!ok) return;
+    try { await api(`/lmm/engines/${encodeURIComponent(id)}`, { method: "DELETE", body: {} }); toast(restore ? "已恢复自带设置" : "已删除"); }
+    catch (err) { toast(/running a model/.test(err.message) ? "这个引擎正在运行模型，先卸载再删除。" : err.message, 5000); }
+    renderEngines(); refreshModels();
+  }
+  if (t.dataset.remoteDel) {
+    const name = t.dataset.remoteDel;
+    if (!(await ask(`不再接入 ${name}？它的模型会从列表里消失，服务本身不受影响。`, [{ label: "删除", value: true, danger: true }]))) return;
+    try { await api(`/lmm/remotes/${encodeURIComponent(name)}`, { method: "DELETE", body: {} }); toast("已删除"); }
+    catch (err) { toast(err.message, 5000); }
+    renderEngines(); refreshModels();
+  }
+});
+
+async function openWizard(program = null) {
+  wz = { step: 1, presets: [], preset: null, manifest: null, toml: "", tomlDirty: false, program: "", idTouched: false,
+    notices: [], found: null, model: "", test: null, editId: null, remote: { name: "", base_url: "", api_key: "", result: null } };
+  $("#wizard").classList.remove("hidden");
+  wzRender();
+  const wizard = wz;
+  try {
+    wizard.presets = (await api("/lmm/engines/presets")).presets;
+    if (wz !== wizard) return;
+    if (program) {
+      if (program.preset === "remote") {
+        wizard.remote.name = program.name;
+        wizard.remote.base_url = program.base_url;
+      } else {
+        wizard.program = program.path;
+      }
+      return wzPickPreset(program.preset);
+    }
+  } catch (e) { wizard.error = e.message; }
+  wzRender();
+}
+
+async function editEngine(id) {
+  try {
+    const info = await api(`/lmm/engines/${encodeURIComponent(id)}/manifest`);
+    wz = { step: 2, presets: [], preset: { id: "edit", kind: "engine", name: info.manifest.name }, manifest: info.manifest, toml: info.toml,
+      tomlDirty: false, program: info.program_path || "", idTouched: true, notices: [], found: null, model: "", test: null,
+      editId: info.user_file ? id : null, builtin: !info.user_file, inUse: info.in_use, remote: {} };
+    $("#wizard").classList.remove("hidden");
+    wzRender();
+    wzCompose();
+  } catch (e) { toast(e.message, 5000); }
+}
+
+function closeWizard() {
+  $("#wizard").classList.add("hidden");
+  if (wz?.poll) wz.cancelled = true;
+  wz = null;
+}
+
+function wzSteps() {
+  const names = wz.preset?.kind === "remote" ? REMOTE_STEP_NAMES : STEP_NAMES;
+  return `<ol class="wz-steps">${names.map((n, i) => `<li class="${i + 1 === wz.step ? "on" : i + 1 < wz.step ? "done" : ""}"><span>${i + 1 < wz.step ? "✓" : i + 1}</span>${n}</li>`).join("")}</ol>`;
+}
+
+function wzRender() {
+  if (!wz) return;
+  const title = wz.editId || wz.builtin ? `修改引擎：${esc(wz.manifest?.name || "")}` : "添加引擎";
+  let body = "";
+  if (wz.step === 1) body = wzStep1();
+  else if (wz.preset?.kind === "remote") body = wz.step === 2 ? wzRemoteForm() : wz.step === 3 ? wzRemoteTest() : wzRemoteSave();
+  else body = wz.step === 2 ? wzStep2() : wz.step === 3 ? wzStep3() : wzStep4();
+  $("#wizard-box").innerHTML = `<header class="wz-head"><h2>${title}</h2><button class="btn ghost" data-wz="close">关闭</button></header>
+    ${wzSteps()}<div class="wz-body">${body}</div>`;
+  wzBind();
+}
+
+function wzStep1() {
+  if (wz.error) return `<p class="bad">${esc(wz.error)}</p>`;
+  if (!wz.presets.length) return `<p class="muted">正在读取…</p>`;
+  return `<div class="preset-grid">${wz.presets.map((p) => {
+    const hint = [p.description, p.install_hint].filter(Boolean).join("\n");
+    return `<button class="preset glass-inset ${p.supported_here ? "" : "dim"}" data-preset="${esc(p.id)}" title="${esc(hint)}">
+      <b>${esc(p.kind === "remote" ? "外部服务" : p.name)}</b>
+      ${p.supported_here ? "" : '<span class="bad">本机不支持</span>'}
+    </button>`;
+  }).join("")}</div>`;
+}
+
+function wzNotices() {
+  return wz.notices.length
+    ? `<div class="wz-notices">${wz.notices.map((n) => `<div class="notice warn small">${esc(NOTICE_TEXT[n.code] || n.message)}</div>`).join("")}</div>` : "";
+}
+
+function wzStep2() {
+  const m = wz.manifest;
+  const fmts = ["gguf", "mlx"];
+  const apis = ["openai", "anthropic"];
+  const dis = wz.tomlDirty ? "disabled" : "";
+  return `${wz.tomlDirty ? `<div class="notice small row between"><span>正在编辑 TOML，表单已锁定。</span><button class="btn small" data-wz="reset-toml">放弃修改并解锁</button></div>` : ""}
+    ${wz.builtin ? '<div class="notice warn small">保存为自定义引擎后，其模型将无法在家庭局域网共享。只需更换程序时，请用「设置路径」。</div>' : ""}
+    ${wz.inUse ? `<div class="notice warn small">引擎运行中，改动将在下次加载时生效。</div>` : ""}
+    <div class="wz-form">
+      <label>名称<input class="glass-input" data-f="name" value="${esc(m.name)}" ${dis}></label>
+      <label title="仅限小写字母、数字和横线">ID<input class="glass-input mono" data-f="id" value="${esc(m.id)}" ${dis} ${wz.builtin ? "readonly title='修改自带引擎时 ID 不变'" : ""}></label>
+      <label class="wide">程序<span class="row nowrap"><input class="glass-input mono" style="flex:1" data-f="program" value="${esc(wz.program)}" placeholder="${wz.found ? esc(wz.found) : "自动查找 " + esc(m.executable)}">
+        ${window.__TAURI__?.core ? `<button class="btn small" data-wz="pick">选择…</button>` : ""}</span></label>
+      <label class="wide" title="未指定路径时按名称查找">程序名<input class="glass-input mono" data-f="executable" value="${esc(m.executable)}" ${dis}></label>
+      <div class="wide"><div class="lbl">模型格式</div><div class="row">${fmts.map((f) => `<label class="chk"><input type="checkbox" data-fmt="${f}" ${m.formats.includes(f) ? "checked" : ""} ${dis}>${FORMAT_NAMES[f]}</label>`).join("")}</div></div>
+      <label class="wide">启动参数<input class="glass-input mono" data-f="args" value="${esc(joinArgs(m.args))}" ${dis}>
+        <span class="row chips">${PLACEHOLDERS.map(([p, d]) => `<button class="chip" data-ph="${esc(p)}" title="${esc(d)}" ${dis}>${esc(p)}</button>`).join("")}</span></label>
+      <label title="程序就绪时应返回 HTTP 200">健康检查路径<input class="glass-input mono" data-f="health_path" value="${esc(m.health_path)}" ${dis}></label>
+      <div><div class="lbl">接口</div><div class="row">${apis.map((a) => `<label class="chk"><input type="checkbox" data-api="${a}" ${m.api.includes(a) ? "checked" : ""} ${dis}>${API_NAMES[a]}</label>`).join("")}</div></div>
+    </div>
+    ${wzNotices()}
+    <details class="wz-adv" ${wz.tomlDirty ? "open" : ""}><summary title="格式见 docs/ENGINES.md">引擎描述文件（TOML）</summary>
+      <textarea class="glass-input mono" id="wz-toml" rows="14" spellcheck="false">${esc(wz.toml)}</textarea>
+      <div class="row"><button class="btn small" data-wz="check-toml">检查</button><span id="wz-toml-msg" class="small muted"></span></div></details>
+    <footer class="wz-foot">${wz.editId || wz.builtin ? "" : `<button class="btn" data-wz="back">上一步</button>`}<span style="flex:1"></span>
+      <button class="btn primary" data-wz="next" ${wz.composeError ? "disabled" : ""}>下一步</button></footer>
+    ${wz.composeError ? `<p class="bad small">${esc(engineErrorText(wz.composeError))} <span class="muted">${esc(wz.composeError)}</span></p>` : ""}`;
+}
+
+function wzModels() {
+  const fm = wz.manifest.formats || [];
+  return models.filter((m) => !m.is_draft && fm.includes(m.format));
+}
+
+function wzStep3() {
+  const list = wzModels();
+  const t = wz.test;
+  let result = "";
+  if (t?.status === "running") result = `<div class="wz-progress glass-inset"><div class="spinner"></div><div>${(t.progress || []).slice(-6).map((l) => `<div class="small mono">${esc(logText(l))}</div>`).join("")}</div></div>`;
+  else if (t?.status === "done") {
+    const r = t.result || {};
+    result = `<div class="wz-result ok glass-inset"><b>${r.model_id ? "试启动成功，进程已停止" : "程序检查通过"}</b>
+      <dl class="kv small">
+        <dt>程序</dt><dd class="mono">${esc(r.program)}</dd>
+        ${r.version ? `<dt>版本</dt><dd>${esc(r.version)}</dd>` : ""}
+        ${r.model_id ? `<dt>启动耗时</dt><dd>${fmtMs(r.ready_secs * 1000)}</dd>` : ""}
+        ${r.reply ? `<dt>回答</dt><dd>${esc(r.reply)}</dd>` : r.thinking_only ? `<dt>回答</dt><dd class="muted">仅生成了思考内容</dd>` : ""}
+        ${r.gen_tps ? `<dt>速度</dt><dd>${fmtTps(r.gen_tps)} tok/s</dd>` : ""}
+        ${r.command_line ? `<dt>启动命令</dt><dd class="mono small">${esc(r.command_line)}</dd>` : ""}
+      </dl></div>`;
+  } else if (t?.status === "failed") {
+    const [first, ...rest] = logText(t.error).split("\n\n");
+    result = `<div class="wz-result bad-box glass-inset"><b>${esc(engineErrorText(first))}</b><div class="small muted mono">${esc(first)}</div>
+      ${rest.length ? `<pre class="fail-log">${esc(rest.join("\n\n"))}</pre>` : ""}</div>`;
+  }
+  return `<div class="row"><select class="glass-input" id="wz-model" style="flex:1;min-width:220px">
+      <option value="">只检查程序，不加载模型</option>
+      ${list.map((m) => `<option value="${esc(m.id)}" ${m.id === wz.model ? "selected" : ""}>${esc(m.display_name || m.id)}（${gb(m.size_bytes)}）</option>`).join("")}
+    </select><button class="btn primary" data-wz="test" ${t?.status === "running" ? "disabled" : ""}>${t ? "再试一次" : "开始试启动"}</button></div>
+    ${list.length ? "" : `<p class="small muted">暂无匹配的模型</p>`}
+    <p class="muted">试启动会运行指定程序。所选模型会临时占用内存，测试后自动卸载。</p>
+    ${result}
+    <footer class="wz-foot"><button class="btn" data-wz="back">上一步</button><span style="flex:1"></span>
+      <button class="btn ${t?.status === "done" ? "primary" : ""}" data-wz="next" ${t?.status === "running" ? "disabled" : ""}>${t?.status === "done" ? "下一步" : "跳过测试"}</button></footer>`;
+}
+
+function wzStep4() {
+  const m = wz.manifest;
+  if (wz.saved) {
+    const e = wz.saved;
+    return `<div class="wz-result ok glass-inset"><b>已保存</b>
+      ${e?.installed ? `<p class="mono" title="${esc(e.version)}">${esc(e.path)}</p>` : '<p class="warn-line">未找到程序，请指定路径。</p>'}</div>
+      <footer class="wz-foot"><span style="flex:1"></span><button class="btn primary" data-wz="close">完成</button></footer>`;
+  }
+  return `<div class="glass-inset wz-summary"><dl class="kv small">
+      <dt>名称</dt><dd>${esc(m.name)} <span class="muted mono">${esc(m.id)}</span></dd>
+      <dt>程序</dt><dd class="mono">${esc(wz.program || wz.found || m.executable)}</dd>
+      <dt>格式</dt><dd>${esc(m.formats.map((f) => FORMAT_NAMES[f] || f).join("、") || "无")}</dd>
+      <dt>试启动</dt><dd>${wz.test?.status === "done" ? "成功" : wz.test?.status === "failed" ? `<span class="bad">没成功</span>` : "没试"}</dd>
+      <dt>保存到</dt><dd class="mono">${esc(status?.config_dir || "配置目录")}/engines/${esc(m.id)}.toml</dd></dl></div>
+    ${wzNotices()}
+    ${wz.saveError ? `<p class="bad small">${esc(wz.saveError)}</p>` : ""}
+    <footer class="wz-foot"><button class="btn" data-wz="back">上一步</button><span style="flex:1"></span>
+      <button class="btn primary" data-wz="save">保存</button></footer>`;
+}
+
+function wzRemoteForm() {
+  const r = wz.remote;
+  return `<div class="wz-form">
+      <p class="wide small muted">连接另一台 Local Model Manager 时，请填写家庭局域网中的 OpenAI 地址和访问密钥。</p>
+      <label title="模型名将附加 @名称">名称<input class="glass-input" data-r="name" value="${esc(r.name)}" placeholder="例如 Ollama"></label>
+      <label class="wide">地址<input class="glass-input mono" data-r="base_url" value="${esc(r.base_url)}" placeholder="输入服务地址，例如 http://localhost:8080/v1">
+        <span class="row chips">${(wz.preset.examples || []).map((x) => `<button class="chip" data-example="${esc(x.base_url)}" data-ename="${esc(x.name)}">${esc(x.name)}</button>`).join("")}</span></label>
+      <label class="wide">API 密钥<input class="glass-input mono" type="password" data-r="api_key" value="${esc(r.api_key)}" placeholder="可选" autocomplete="off"></label>
+    </div>
+    <footer class="wz-foot"><button class="btn" data-wz="back">上一步</button><span style="flex:1"></span>
+      <button class="btn primary" data-wz="next" ${r.name.trim() && r.base_url.trim() ? "" : "disabled"}>测试连接</button></footer>`;
+}
+
+function wzRemoteTest() {
+  const r = wz.remote, res = r.result;
+  let box = `<div class="wz-progress glass-inset"><div class="spinner"></div><div class="small">正在连接 ${esc(r.base_url)}…</div></div>`;
+  if (res?.ok) box = `<div class="wz-result ok glass-inset"><b>已连接，共 ${res.models.length} 个模型</b>
+      ${res.lmm_catalog ? "<p>已识别 Local Model Manager。保存后自动同步共享模型、推理档位和上下文。可在「连接客户端」开启本机客户端的自动同步。</p>" : ""}
+      <div class="small mono">${res.models.slice(0, 30).map(esc).join("<br>")}${res.models.length > 30 ? "<br>…" : ""}</div>
+      <p class="small muted"><span class="mono">${esc(res.base_url)}</span></p></div>`;
+  else if (res?.error) box = `<div class="wz-result bad-box glass-inset"><b>${esc(engineErrorText(res.error))}</b><div class="small muted mono">${esc(res.error)}</div></div>`;
+  return `${box}<footer class="wz-foot"><button class="btn" data-wz="back">上一步</button><button class="btn" data-wz="retest">再试一次</button><span style="flex:1"></span>
+    <button class="btn primary" data-wz="next" ${res?.ok ? "" : "disabled"}>下一步</button></footer>`;
+}
+
+function wzRemoteSave() {
+  const r = wz.remote;
+  if (wz.saved) return `<div class="wz-result ok glass-inset"><b>已接入 ${esc(r.name)}</b></div>
+    <footer class="wz-foot"><span style="flex:1"></span><button class="btn primary" data-wz="close">完成</button></footer>`;
+  return `<div class="glass-inset wz-summary"><dl class="kv small"><dt>名称</dt><dd>${esc(r.name)}</dd><dt>地址</dt><dd class="mono">${esc(r.result?.base_url || r.base_url)}</dd>
+      <dt>密钥</dt><dd>${r.api_key ? "保存至本机配置目录" : "无"}</dd><dt>模型</dt><dd>${r.result?.models?.length ?? 0} 个</dd></dl></div>
+    ${wz.saveError ? `<p class="bad small">${esc(engineErrorText(wz.saveError))} <span class="muted">${esc(wz.saveError)}</span></p>` : ""}
+    <footer class="wz-foot"><button class="btn" data-wz="back">上一步</button><span style="flex:1"></span><button class="btn primary" data-wz="save">保存</button></footer>`;
+}
+
+// Reads the form into wz.manifest (the TOML text wins once the user edited it).
+function wzReadForm() {
+  const box = $("#wizard-box");
+  const m = wz.manifest;
+  const v = (f) => box.querySelector(`[data-f="${f}"]`)?.value ?? "";
+  wz.program = v("program").trim();
+  if (wz.tomlDirty) return;
+  m.name = v("name").trim();
+  const id = v("id").trim();
+  m.id = wz.idTouched ? id : slug(m.name) || id;
+  m.executable = v("executable").trim();
+  m.args = splitArgs(v("args"));
+  m.health_path = v("health_path").trim() || "/health";
+  m.formats = [...box.querySelectorAll("[data-fmt]")].filter((c) => c.checked).map((c) => c.dataset.fmt);
+  m.api = [...box.querySelectorAll("[data-api]")].filter((c) => c.checked).map((c) => c.dataset.api);
+}
+
+let wzTimer = null;
+function wzComposeSoon() { clearTimeout(wzTimer); wzTimer = setTimeout(wzCompose, 350); }
+
+async function wzCompose() {
+  if (!wz || !wz.manifest) return;
+  const body = wz.tomlDirty ? { toml: wz.toml, program_path: wz.program } : { manifest: wz.manifest, program_path: wz.program };
+  const keep = wz;
+  const manifest = wz.manifest;
+  try {
+    const r = await api("/lmm/engines/compose", { body });
+    if (wz !== keep || wz.manifest !== manifest) return;
+    wz.composeError = null;
+    wz.notices = r.notices || [];
+    wz.found = r.program_found || null;
+    if (wz.tomlDirty) wz.manifest = r.manifest;
+    else if (!wz.keepToml) wz.toml = r.toml;
+    wz.keepToml = false;
+  } catch (e) {
+    if (wz !== keep || wz.manifest !== manifest) return;
+    wz.composeError = e.message;
+  }
+  wzRefreshStep2();
+}
+
+// Updates the parts of step 2 that compose changes, without retyping what the user is typing.
+function wzRefreshStep2() {
+  if (!wz || wz.step !== 2 || wz.preset?.kind === "remote") return;
+  const box = $("#wizard-box");
+  const focus = document.activeElement;
+  const f = focus?.dataset?.f, sel = f ? [focus.selectionStart, focus.selectionEnd] : null;
+  const scroll = box.querySelector(".wz-body")?.scrollTop;
+  wzRender();
+  if (f) { const el = box.querySelector(`[data-f="${f}"]`); if (el) { el.focus(); try { el.setSelectionRange(...sel); } catch {} } }
+  if (scroll) box.querySelector(".wz-body").scrollTop = scroll;
+}
+
+function wzBind() {
+  const box = $("#wizard-box");
+  box.querySelectorAll("[data-f]").forEach((el) => el.addEventListener("input", () => {
+    if (el.dataset.f === "id") wz.idTouched = true;
+    wzReadForm();
+    if (el.dataset.f === "name" && !wz.idTouched) { const idEl = box.querySelector('[data-f="id"]'); if (idEl) idEl.value = wz.manifest.id; }
+    wzComposeSoon();
+  }));
+  box.querySelectorAll("[data-fmt],[data-api]").forEach((el) => el.addEventListener("change", () => { wzReadForm(); wzCompose(); }));
+  box.querySelectorAll("[data-ph]").forEach((el) => el.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    const a = box.querySelector('[data-f="args"]');
+    a.value = (a.value.trim() + " " + el.dataset.ph).trim();
+    wzReadForm(); wzCompose();
+  }));
+  const ta = $("#wz-toml");
+  if (ta) ta.addEventListener("input", () => { wz.toml = ta.value; if (!wz.tomlDirty) { wz.tomlDirty = true; wzRender(); const t2 = $("#wz-toml"); t2.focus(); t2.setSelectionRange(t2.value.length, t2.value.length); } wzComposeSoon(); });
+  box.querySelectorAll("[data-r]").forEach((el) => el.addEventListener("input", () => {
+    wz.remote[el.dataset.r] = el.value;
+    const next = box.querySelector('[data-wz="next"]');
+    if (next) next.disabled = !(wz.remote.name.trim() && wz.remote.base_url.trim());
+  }));
+  box.querySelectorAll("[data-example]").forEach((el) => el.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    wz.remote.base_url = el.dataset.example;
+    if (!wz.remote.name.trim()) wz.remote.name = el.dataset.ename.split(" ")[0];
+    wzRender();
+  }));
+  const sel = $("#wz-model");
+  if (sel) sel.addEventListener("change", () => { wz.model = sel.value; });
+  box.querySelectorAll("[data-preset]").forEach((el) => el.addEventListener("click", () => wzPickPreset(el.dataset.preset)));
+  box.querySelectorAll("[data-wz]").forEach((el) => el.addEventListener("click", (ev) => { ev.preventDefault(); wzAction(el.dataset.wz); }));
+}
+
+function wzPickPreset(id) {
+  const p = wz.presets.find((x) => x.id === id);
+  if (!p) return;
+  wz.preset = p;
+  wz.step = 2;
+  wz.test = null;
+  if (p.kind === "remote") { wzRender(); return; }
+  wz.manifest = JSON.parse(JSON.stringify(p.manifest));
+  wz.idTouched = id !== "custom";
+  wz.tomlDirty = false;
+  wzRender();
+  wzCompose();
+}
+
+async function wzAction(a) {
+  if (a === "close") { closeWizard(); renderEngines(); return; }
+  if (a === "back") {
+    if (wz.step === 2 && !wz.editId && !wz.builtin) {
+      wz.step = 1;
+      wz.preset = null;
+      wz.program = "";
+      wz.found = null;
+      wz.manifest = null;
+      wz.toml = "";
+      wz.notices = [];
+      wz.composeError = null;
+    } else if (wz.step > 2) { wz.step -= 1; wz.saveError = null; }
+    wzRender();
+    return;
+  }
+  if (a === "reset-toml") { wz.tomlDirty = false; wzCompose(); return; }
+  if (a === "check-toml") {
+    try { const r = await api("/lmm/engines/compose", { body: { toml: $("#wz-toml").value, program_path: wz.program } });
+      $("#wz-toml-msg").textContent = `格式正确：${r.manifest.name}`; }
+    catch (e) { $("#wz-toml-msg").textContent = `${engineErrorText(e.message)} ${e.message}`; }
+    return;
+  }
+  if (a === "pick") {
+    try {
+      const p = await pickPath(false, "选择引擎程序");
+      if (p) { wz.program = String(p); wzRender(); wzCompose(); }
+    } catch (e) { toast(e.message || String(e)); }
+    return;
+  }
+  if (a === "next") {
+    if (wz.preset?.kind === "remote") {
+      wz.step += 1;
+      if (wz.step === 3) return wzRemoteProbe();
+      wzRender();
+      return;
+    }
+    if (wz.step === 2) { wzReadForm(); await wzCompose(); if (wz.composeError) return; }
+    wz.step += 1;
+    wzRender();
+    return;
+  }
+  if (a === "retest") return wzRemoteProbe();
+  if (a === "test") return wzTest();
+  if (a === "save") return wz.preset?.kind === "remote" ? wzRemoteSaveNow() : wzSave();
+}
+
+async function wzTest() {
+  const keep = wz;
+  wz.test = { status: "running", progress: ["正在准备…"] };
+  wzRender();
+  try {
+    const { job } = await api("/lmm/engines/test", { body: { toml: wz.toml, program_path: wz.program, model_id: wz.model || null } });
+    for (;;) {
+      const j = await api(`/lmm/jobs/${job}`);
+      if (wz !== keep) return;
+      wz.test = j;
+      if (wz.step === 3) wzRender();
+      if (j.status !== "running") break;
+      await new Promise((r) => setTimeout(r, 700));
+    }
+  } catch (e) {
+    if (wz !== keep) return;
+    wz.test = { status: "failed", error: e.message };
+    wzRender();
+  }
+}
+
+async function wzSave() {
+  wz.saveError = null;
+  try {
+    const r = await api("/lmm/engines", { body: { toml: wz.toml, program_path: wz.program, replaces: wz.editId } });
+    wz.saved = (r.status || []).find((e) => e.id === wz.manifest.id) || {};
+    toast("已保存");
+    refreshModels();
+  } catch (e) { wz.saveError = `${engineErrorText(e.message)} ${e.message}`; }
+  wzRender();
+}
+
+async function wzRemoteProbe() {
+  const r = wz.remote;
+  r.result = null;
+  wzRender();
+  try { r.result = await api("/lmm/remotes/test", { body: { base_url: r.base_url.trim(), api_key: r.api_key || null } }); }
+  catch (e) { r.result = { error: e.message }; }
+  if (wz?.remote === r) wzRender();
+}
+
+async function wzRemoteSaveNow() {
+  const r = wz.remote;
+  wz.saveError = null;
+  try {
+    await api("/lmm/remotes", { body: { name: r.name.trim(), base_url: r.result?.base_url || r.base_url.trim(), api_key: r.api_key || null } });
+    wz.saved = true;
+    toast(`已接入 ${r.name}`);
+    refreshModels();
+  } catch (e) { wz.saveError = e.message; }
+  wzRender();
+}
+
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && wz && $("#ask").classList.contains("hidden") && wz.test?.status !== "running") closeWizard(); });

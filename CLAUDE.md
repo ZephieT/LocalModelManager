@@ -17,13 +17,16 @@
 cargo test --workspace                       # 工作区单元测试
 cargo clippy --all-targets -- -D warnings    # CI 要求零警告
 cargo fmt                                    # 格式见 rustfmt.toml（行宽 140）
-node --check ui/app.js                       # 界面脚本语法检查
+for f in ui/js/*.js; do node --check $f; done # 界面脚本语法检查
+(cd tools/ui-test && npm ci && npm test)     # 界面回归测试，先 cargo build -p modeld
 cargo check -p local-model-manager-app       # 桌面外壳；Linux 上要 webkit2gtk，macOS/Windows 直接可用
 cargo run -p modeld                          # 无界面运行，浏览器开 http://127.0.0.1:11500/
 cd app/src-tauri && cargo tauri build --bundles app,dmg   # 打包（只能在 Mac 上）
 ```
 
 不用真模型也能测加载流程：`tools/smoke/run.sh` 用一个假引擎（Python 写的，模拟 OpenAI 和 Anthropic 接口）和一个 4 KB 的小 GGUF，在临时配置目录里启动 modeld（端口 11599），脚本开头有 `curl` 示例。不要用开发机上的真实配置目录做实验。
+
+界面回归测试在 `tools/ui-test/`：每个测试文件用同一个假引擎在临时配置目录里起一个 modeld，用 jsdom 打开它提供的页面，点按钮、读 DOM，页面上有任何脚本错误就算失败。改了界面就跑一遍，新功能顺手加一个用例。测试只看页面上显示的内容和接口返回，不依赖脚本怎么分文件。
 
 ## 约定
 

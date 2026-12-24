@@ -36,6 +36,28 @@ export async function addModels(dir, names) {
   for (const name of names) await copyFile(path.join(smoke, "tiny-test-Q4_K_M.gguf"), path.join(dir, `${name}-Q4_K_M.gguf`));
 }
 
+async function launch(root, base) {
+  // Keep detection inside the temp directory: no real config, model caches or client settings.
+  const env = { ...process.env, HOME: root, LMM_CONFIG_DIR: root, XDG_CONFIG_HOME: root };
+  env.HF_HUB_CACHE = path.join(root, "hf-cache");
+  env.LLAMA_CACHE = path.join(root, "llama-cache");
+  const child = spawn(MODELD, [], { env, stdio: ["ignore", "pipe", "pipe"] });
+  child.output = "";
+  child.stdout.on("data", (d) => (child.output += d));
+  child.stderr.on("data", (d) => (child.output += d));
+  for (let i = 0; ; i++) {
+    if (child.exitCode !== null) throw new Error(`modeld stopped during startup:\n${child.output}`);
+    try {
+      if ((await fetch(base + "/lmm/status")).ok) return child;
+    } catch {}
+    if (i > 150) {
+      child.kill("SIGKILL");
+      throw new Error(`modeld did not start:\n${child.output}`);
+    }
+    await sleep(100);
+  }
+}
+
 export async function startModeld({ models = ["tiny-test"] } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "lmm-ui-"));
   const modelDir = path.join(root, "models");
@@ -51,28 +73,13 @@ export async function startModeld({ models = ["tiny-test"] } = {}) {
     `gateway_port = ${port}\nmodel_dirs = [${JSON.stringify(modelDir)}]\nprobe_ports = []\n` +
       `open_webui_db = ${JSON.stringify(path.join(root, "missing.db"))}\n[engine_paths]\nfake = ${JSON.stringify(engine)}\n`,
   );
-  // Keep detection inside the temp directory: no real config, model caches or client settings.
-  const env = { ...process.env, HOME: root, LMM_CONFIG_DIR: root, XDG_CONFIG_HOME: root };
-  env.HF_HUB_CACHE = path.join(root, "hf-cache");
-  env.LLAMA_CACHE = path.join(root, "llama-cache");
-  const child = spawn(MODELD, [], { env, stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
-  child.stdout.on("data", (d) => (output += d));
-  child.stderr.on("data", (d) => (output += d));
   const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; ; i++) {
-    if (child.exitCode !== null) throw new Error(`modeld stopped during startup:\n${output}`);
-    try {
-      if ((await fetch(base + "/lmm/status")).ok) break;
-    } catch {}
-    if (i > 150) throw new Error(`modeld did not start:\n${output}`);
-    await sleep(100);
-  }
+  let child = await launch(root, base);
   return {
     base,
     root,
     modelDir,
-    log: () => output,
+    log: () => child.output,
     // Stops modeld; the engine it started goes with it. Safe to call twice.
     async stop() {
       if (child.exitCode === null) {
@@ -80,6 +87,11 @@ export async function startModeld({ models = ["tiny-test"] } = {}) {
         await Promise.race([once(child, "exit"), sleep(5000)]);
         if (child.exitCode === null) child.kill("SIGKILL");
       }
+    },
+    // Starts modeld again on the same config directory and port, as after a crash or a restart.
+    async restart() {
+      await this.stop();
+      child = await launch(root, base);
     },
     async cleanup() {
       await this.stop();
