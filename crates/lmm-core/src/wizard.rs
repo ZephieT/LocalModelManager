@@ -317,7 +317,7 @@ pub async fn test_engine(
         }
         let n = body["usage"]["completion_tokens"].as_u64().unwrap_or(0) as f64;
         let secs = t0.elapsed().as_secs_f64();
-        r.gen_tps = body["timings"]["predicted_per_second"].as_f64().or((n > 0.0 && secs > 0.0).then(|| n / secs));
+        r.gen_tps = body["timings"]["predicted_per_second"].as_f64().or((n > 0.0 && secs > 0.0).then_some(n / secs));
         Ok::<(), anyhow::Error>(())
     }
     .await;
