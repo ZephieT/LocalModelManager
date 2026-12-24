@@ -173,6 +173,14 @@ impl Instance {
         }
     }
 
+    /// Memory the OS gets back when this engine stops. Mapped model files are
+    /// file cache, already part of the available count, so only the rest counts,
+    /// and never more than the estimate. 0 before the first measurement.
+    pub fn reclaimable(&self) -> u64 {
+        let resident = self.monitor.memory_bytes().unwrap_or(0).saturating_sub(self.monitor.mapped_bytes());
+        resident.min(self.held_memory())
+    }
+
     pub async fn view(&self) -> InstanceView {
         InstanceView {
             model_id: self.model_id.clone(),
@@ -604,18 +612,21 @@ impl Manager {
             if serial && pressure == Pressure::Warning && instance.held_memory() > 0 {
                 return ceiling;
             }
-            // File-backed pages can already be part of the OS available count.
-            let resident = instance.monitor.memory_bytes().unwrap_or(0).saturating_sub(instance.monitor.mapped_bytes());
-            reclaimable = reclaimable.saturating_add(resident.min(instance.held_memory()));
+            reclaimable = reclaimable.saturating_add(instance.reclaimable());
         }
         pressure_budget(ceiling, detect::hardware::available_memory(), reclaimable)
     }
 
-    pub fn launch_warning(&self, spec: &LaunchSpec, estimated: u64) -> Option<Warning> {
+    /// `freed` is memory that models stopped before this launch will give back.
+    /// A load passes 0 because it measures after stopping them; a preview passes
+    /// what `eviction_reclaim` expects.
+    pub fn launch_warning(&self, spec: &LaunchSpec, estimated: u64, freed: u64) -> Option<Warning> {
         if !self.hardware.unified_memory || spec.memory_limit.is_some() {
             return None;
         }
-        let available = detect::hardware::available_memory();
+        let measured = detect::hardware::available_memory();
+        // 0 means unknown; don't make a number up from the freed part alone.
+        let available = if measured == 0 { 0 } else { measured.saturating_add(freed) };
         if available == 0 || estimated <= available {
             return None;
         }
@@ -869,6 +880,16 @@ impl Manager {
         v.into_iter().map(|(m, _, e)| (m, e)).collect()
     }
 
+    /// Memory given back by the least recently used models that loading `id`
+    /// would stop to stay within `max_loaded_models`.
+    pub async fn eviction_reclaim(&self, id: &str) -> u64 {
+        let max = self.config.read().await.max_loaded_models;
+        let others = self.others_by_lru(id).await;
+        let excess = if max == 0 { 0 } else { (others.len() + 1).saturating_sub(max) };
+        let instances = self.instances.read().await;
+        others[..excess].iter().filter_map(|(m, _)| instances.get(m)).map(|i| i.reclaimable()).sum()
+    }
+
     /// Starts a model. Returns once the process is spawned; readiness is tracked in the background.
     /// With `max_loaded_models` reached, the least recently used models are unloaded first.
     pub async fn load(self: &Arc<Self>, id: &str, overrides: Option<LoadParams>, opts: LoadOptions) -> Result<LoadOutcome> {
@@ -983,9 +1004,6 @@ impl Manager {
             }
         }
 
-        if !warnings.iter().any(|w| w.code == "over_budget") {
-            warnings.extend(self.launch_warning(&spec, est));
-        }
         let context_source = self.context_origin(id, &spec).await;
         if remote && shared != spec.shared_model.as_ref() {
             return Err(ModelUnavailable.into());
@@ -1001,6 +1019,11 @@ impl Manager {
         }
         for other in &unloaded {
             self.unload_locked(other, !remote).await?;
+        }
+        // Measured after the stops above, so a switch compares against the
+        // memory the old model gave back, not what it held.
+        if !warnings.iter().any(|w| w.code == "over_budget") {
+            warnings.extend(self.launch_warning(&spec, est, 0));
         }
         let proc_ = process::spawn(&spec)?;
         let slots = slots_of(&params);
@@ -1504,6 +1527,72 @@ mod tests {
             cleaned: std::sync::Mutex::new((vec![], 0)),
             reserved: Arc::default(),
         })
+    }
+
+    fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
+        let inst = Instance {
+            model_id: id.into(),
+            engine_id: "llamacpp".into(),
+            port: None,
+            base_url: String::new(),
+            api_key: None,
+            api: vec!["openai".into()],
+            managed: true,
+            client_model: None,
+            in_use: AtomicU64::new(0),
+            shared_model: None,
+            remote_load: false,
+            state: RwLock::new(InstanceState::Ready),
+            upstream_model: RwLock::new(id.into()),
+            proc_: None,
+            logs: LogBuffer::default(),
+            command_line: String::new(),
+            params: LoadParams::default(),
+            est_memory_bytes: est,
+            failed: AtomicBool::new(false),
+            started_at: 0,
+            last_used: AtomicU64::new(last_used),
+            requests: AtomicU64::new(0),
+            warnings: vec![],
+            context: None,
+            context_source: "engine",
+            slots: None,
+            mapped_files: vec![],
+            monitor: Default::default(),
+        };
+        inst.monitor.push_sample(crate::monitor::ResourceSample {
+            t: 0,
+            disk_read_bytes: 0,
+            memory_bytes: resident,
+            vram_bytes: None,
+            mapped_bytes: mapped,
+            cpu_percent: 0.0,
+        });
+        Arc::new(inst)
+    }
+
+    #[tokio::test]
+    async fn a_switch_counts_memory_the_stopped_model_gives_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 24 * GIB_BYTES);
+        // Mapped model files are file cache and already count as available.
+        let old = loaded("old", 12 * GIB_BYTES, 2, 13 * GIB_BYTES, 3 * GIB_BYTES);
+        assert_eq!(old.reclaimable(), 10 * GIB_BYTES);
+        // Never more than the estimate.
+        assert_eq!(loaded("x", 4 * GIB_BYTES, 0, 9 * GIB_BYTES, 0).reclaimable(), 4 * GIB_BYTES);
+        mgr.instances.write().await.insert("old".into(), old);
+        mgr.instances.write().await.insert("older".into(), loaded("older", 2 * GIB_BYTES, 1, 2 * GIB_BYTES, 0));
+
+        mgr.config.write().await.max_loaded_models = 1;
+        assert_eq!(mgr.eviction_reclaim("big").await, 12 * GIB_BYTES);
+        // Two slots: only the least recently used one makes room.
+        mgr.config.write().await.max_loaded_models = 2;
+        assert_eq!(mgr.eviction_reclaim("big").await, 2 * GIB_BYTES);
+        mgr.config.write().await.max_loaded_models = 0;
+        assert_eq!(mgr.eviction_reclaim("big").await, 0);
+        // A model that is already loaded stops nothing for itself.
+        mgr.config.write().await.max_loaded_models = 2;
+        assert_eq!(mgr.eviction_reclaim("old").await, 0);
     }
 
     #[tokio::test]

@@ -2523,7 +2523,7 @@ async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: 
             "pressure_limited": budget < mgr.memory_budget().await,
             "in_use_bytes": mgr.memory_in_use().await,
             "kv_bytes": spec.kv_bytes, "projector_bytes": spec.projector_bytes,
-            "memory_warning": mgr.launch_warning(&spec, est),
+            "memory_warning": mgr.launch_warning(&spec, est, mgr.eviction_reclaim(&id).await),
             "gpu": gpu_preview(&mgr, &id, &spec).await,
         }))
         .into_response(),
