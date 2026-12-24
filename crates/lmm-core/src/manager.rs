@@ -16,6 +16,7 @@ use crate::detect::models::FolderReport;
 use crate::detect::running::probe_ports;
 use crate::detect::{self, CatalogEntry, Hardware, ModelFormat, RunningServer};
 use crate::engine::{self, EngineStatus, InstalledEngine, LaunchSpec};
+use crate::events::Draft;
 use crate::process::{self, LogBuffer, ProcHandle};
 use crate::remote::Catalog;
 use crate::sharing::{SharedModel, Sharing};
@@ -324,6 +325,8 @@ pub struct Manager {
     pub(crate) client_lock: Mutex<()>,
     pub(crate) clients_changed: tokio::sync::Notify,
     pub http: reqwest::Client,
+    /// What the manager did and why; read by `GET /lmm/events`.
+    pub events: crate::events::Events,
     job_seq: AtomicU64,
     /// When this manager process started, as the OS reports it (written to running.json).
     own_start: u64,
@@ -385,6 +388,7 @@ impl Manager {
             client_lock: Mutex::new(()),
             clients_changed: tokio::sync::Notify::new(),
             http,
+            events: crate::events::Events::new(),
             job_seq: AtomicU64::new(1),
             own_start: tokio::task::spawn_blocking(crate::orphans::own_start).await.unwrap_or(0),
             strays: Default::default(),
@@ -455,6 +459,7 @@ impl Manager {
         self.attach_external(&cfg, &found).await;
         *self.running_found.write().await = found;
         self.clients_changed.notify_one();
+        self.events.emit(Draft::new("models_changed", "models, engines and running servers were detected again").reason("rescan"));
     }
 
     /// Registers models of servers we didn't start, so the gateway can forward to them.
@@ -555,7 +560,9 @@ impl Manager {
         next.insert(id.to_string(), p);
         config::save_profiles(&self.config_dir, &next)?;
         *all = next;
+        drop(all);
         self.clients_changed.notify_one();
+        self.events.emit(Draft::new("profile_changed", format!("saved settings of {id}")).model(id));
         Ok(())
     }
 
@@ -926,7 +933,9 @@ impl Manager {
             }
         }
         // A failed or stopped instance is replaced.
-        self.instances.write().await.remove(id);
+        if self.instances.write().await.remove(id).is_some() {
+            self.events.emit(Draft::new("model_unloaded", unload_message(id, "cleared")).model(id).reason("cleared"));
+        }
         let entry = self.entry(id).await.ok_or_else(|| anyhow!("unknown model {id}"))?;
         if entry.is_draft {
             bail!("{id} is a draft model; pick it as the draft of a main model instead");
@@ -941,6 +950,8 @@ impl Manager {
         let others = self.others_by_lru(id).await;
         let excess = if cfg.max_loaded_models == 0 { 0 } else { (others.len() + 1).saturating_sub(cfg.max_loaded_models) };
         let (victims, staying) = others.split_at(excess);
+        // Unloaded because of max_loaded_models; the rest of `unloaded` makes room in memory.
+        let replaced = victims.len();
         unloaded.extend(victims.iter().map(|(id, _)| id.clone()));
         self.check_idle(&unloaded).await?;
 
@@ -1028,8 +1039,9 @@ impl Manager {
         if let Some(path) = &entry.path {
             anyhow::ensure!(path.exists(), "model file is missing");
         }
-        for other in &unloaded {
-            self.unload_locked(other, !remote).await?;
+        for (n, other) in unloaded.iter().enumerate() {
+            let reason = if n < replaced { "replaced" } else { "make_room" };
+            self.unload_locked(other, !remote, reason).await?;
         }
         // macOS VM statistics can lag about a second behind a process exit.
         if !unloaded.is_empty() && self.hardware.unified_memory {
@@ -1077,6 +1089,12 @@ impl Manager {
             self.clients_changed.notify_one();
         }
         self.save_running().await;
+        self.events.emit(
+            Draft::new("model_loading", format!("{id} is loading with {}", inst.engine_id))
+                .model(id)
+                .reason(if remote { "remote_request" } else { "request" })
+                .data(serde_json::json!({"engine_id": inst.engine_id, "estimated_bytes": est, "unloaded": unloaded})),
+        );
 
         let me = self.clone();
         let watch = inst.clone();
@@ -1098,6 +1116,7 @@ impl Manager {
                         me.clients_changed.notify_one();
                     }
                     tracing::info!("{} is ready on port {}", watch.model_id, spec.port);
+                    me.events.emit(Draft::new("model_ready", format!("{} is ready", watch.model_id)).model(&watch.model_id));
                 }
                 Err(e) => {
                     tracing::warn!("{} failed to load: {e}", watch.model_id);
@@ -1107,6 +1126,9 @@ impl Manager {
                     if !remote {
                         me.clients_changed.notify_one();
                     }
+                    me.events.emit(
+                        Draft::new("model_failed", format!("{} failed to load: {e}", watch.model_id)).model(&watch.model_id).reason("load"),
+                    );
                     return;
                 }
             }
@@ -1126,6 +1148,11 @@ impl Manager {
                     if !remote {
                         me.clients_changed.notify_one();
                     }
+                    me.events.emit(
+                        Draft::new("model_failed", format!("{} reported an error: {line}", watch.model_id))
+                            .model(&watch.model_id)
+                            .reason("fatal_log"),
+                    );
                     proc_.stop(Duration::from_secs(5)).await;
                     return;
                 }
@@ -1136,6 +1163,11 @@ impl Manager {
                     if !remote {
                         me.clients_changed.notify_one();
                     }
+                    me.events.emit(
+                        Draft::new("model_failed", format!("{}'s engine exited ({status})", watch.model_id))
+                            .model(&watch.model_id)
+                            .reason("exited"),
+                    );
                     return;
                 }
             }
@@ -1177,16 +1209,18 @@ impl Manager {
         if !force {
             self.check_idle(&[id.to_owned()]).await?;
         }
-        self.unload_locked(id, true).await
+        self.unload_locked(id, true, "user").await
     }
 
-    /// Unload with load_lock held and the entire victim set checked.
-    async fn unload_locked(&self, id: &str, notify: bool) -> Result<()> {
+    /// Unload with load_lock held and the entire victim set checked. `reason` goes
+    /// into the `model_unloaded` event: user, replaced, make_room or idle.
+    async fn unload_locked(&self, id: &str, notify: bool, reason: &'static str) -> Result<()> {
         let inst = self.instances.read().await.get(id).cloned().ok_or_else(|| anyhow!("{id} is not loaded"))?;
         if !inst.managed {
             bail!("{id} runs in another program; stop it there");
         }
         *inst.state.write().await = InstanceState::Stopping;
+        self.events.emit(Draft::new("model_unloading", format!("{id} is stopping")).model(id).reason(reason));
         if let Some(p) = &inst.proc_ {
             p.stop(Duration::from_secs(15)).await;
         }
@@ -1195,6 +1229,7 @@ impl Manager {
         if notify {
             self.clients_changed.notify_one();
         }
+        self.events.emit(Draft::new("model_unloaded", unload_message(id, reason)).model(id).reason(reason));
         Ok(())
     }
 
@@ -1212,6 +1247,9 @@ impl Manager {
         futures_util::future::join_all(stops).await;
         self.instances.write().await.retain(|_, i| !i.managed);
         self.save_running().await;
+        for inst in &list {
+            self.events.emit(Draft::new("model_unloaded", unload_message(&inst.model_id, "quit")).model(&inst.model_id).reason("quit"));
+        }
     }
 
     /// Writes running.json: the engines this manager runs, so a later run can stop
@@ -1301,7 +1339,15 @@ impl Manager {
             return;
         }
         let found = tokio::task::spawn_blocking(move || crate::orphans::find_strays(&engines, &ours, &files)).await.unwrap_or_default();
+        let pids = |list: &[crate::orphans::Stray]| list.iter().map(|s| s.pid).collect::<std::collections::BTreeSet<_>>();
+        let changed = pids(&self.strays.read().unwrap()) != pids(&found);
         *self.strays.write().unwrap() = found;
+        if changed {
+            let n = self.strays.read().unwrap().len();
+            self.events.emit(
+                Draft::new("strays_changed", format!("{n} engine processes run without a manager")).data(serde_json::json!({"count": n})),
+            );
+        }
     }
 
     /// Re-checks for stray engines every ten seconds.
@@ -1334,7 +1380,7 @@ impl Manager {
                 let idle = now().saturating_sub(i.last_used.load(Ordering::Relaxed));
                 if *i.state.read().await == InstanceState::Ready && idle > mins.saturating_mul(60) {
                     tracing::info!("unloading {} after {} idle minutes", i.model_id, mins);
-                    let _ = self.unload_locked(&i.model_id, !i.remote_load).await;
+                    let _ = self.unload_locked(&i.model_id, !i.remote_load, "idle").await;
                 }
             }
         }
@@ -1355,28 +1401,44 @@ impl Manager {
                 started_at: now(),
             },
         );
+        self.events
+            .emit(Draft::new("job_started", format!("{kind} started for {model_id}")).model(model_id).job(&id).reason(job_kind(kind)));
         id
     }
 
     pub async fn job_progress(&self, id: &str, line: impl Into<String>) {
-        if let Some(j) = self.jobs.write().await.get_mut(id) {
-            j.progress.push(line.into());
-        }
+        let line = line.into();
+        let Some((kind, model)) = self.jobs.write().await.get_mut(id).map(|j| {
+            j.progress.push(line.clone());
+            (j.kind.clone(), j.model_id.clone())
+        }) else {
+            return;
+        };
+        self.events.emit(Draft::new("job_progress", line).model(model).job(id).reason(job_kind(&kind)));
     }
 
     pub async fn job_finish(&self, id: &str, result: Result<serde_json::Value>) {
-        if let Some(j) = self.jobs.write().await.get_mut(id) {
-            match result {
+        let Some((kind, model, status, message)) = self.jobs.write().await.get_mut(id).map(|j| {
+            let message = match result {
                 Ok(v) => {
                     j.status = "done".into();
                     j.result = Some(v);
+                    format!("{} finished for {}", j.kind, j.model_id)
                 }
                 Err(e) => {
                     j.status = "failed".into();
+                    let m = format!("{} failed for {}: {e}", j.kind, j.model_id);
                     j.error = Some(e.to_string());
+                    m
                 }
-            }
-        }
+            };
+            (j.kind.clone(), j.model_id.clone(), j.status.clone(), message)
+        }) else {
+            return;
+        };
+        self.events.emit(
+            Draft::new("job_finished", message).model(model).job(id).reason(job_kind(&kind)).data(serde_json::json!({"status": status})),
+        );
     }
 
     /// Model ids the gateway can serve: loaded ones, plus all main models when auto_load is on.
@@ -1477,6 +1539,27 @@ impl Manager {
     }
 }
 
+/// The `reason` of job events: the job's kind, as a static string.
+fn job_kind(kind: &str) -> &'static str {
+    match kind {
+        "bench" => "bench",
+        "autotune" => "autotune",
+        "engine-test" => "engine_test",
+        _ => "other",
+    }
+}
+
+fn unload_message(id: &str, reason: &str) -> String {
+    match reason {
+        "replaced" => format!("{id} was unloaded to make way for another model (max_loaded_models)"),
+        "make_room" => format!("{id} was unloaded to free memory for another model"),
+        "idle" => format!("{id} was unloaded after its idle limit"),
+        "quit" => format!("{id} was unloaded because the app is quitting"),
+        "cleared" => format!("{id}'s failed instance was cleared before loading it again"),
+        _ => format!("{id} was unloaded"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1536,6 +1619,7 @@ mod tests {
             client_lock: Mutex::new(()),
             clients_changed: tokio::sync::Notify::new(),
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            events: crate::events::Events::new(),
             job_seq: AtomicU64::new(1),
             own_start: 0,
             strays: Default::default(),
@@ -1584,6 +1668,35 @@ mod tests {
             cpu_percent: 0.0,
         });
         Arc::new(inst)
+    }
+
+    #[tokio::test]
+    async fn unloads_and_jobs_say_why_in_the_event_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 24 * GIB_BYTES);
+        mgr.instances.write().await.insert("a".into(), loaded("a", GIB_BYTES, 1, GIB_BYTES, 0));
+        mgr.unload("a").await.unwrap();
+        let job = mgr.new_job("autotune", "a").await;
+        mgr.job_progress(&job, "trial 1").await;
+        mgr.job_finish(&job, Err(anyhow!("no luck"))).await;
+        let engine_test = mgr.new_job("engine-test", "").await;
+        let got: Vec<_> = mgr.events.recent().iter().map(|e| (e.code, e.reason, e.model_id.clone(), e.job_id.clone())).collect();
+        let a = Some("a".to_string());
+        let j = Some(job.clone());
+        assert_eq!(
+            got,
+            vec![
+                ("model_unloading", Some("user"), a.clone(), None),
+                ("model_unloaded", Some("user"), a.clone(), None),
+                ("job_started", Some("autotune"), a.clone(), j.clone()),
+                ("job_progress", Some("autotune"), a.clone(), j.clone()),
+                ("job_finished", Some("autotune"), a, j),
+                ("job_started", Some("engine_test"), None, Some(engine_test)),
+            ]
+        );
+        let finished = &mgr.events.recent()[4];
+        assert_eq!(finished.data.as_ref().unwrap()["status"], "failed");
+        assert!(finished.message.contains("no luck"));
     }
 
     #[tokio::test]

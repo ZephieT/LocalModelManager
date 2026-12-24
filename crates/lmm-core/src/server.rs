@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::clients::{self, Action, Client, ClientModel};
 use crate::config::{LoadParams, ModelProfile};
 use crate::engine;
+use crate::events::{Draft, Replay};
 use crate::manager::{InstanceState, LoadOptions, Manager, ModelBusy, ModelUnavailable, NotEnoughMemory, RequestLease};
 use crate::tune;
 use crate::{config, monitor, sharing};
@@ -84,6 +85,8 @@ pub(crate) fn lan_router(mgr: Shared) -> Router {
 pub fn router(mgr: Shared) -> Router {
     let manage = Router::new()
         .route("/lmm/status", get(status))
+        .route("/lmm/events", get(events))
+        .route("/lmm/events/recent", get(events_recent))
         .route("/lmm/updates/check", post(check_updates))
         .route("/lmm/sharing", get(sharing_get).put(sharing_put))
         .route("/lmm/sharing/devices", post(|s, Json(edit)| device_edit(s, None, Some(edit))))
@@ -154,6 +157,7 @@ pub fn router(mgr: Shared) -> Router {
 /// The page's scripts, in the order `ui/index.html` loads them.
 const UI_SCRIPTS: &[(&str, &str)] = &[
     ("core.js", include_str!("../../../ui/js/core.js")),
+    ("events.js", include_str!("../../../ui/js/events.js")),
     ("models.js", include_str!("../../../ui/js/models.js")),
     ("folders.js", include_str!("../../../ui/js/folders.js")),
     ("drawer.js", include_str!("../../../ui/js/drawer.js")),
@@ -1582,6 +1586,66 @@ async fn check_updates() -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct EventsQuery {
+    /// For clients that can't set `Last-Event-ID` (a fresh `EventSource`).
+    last_id: Option<String>,
+}
+
+fn sse_event(e: &crate::events::Event) -> axum::response::sse::Event {
+    axum::response::sse::Event::default().id(e.id.clone()).json_data(e).unwrap_or_default()
+}
+
+/// A synthetic event: sent to one client, not kept for replay.
+fn sse_notice(mgr: &Manager, id: &str, code: &'static str, message: &str) -> axum::response::sse::Event {
+    let e = crate::events::Event {
+        id: id.to_owned(),
+        seq: 0,
+        at_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+        code,
+        message: message.to_owned(),
+        model_id: None,
+        reason: None,
+        job_id: None,
+        data: Some(json!({"boot": mgr.events.boot(), "version": env!("CARGO_PKG_VERSION")})),
+    };
+    sse_event(&e)
+}
+
+/// `GET /lmm/events`: server-sent events. Starts with `connected`, then what the
+/// client missed since `Last-Event-ID` (or one `resync`), then live events.
+async fn events(State(mgr): State<Shared>, headers: HeaderMap, Query(q): Query<EventsQuery>) -> Response {
+    use axum::response::sse::{KeepAlive, Sse};
+    use tokio::sync::broadcast::error::RecvError;
+
+    let last = headers.get("last-event-id").and_then(|v| v.to_str().ok()).map(str::to_owned).or(q.last_id);
+    let (replay, rx, newest) = mgr.events.resume(last.as_deref());
+    let mut first = vec![sse_notice(&mgr, &newest, "connected", "event stream connected")];
+    match replay {
+        Replay::Missed(list) => first.extend(list.iter().map(|e| sse_event(e))),
+        Replay::Resync => first.push(sse_notice(&mgr, &newest, "resync", "some events were missed; read the state again")),
+    }
+    let live = futures_util::stream::unfold((rx, mgr.clone()), |(mut rx, mgr)| async move {
+        let item = match rx.recv().await {
+            Ok(e) => sse_event(&e),
+            Err(RecvError::Lagged(_)) => sse_notice(&mgr, &mgr.events.last_id(), "resync", "some events were missed; read the state again"),
+            Err(RecvError::Closed) => return None,
+        };
+        Some((item, (rx, mgr)))
+    });
+    let closing = mgr.clone();
+    let stream = futures_util::stream::iter(first)
+        .chain(live)
+        .map(Ok::<_, std::convert::Infallible>)
+        .take_until(async move { closing.events.closed().await });
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+/// `GET /lmm/events/recent`: the kept events, oldest first.
+async fn events_recent(State(mgr): State<Shared>) -> Response {
+    Json(json!({"last_id": mgr.events.last_id(), "events": mgr.events.recent().iter().map(|e| &**e).collect::<Vec<_>>()})).into_response()
+}
+
 async fn status(State(mgr): State<Shared>) -> Response {
     let cfg = mgr.config.read().await.clone();
     let measured = mgr.memory_measured().await;
@@ -1724,6 +1788,7 @@ async fn edit_model_dir(State(mgr): State<Shared>, Json(edit): Json<FolderEdit>)
     let found = mgr.running_found.read().await.clone();
     mgr.attach_external(&cfg, &found).await;
     mgr.clients_changed.notify_one();
+    mgr.events.emit(Draft::new("models_changed", "model folders changed").reason("folders"));
     model_dirs(State(mgr.clone())).await
 }
 
@@ -2214,6 +2279,10 @@ async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) ->
     }
     s.apply(&mut *mgr.config.write().await);
     mgr.clients_changed.notify_one();
+    let cfg = mgr.config.read().await;
+    let data = json!({"auto_load": cfg.auto_load, "max_loaded_models": cfg.max_loaded_models});
+    drop(cfg);
+    mgr.events.emit(Draft::new("settings_changed", "app settings changed").data(data));
     status(State(mgr.clone())).await
 }
 

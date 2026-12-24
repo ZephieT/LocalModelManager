@@ -144,6 +144,8 @@ function renderMonitor() {
 async function pollMonitor(run) {
   const live = () => run === mon && tab === "monitor" && current === run.id && !$("#drawer").classList.contains("hidden");
   if (!live()) return;
+  // A hidden window reads nothing; the charts catch up from the manager's history when it shows again.
+  if (document.hidden) { run.timer = setTimeout(pollMonitor, 1000, run); return; }
   let d = null;
   try {
     d = await api(`/lmm/models/${encodeURIComponent(run.id)}/monitor?logs_since=${run.logNext}`);

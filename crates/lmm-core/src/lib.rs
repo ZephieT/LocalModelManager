@@ -5,6 +5,7 @@ mod clients;
 pub mod config;
 pub mod detect;
 pub mod engine;
+pub mod events;
 pub mod manager;
 pub mod monitor;
 mod open_webui;
@@ -80,6 +81,8 @@ pub async fn serve_on(
     let mgr_for_shutdown = mgr.clone();
     let stop = async move {
         shutdown.await;
+        // Open event streams never end by themselves; graceful shutdown waits for them.
+        mgr_for_shutdown.events.close();
         lan.abort();
         remotes.abort();
         mgr_for_shutdown.sharing.lock().await.shutdown();

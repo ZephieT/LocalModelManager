@@ -81,6 +81,8 @@ pub(crate) async fn watch(mgr: Arc<Manager>) {
             let found = mgr.running_found.read().await.clone();
             mgr.register_external(&servers, &found, &remotes).await;
             mgr.clients_changed.notify_one();
+            drop(remotes);
+            mgr.events.emit(crate::events::Draft::new("models_changed", "a connected server's model list changed").reason("remote"));
         }
     }
 }
