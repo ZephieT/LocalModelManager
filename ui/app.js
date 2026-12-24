@@ -162,7 +162,7 @@ async function refreshStatus() {
   const m = status.memory;
   const modelBytes = m.measured_bytes ?? m.in_use_bytes;
   const mapped = m.measured_mapped_bytes || 0;
-  const mappedLine = mapped > 256 * MiB ? `\n其中 ${gb(mapped)} 是映射进内存的模型文件（llama.cpp 默认这样读模型）。活动监视器把这部分算在“已缓存文件”里，不算在进程的“内存”列，所以那里看到的会少这么多。` : "";
+  const mappedLine = mapped > 256 * MiB ? `\n其中 ${gb(mapped)} 是映射进内存的模型文件（llama.cpp 默认这样读模型）。活动监视器进程的“内存”列不算这部分，所以那里看到的会少这么多。` : "";
   const lines = [`系统可用内存 ${gb(m.available_bytes)}`];
   if (modelBytes > 0) {
     lines.push(`模型占用 ${gb(modelBytes)}（采样前按估算值计）${mappedLine}`, `加载时的估算 ${gb(m.in_use_bytes)}`);
@@ -1173,7 +1173,7 @@ function memNote(proc, d) {
   const cpu = `CPU ${proc.cpu_percent.toFixed(0)}%`;
   const mapped = proc.mapped_bytes || 0;
   if (mapped > 256 * MiB) {
-    const why = `其中 ${gb(mapped)} 是映射进内存的模型文件。活动监视器把它算在“已缓存文件”里，所以进程的“内存”列只显示 ${gb(proc.memory_bytes - mapped)}。加载时估算 ${gb(d.est_memory_bytes)}。`;
+    const why = `其中 ${gb(mapped)} 是映射进内存的模型文件。活动监视器进程的“内存”列不算它，所以只显示 ${gb(proc.memory_bytes - mapped)}。加载时估算 ${gb(d.est_memory_bytes)}。`;
     return `<span title="${esc(why)}">${cpu}，映射 ${gb(mapped)}</span>`;
   }
   return `${cpu}，预估 ${gb(d.est_memory_bytes)}`;
