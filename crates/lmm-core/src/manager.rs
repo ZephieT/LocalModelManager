@@ -691,8 +691,7 @@ impl Manager {
         }
         let total = self.hardware.total_memory_bytes;
         let avail = detect::hardware::available_memory();
-        // 0 means the OS didn't tell us; say nothing rather than raise a false alarm.
-        if total > 0 && avail > 0 && avail < total / 20 {
+        if detect::hardware::memory_low(total, avail, detect::hardware::memory_pressure(), self.hardware.unified_memory) {
             out.push(Warning {
                 code: "system_memory_low".into(),
                 message: format!(
