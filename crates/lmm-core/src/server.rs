@@ -500,6 +500,7 @@ fn inference_fields(v: &Value, chat: bool) -> bool {
                 | "truncation"
                 | "previous_response_id"
                 | "options"
+                | "output_config"
                 | "format"
                 | "images"
                 | "keep_alive"
@@ -509,6 +510,12 @@ fn inference_fields(v: &Value, chat: bool) -> bool {
     }
     if let Some(tools) = fields.get("tools").and_then(Value::as_array) {
         if tools.iter().any(|tool| !matches!(tool.get("type").and_then(Value::as_str), None | Some("function" | "custom"))) {
+            return false;
+        }
+    }
+    // Anthropic's output settings: effort (mapped by anthropic_reasoning) and a response format.
+    if let Some(config) = fields.get("output_config") {
+        if !config.as_object().is_some_and(|c| c.keys().all(|k| matches!(k.as_str(), "effort" | "format"))) {
             return false;
         }
     }
@@ -576,6 +583,100 @@ async fn chat_instance(mgr: &Shared, id: &str, remote: bool, body: &mut Value, o
         }
     }
     mgr.instance_for(id, remote).await
+}
+
+// The Anthropic Messages fields that choose reasoning: `thinking.type` and `output_config.effort`.
+fn anthropic_choice(body: &Value) -> Result<(Option<String>, Option<bool>), InvalidReasoning> {
+    let effort = match &body["output_config"]["effort"] {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        _ => return Err(InvalidReasoning),
+    };
+    let thinking = match &body["thinking"] {
+        Value::Null => None,
+        t => match t["type"].as_str() {
+            Some("enabled" | "adaptive") => Some(true),
+            Some("disabled") => Some(false),
+            _ => return Err(InvalidReasoning),
+        },
+    };
+    Ok((effort, thinking))
+}
+
+fn anthropic_reasoning(model: &ClientModel, effort: Option<&str>, thinking: Option<bool>) -> Result<Option<Value>, InvalidReasoning> {
+    match &model.reasoning {
+        None if effort.is_some() => Err(InvalidReasoning),
+        None => Ok(None),
+        Some(controls) => controls.anthropic(effort, thinking).ok_or(InvalidReasoning),
+    }
+}
+
+/// Engines turn an Anthropic request into a chat template call. llama.cpp only
+/// forwards `chat_template_kwargs` there and ignores `thinking.type`, so put the
+/// checked choice into the template arguments, as the OpenAI path does.
+fn apply_anthropic_reasoning(body: &mut Value, options: &Value, engine: &str) {
+    let Some(fields) = body.as_object_mut() else { return };
+    let mut kwargs = match fields.remove("chat_template_kwargs") {
+        Some(Value::Object(existing)) => existing,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(Value::Object(chosen)) = options.get("chat_template_kwargs") {
+        kwargs.extend(chosen.clone());
+    }
+    let effort = options.get("reasoning_effort").cloned();
+    let off = effort.as_ref().is_some_and(|level| matches!(level.as_str(), Some("off" | "none")));
+    if let Some(level) = &effort {
+        kwargs.insert("reasoning_effort".into(), level.clone());
+        if off {
+            kwargs.insert("enable_thinking".into(), json!(false));
+        }
+    }
+    if !kwargs.is_empty() {
+        fields.insert("chat_template_kwargs".into(), Value::Object(kwargs));
+    }
+    let config = fields.entry("output_config").or_insert_with(|| json!({}));
+    if let Some(config) = config.as_object_mut() {
+        match effort {
+            // llama.cpp would check output_config.effort again against its own
+            // reading of the template, and drop a level it doesn't recognize.
+            // splash rejects off and none there; the template arguments turn thinking off.
+            Some(level) if engine != "llamacpp" && !off => {
+                config.insert("effort".into(), level);
+            }
+            _ => {
+                config.remove("effort");
+            }
+        }
+        if config.is_empty() {
+            fields.remove("output_config");
+        }
+    }
+}
+
+async fn messages_instance(mgr: &Shared, id: &str, remote: bool, body: &mut Value) -> anyhow::Result<(RequestLease, Option<Value>)> {
+    // Not an Anthropic field. Engines ignore it here; never forward it unchecked.
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("reasoning_effort");
+    }
+    let (effort, thinking) = anthropic_choice(body)?;
+    if effort.is_none() && thinking.is_none() {
+        return Ok((mgr.instance_for(id, remote).await?, None));
+    }
+    if remote {
+        let mut mapped = None;
+        let lease = mgr
+            .checked_instance_for(id, true, |model| {
+                mapped = anthropic_reasoning(model, effort.as_deref(), thinking)?;
+                sharing::record_model(id, effort.as_deref().or(thinking.map(|on| if on { "on" } else { "off" })));
+                Ok(())
+            })
+            .await?;
+        return Ok((lease, mapped));
+    }
+    // A local client still reaches the engine unchanged when the template reader can't tell.
+    let model = clients::local_model(mgr, id, "", Client::OpenCode).await;
+    let mapped = anthropic_reasoning(&model, effort.as_deref(), thinking).ok().flatten();
+    Ok((mgr.instance_for(id, remote).await?, mapped))
 }
 
 #[derive(Deserialize)]
@@ -648,7 +749,17 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     if remote && !inference_fields(&v, chat) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
     }
-    let lease = if chat { chat_instance(&mgr, &model, remote, &mut v, false).await } else { mgr.instance_for(&model, remote).await };
+    let mut reasoning = None;
+    let lease = if chat {
+        chat_instance(&mgr, &model, remote, &mut v, false).await
+    } else if suffix == "/messages" {
+        messages_instance(&mgr, &model, remote, &mut v).await.map(|(lease, mapped)| {
+            reasoning = mapped;
+            lease
+        })
+    } else {
+        mgr.instance_for(&model, remote).await
+    };
     let inst = match lease {
         Ok(i) => i,
         Err(e) => return request_error(e, remote),
@@ -656,6 +767,9 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     let anthropic = suffix.starts_with("/messages");
     if anthropic && !inst.api.iter().any(|a| a == "anthropic") {
         return err(StatusCode::BAD_REQUEST, format!("{} runs on {}, which has no Anthropic Messages API", inst.model_id, inst.engine_id));
+    }
+    if let Some(options) = &reasoning {
+        apply_anthropic_reasoning(&mut v, options, &inst.engine_id);
     }
     if let Some(obj) = v.as_object_mut() {
         if sampling && !anthropic {
@@ -2561,6 +2675,48 @@ async fn job_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Response 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_reasoning_goes_into_template_arguments() {
+        assert_eq!(
+            anthropic_choice(&json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}})).unwrap(),
+            (Some("high".into()), Some(true))
+        );
+        assert_eq!(anthropic_choice(&json!({"thinking":{"type":"disabled"}})).unwrap(), (None, Some(false)));
+        assert!(anthropic_choice(&json!({"output_config":{"effort":3}})).is_err());
+        assert!(anthropic_choice(&json!({"thinking":{}})).is_err());
+        assert!(anthropic_reasoning(&ClientModel::default(), Some("high"), None).is_err());
+        assert_eq!(anthropic_reasoning(&ClientModel::default(), None, Some(true)).unwrap(), None);
+
+        let options = json!({"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":true}});
+        let request = json!({"model":"m","output_config":{"effort":"high"},"chat_template_kwargs":{"keep":1}});
+        let mut llama = request.clone();
+        apply_anthropic_reasoning(&mut llama, &options, "llamacpp");
+        assert_eq!(llama, json!({"model":"m","chat_template_kwargs":{"keep":1,"enable_thinking":true,"reasoning_effort":"high"}}));
+        let mut other = request.clone();
+        apply_anthropic_reasoning(&mut other, &options, "splash");
+        assert_eq!(other["output_config"], json!({"effort":"high"}));
+        let mut splash_off = json!({"output_config":{"effort":"off"}});
+        apply_anthropic_reasoning(&mut splash_off, &json!({"reasoning_effort":"off"}), "splash");
+        assert_eq!(splash_off, json!({"chat_template_kwargs":{"reasoning_effort":"off","enable_thinking":false}}));
+        let mut off = json!({"output_config":{"effort":"none","format":{}}});
+        apply_anthropic_reasoning(&mut off, &json!({"reasoning_effort":"none"}), "llamacpp");
+        assert_eq!(off, json!({"output_config":{"format":{}},"chat_template_kwargs":{"reasoning_effort":"none","enable_thinking":false}}));
+    }
+
+    #[test]
+    fn remote_anthropic_output_config_only_carries_effort_and_format() {
+        let base = json!({"model":"m","messages":[]});
+        let with = |config: Value| {
+            let mut v = base.clone();
+            v["output_config"] = config;
+            inference_fields(&v, false)
+        };
+        assert!(with(json!({"effort":"high"})));
+        assert!(with(json!({"effort":"low","format":{"type":"json_schema"}})));
+        assert!(!with(json!({"effort":"high","task_budget":1})));
+        assert!(!with(json!("high")));
+    }
 
     #[test]
     fn stream_errors_do_not_disclose_engine_diagnostics() {

@@ -137,6 +137,27 @@ impl Reasoning {
         }
         self.toggle.then(|| json!({"chat_template_kwargs":{"enable_thinking":enabled}}))
     }
+
+    // Anthropic clients send `thinking` on or off and `output_config.effort`.
+    // Returns None for a choice this template rejects, Some(None) to keep the
+    // template default. Anthropic clients send `thinking` by habit, so an on/off
+    // switch the template can't express is not an error.
+    pub fn anthropic(&self, effort: Option<&str>, thinking: Option<bool>) -> Option<Option<Value>> {
+        let Some(effort) = effort else {
+            return Some(thinking.and_then(|on| self.request(None, Some(on))));
+        };
+        let off = matches!(effort, "off" | "none");
+        if thinking.is_some_and(|on| on == off) {
+            return None;
+        }
+        // An on/off template has no strength. Any named effort means thinking on,
+        // including the `on` that our catalog lists for it.
+        if self.levels.is_empty() {
+            let known = effort == "on" || LEVELS.contains(&effort);
+            return known.then(|| self.request(None, Some(!off))).flatten().map(Some);
+        }
+        self.request(Some(effort), None).map(Some)
+    }
 }
 
 // The code inside each `{{ }}` and `{% %}` block, skipping `{# #}` comments.
@@ -275,6 +296,32 @@ mod tests {
 
     fn levels(template: &str) -> Option<Vec<String>> {
         Reasoning::from_template(template, None).map(|r| r.levels)
+    }
+
+    #[test]
+    fn anthropic_effort_and_thinking_map_to_template_options() {
+        let levels = Reasoning { toggle: true, levels: vec!["off".into(), "low".into(), "high".into()], default: None };
+        let on_off = Reasoning { toggle: true, levels: vec![], default: None };
+        let fixed = Reasoning { toggle: false, levels: vec!["low".into(), "high".into()], default: None };
+        assert_eq!(
+            levels.anthropic(Some("high"), Some(true)),
+            Some(Some(json!({"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":true}})))
+        );
+        assert_eq!(levels.anthropic(Some("off"), None).unwrap().unwrap()["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(levels.anthropic(Some("max"), None), None);
+        assert_eq!(levels.anthropic(Some("high"), Some(false)), None);
+        assert_eq!(levels.anthropic(Some("off"), Some(true)), None);
+        assert_eq!(levels.anthropic(None, None), Some(None));
+        // Any named effort turns an on/off template on; an unknown word does not.
+        assert_eq!(on_off.anthropic(Some("medium"), None), Some(Some(json!({"chat_template_kwargs":{"enable_thinking":true}}))));
+        assert_eq!(on_off.anthropic(None, Some(false)), Some(Some(json!({"chat_template_kwargs":{"enable_thinking":false}}))));
+        assert_eq!(on_off.anthropic(Some("on"), None), Some(Some(json!({"chat_template_kwargs":{"enable_thinking":true}}))));
+        assert_eq!(on_off.anthropic(Some("on"), Some(false)), None);
+        assert_eq!(on_off.anthropic(Some("turbo"), None), None);
+        assert_eq!(levels.anthropic(Some("on"), None), None);
+        // A template without a switch keeps its default when a client sends one.
+        assert_eq!(fixed.anthropic(None, Some(false)), Some(None));
+        assert_eq!(fixed.anthropic(Some("high"), Some(true)), Some(Some(json!({"reasoning_effort":"high"}))));
     }
 
     #[test]

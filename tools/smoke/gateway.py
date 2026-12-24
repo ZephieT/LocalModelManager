@@ -342,6 +342,7 @@ def exercise(base, lan, pair=None):
             assert record["test_id"] == response.headers["x-lmm-test-id"] and record["gen_tps"] > 0
             assert int(response.headers["x-lmm-load-ms"]) >= 0
         call(client, CHAT, chat("fake-upstream"), key=key, expected=404)
+        check_anthropic_reasoning(base, client, key)
         assert call(client, "/v1/messages", chat(B), key=key)["content"]
         assert call(client, "/api/chat", {**chat(B), "stream": False}, key=key)["done"]
         call(base, "/lmm/sharing", {"enabled": True, "models": [A]}, method="PUT")
@@ -356,6 +357,52 @@ def exercise(base, lan, pair=None):
         call(client, "/v1/models", key=key, expected=401)
         call(client + "/opencode", CHAT, chat(A + ":high"), key=key, expected=401)
         call(base, "/lmm/sharing", {"enabled": False}, method="PUT")
+
+
+def check_anthropic_reasoning(base, client, key):
+    """Anthropic clients choose reasoning with thinking.type and output_config.effort."""
+
+    def seen(model, fields, expected=200):
+        answer = call(client, "/v1/messages", {**chat(model), "max_tokens": 16, **fields}, key=key, expected=expected)
+        return answer["seen"] if expected == 200 else answer
+
+    on_off = {"enable_thinking": False}
+    # B's template only has an on/off switch: any named effort means thinking on.
+    assert seen(B, {"thinking": {"type": "disabled"}})["chat_template_kwargs"] == on_off
+    both = seen(B, {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
+    # llama.cpp reads only chat_template_kwargs here, so the effort is not sent twice.
+    assert both["chat_template_kwargs"] == {"enable_thinking": True} and "output_config" not in both
+    # The catalog lists off and on for such a model, so both are accepted here too.
+    assert seen(B, {"output_config": {"effort": "on"}})["chat_template_kwargs"] == {"enable_thinking": True}
+    assert seen(B, {"output_config": {"effort": "low", "format": {"type": "json_schema", "schema": {}}}})["output_config"] == {
+        "format": {"type": "json_schema", "schema": {}}
+    }
+    recent = call(base, "/lmm/sharing/recent")[0]
+    assert recent["api"] == "Anthropic" and recent["effort"] == "low" and recent["model"] == B
+    # Images reach the engine as Anthropic content blocks.
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+    photo = {"messages": [{"role": "user", "content": [image, {"type": "text", "text": "what is this?"}]}]}
+    assert seen(B, photo)["images"] == 1
+    # A's template checks the level against an allowlist.
+    assert seen(A, {"thinking": {"type": "enabled", "budget_tokens": 2048}, "output_config": {"effort": "xhigh"}}) == {
+        "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "xhigh"},
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "images": 0,
+    }
+    off = seen(A, {"output_config": {"effort": "off"}})["chat_template_kwargs"]
+    assert off == {"enable_thinking": False, "reasoning_effort": "off"}
+    assert "reasoning_effort" not in seen(A, {"reasoning_effort": "low"})
+    for model, fields in [
+        (A, {"output_config": {"effort": "max"}}),
+        (A, {"thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}),
+        (A, {"thinking": {"type": "enabled"}, "output_config": {"effort": "off"}}),
+        (A, {"thinking": {"type": "sometimes"}}),
+        (A, {"output_config": {"effort": "on"}}),
+        (B, {"output_config": {"effort": "turbo"}}),
+    ]:
+        assert seen(model, fields, 400)["error"]["message"] == "unsupported reasoning option for this model"
+    for fields in [{"output_config": {"effort": "high", "task_budget": 1}}, {"output_config": "high"}, {"chat_template_kwargs": on_off}]:
+        seen(B, fields, 400)
 
 
 def check_client_errors(base, client, key, lan):

@@ -535,12 +535,12 @@ impl Tracker {
             // the first token needed to isolate generation time.
             let span = end.duration_since(self.first_token?);
             let n = r.completion_tokens? as f64 - 1.0;
-            (n >= 1.0 && span > Duration::from_millis(20)).then(|| n / span.as_secs_f64())
+            (n >= 1.0 && span > Duration::from_millis(20)).then_some(n / span.as_secs_f64())
         });
         r.prompt_tps = self.timing_prompt_tps.or_else(|| {
             let n = r.prompt_tokens? as f64;
             let t = ttft?.as_secs_f64();
-            (n > 0.0 && t > 0.01).then(|| n / t)
+            (n > 0.0 && t > 0.01).then_some(n / t)
         });
         if r.status == 0 && r.error.is_none() && !r.aborted {
             r.error = Some("engine did not answer".into());

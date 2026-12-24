@@ -103,8 +103,16 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/v1/messages` | 引擎描述文件的 `api` 里有 `anthropic` 时原样转发（llama-server 和 splash 都有） |
+| POST | `/v1/messages` | 引擎描述文件的 `api` 里有 `anthropic` 时转发（llama-server 和 splash 都有）。`thinking` 和 `output_config.effort` 先换成模板参数，见下文 |
 | POST | `/v1/messages/count_tokens` | 同上 |
+
+Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabled` 为关）和 `output_config.effort` 选择推理。管理器按模型的 `lmm.reasoning` 检查后写入 `chat_template_kwargs`（`enable_thinking` 和 `reasoning_effort`），和 OpenAI 接口一样作用于聊天模板。llama.cpp 的 Anthropic 接口只转发 `chat_template_kwargs`，不按 `thinking.type` 开关思考，所以转给 llama-server 时去掉 `output_config.effort`；其他引擎保留该字段，值为模板档位。关闭思考（`off`、`none`）时所有引擎都去掉该字段，只靠模板参数，因为 splash 不接受这两个值。
+
+- 有档位列表的模型：`effort` 必须是列表里的值，`off`、`none` 关闭思考。
+- 只有开关的模型：目录里列出的 `on`，以及 `low`、`medium`、`high`、`xhigh`、`max` 等任一档位都表示开启，`off`、`none` 表示关闭。
+- 模板无法表达的开关保持引擎默认，不报错；`thinking` 的 `budget_tokens` 原样交给引擎。
+- 共享入口在加载前对无效档位、开关与档位矛盾（例如 `disabled` 加 `high`）或无可调选项的模型上带 `effort` 返回 400。`output_config` 只接受 `effort` 和 `format`。顶层 `reasoning_effort` 不是 Anthropic 字段，会被去掉。本机入口识别不了时原样转发。
+- 图片按 Anthropic 内容块原样转发，引擎需要加载视觉投影（mmproj）才能读图。
 
 ### Ollama 风格
 
