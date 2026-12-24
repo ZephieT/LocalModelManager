@@ -15,14 +15,14 @@
 
 ## 安装与升级
 
-当前[稳定版 v1.1.0](https://github.com/ZephieT/LocalModelManager/releases/tag/v1.1.0) 适用于 Apple Silicon Mac，同一发布页附带 [Windows x64](#windows-x64-预发布版) 预发布安装包。运行模型的电脑需自行准备推理引擎和模型权重。
+当前[稳定版 v1.1.1](https://github.com/ZephieT/LocalModelManager/releases/tag/v1.1.1) 适用于 Apple Silicon Mac，同一发布页附带 [Windows x64](#windows-x64-预发布版) 预发布安装包。运行模型的电脑需自行准备推理引擎和模型权重。
 
 1. Mac 用户从所选版本的发布页下载 `.dmg` 和同名的 `.sha256` 文件。把两个文件放在同一目录，在该目录运行下方的校验命令。
 2. 如果已安装旧版，等生成结束后，点菜单栏图标，选择“卸载全部模型并退出”。关闭窗口只会隐藏程序。升级前可复制 `~/Library/Application Support/local-model-manager/` 作为备份。备份可能包含密钥，请妥善保管。
 3. 校验通过后，打开 DMG，将应用拖到“应用程序”文件夹。升级时替换旧版，再从“应用程序”启动。
 
 ```bash
-shasum -a 256 -c Local.Model.Manager_1.1.0_aarch64.dmg.sha256
+shasum -a 256 -c Local.Model.Manager_1.1.1_aarch64.dmg.sha256
 ```
 
 **Mac 安装包使用 ad-hoc 签名，未经 Apple 公证。** 校验文件用于检查下载完整性，无法验证开发者身份。如果 macOS 无法验证开发者，仅在确认来源可信后，参考 [Apple 的说明](https://support.apple.com/zh-cn/102445) 在“系统设置 → 隐私与安全性”中选择“仍要打开”。第一次打开时如果弹出无法验证的提示，请点“完成”，不要点“移到废纸篓”，否则应用会从“应用程序”中被移到废纸篓。若系统明确提示恶意软件或校验失败，请停止安装。
@@ -165,7 +165,7 @@ model_ref = "OWNER/REPO:VARIANT"  # 也可以写本机 GGUF 的绝对路径，�
 
 app 里“本机状态”页的“允许同时加载多个模型”开关写在同一目录的 `settings.json`，它优先于 config.toml 里的 `max_loaded_models`。
 
-如果预计内存不够，app 会提示降低上下文或选择仍然加载。多模型模式下也可以选择先卸载其他空闲模型。仍然加载的模型会显示警告；电脑可用内存低于 5% 时，模型页顶部也会提示。
+如果预计内存不够，app 会提示降低上下文或选择仍然加载。多模型模式下也可以选择先卸载其他空闲模型。仍然加载的模型会显示警告；电脑可用内存（总内存减去已用，和侧栏一致）低于 5% 时，模型页顶部也会提示；Apple 芯片上还要系统同时报告内存压力。
 
 每个模型的调参结果保存在同目录的 `profiles.json`。修改设置或模型参数时，管理器会保留上一次可读的 `.json.bak`。文件损坏后，管理器会暂停共享和自动同步。在“本机状态”中可以打开目录、恢复备份或重置指定文件。修复前的原件会另存为 `.json.damaged-…`。修复后请检查设置并重新启用家庭共享。
 

@@ -68,18 +68,45 @@ pub fn used_memory() -> Option<u64> {
     (sys.total_memory() > 0).then(|| sys.used_memory())
 }
 
-/// Some systems report 0 for "available" memory; fall back to free memory,
-/// then to total minus used. 0 still means unknown.
+/// Memory a new process can take without pushing others out, the same
+/// figure the sidebar shows as total minus used. 0 means unknown.
+///
+/// On macOS sysinfo subtracts the compressor's page count from free plus
+/// inactive pages, which drops to zero once a loaded model has pushed a few
+/// GiB into the compressor, and the old fallback then showed free pages
+/// alone, often 0.1 GiB on a healthy Mac. Total minus Activity Monitor's
+/// "Memory Used" counts free pages, file cache and purgeable memory instead.
 fn available(sys: &System) -> u64 {
-    [sys.available_memory(), sys.free_memory(), sys.total_memory().saturating_sub(sys.used_memory())]
-        .into_iter()
-        .find(|v| *v > 0)
-        .unwrap_or(0)
+    #[cfg(target_os = "macos")]
+    let used = used_memory();
+    #[cfg(not(target_os = "macos"))]
+    let used = (sys.total_memory() > 0).then(|| sys.used_memory());
+    available_from(sys.total_memory(), used, sys.available_memory())
+}
+
+/// Prefer total minus used. Otherwise take the OS's own available count.
+/// Free pages are left out: they understate what can be reclaimed.
+fn available_from(total: u64, used: Option<u64>, os_available: u64) -> u64 {
+    match used {
+        Some(used) if total > 0 && used < total => total - used,
+        _ => os_available,
+    }
+}
+
+/// Memory is nearly gone: under 5% of total remains. On Apple silicon the OS
+/// pressure level must also be raised, because inactive app pages still count
+/// as used there and the system compresses them before anything slows down.
+pub fn memory_low(total: u64, available: u64, pressure: Pressure, unified: bool) -> bool {
+    // 0 means the OS didn't tell us; say nothing rather than raise a false alarm.
+    if total == 0 || available == 0 || available >= total / 20 {
+        return false;
+    }
+    !unified || pressure != Pressure::Normal
 }
 
 /// VM pressure takes file cache reclamation into account. A low free-page
 /// count alone is common even on a healthy Mac.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pressure {
     Normal,
     Warning,
@@ -105,4 +132,36 @@ pub fn memory_pressure() -> Pressure {
         }
     }
     Pressure::Normal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn available_is_total_minus_used() {
+        // A 24 GiB Mac with 21.3 GiB used, where the OS count fell to zero.
+        let used = 21 * GIB + 3 * GIB / 10;
+        assert_eq!(available_from(24 * GIB, Some(used), 0), 24 * GIB - used);
+    }
+
+    #[test]
+    fn available_falls_back_to_os_count() {
+        assert_eq!(available_from(24 * GIB, None, 5 * GIB), 5 * GIB);
+        assert_eq!(available_from(24 * GIB, Some(25 * GIB), 5 * GIB), 5 * GIB);
+        assert_eq!(available_from(0, Some(GIB), 0), 0);
+    }
+
+    #[test]
+    fn low_memory_needs_pressure_on_unified_memory() {
+        let total = 24 * GIB;
+        assert!(!memory_low(total, 2 * GIB, Pressure::Warning, true));
+        assert!(!memory_low(total, GIB, Pressure::Normal, true));
+        assert!(memory_low(total, GIB, Pressure::Warning, true));
+        assert!(memory_low(total, GIB, Pressure::Critical, true));
+        assert!(memory_low(total, GIB, Pressure::Normal, false));
+        assert!(!memory_low(total, 0, Pressure::Critical, false));
+        assert!(!memory_low(0, GIB, Pressure::Critical, false));
+    }
 }
