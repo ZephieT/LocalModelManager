@@ -177,7 +177,7 @@ function renderRemotes({ servers = [], found = [] }) {
 }
 
 setInterval(async () => {
-  if (location.hash !== "#engines" || !$("#remotes")?.hasPeers || wz) return;
+  if (document.hidden || location.hash !== "#engines" || !$("#remotes")?.hasPeers || wz) return;
   try {
     renderRemotes(await api("/lmm/remotes"));
   } catch { /* The main status poll reports gateway disconnections. */ }
@@ -615,12 +615,13 @@ async function wzTest() {
   try {
     const { job } = await api("/lmm/engines/test", { body: { toml: wz.toml, program_path: wz.program, model_id: wz.model || null } });
     for (;;) {
+      const next = nextEvent((e) => e.job_id === job, eventStream.connected ? 5000 : 700);
       const j = await api(`/lmm/jobs/${job}`);
       if (wz !== keep) return;
       wz.test = j;
       if (wz.step === 3) wzRender();
       if (j.status !== "running") break;
-      await new Promise((r) => setTimeout(r, 700));
+      await next;
     }
   } catch (e) {
     if (wz !== keep) return;

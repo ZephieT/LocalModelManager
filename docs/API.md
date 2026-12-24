@@ -155,6 +155,7 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/updates/check` | `{}` 查询公开仓库的 GitHub Releases。只返回比当前版本新的最高版本：`{"update":{"version":"…","url":"…"}}`；没有更新时为 `{"update":null}`。正式版只检查正式更新，测试版也检查预发布版本。查询失败或超时返回 502 和 `error.code = "update_check_failed"` |
 | GET | `/lmm/memory` | 整机当前已用物理内存 `used_bytes` 和物理内存总量 `total_bytes`，单位为字节。读数不可用时 `used_bytes` 为 `null`。模型占用和预算见 `/lmm/status` |
 | GET | `/lmm/status` | 硬件、网关地址、内存使用（`memory.measured_bytes` 是引擎进程实测占用，`measured_mapped_bytes` 是其中映射进内存的模型文件，`in_use_bytes` 是估算）、`max_loaded_models`、`auto_load`、`warnings`（`system_memory_low`；`stray_engine`：没人管的引擎进程，带 `pid`、`model_id`（引擎名）、`bytes`（占的内存）、`detail`（模型文件名）；`stale_engines_stopped`：启动时停掉了上次运行留下的引擎，`detail` 是模型名，显示 10 分钟；`model_paged_out`：模型文件驻留量大幅下降，或生成停顿且引擎持续大量读盘，`bytes` 是还在内存里的，`limit_bytes` 是最多时）、引擎检测结果、已在运行的外部服务 |
+| GET | `/lmm/events` | 事件流（SSE），见[事件流](#事件流)。`/lmm/events/recent` 返回最近保留的事件 |
 | PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true}`；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。保存到 settings.json，返回新的 status |
 | GET | `/lmm/clients/compaction` | 仅限本机。返回管理器保存的 `thresholds`，以网关模型 ID 为键，单位为 token |
 | PUT | `/lmm/clients/compaction` | 仅限本机。用 `{"thresholds":{"model-a":32000,"model-b":56000}}` 更新指定模型，未列出的保持原值。`null` 停止管理该模型。目标必须为正整数、低于容量且不超过启用同步的客户端上限，越界返回 422。返回保存值和 `opencode`、`open-webui` 各自的写入状态，`off` 表示关闭同步。保存成功后若某一端写入失败，保留目标值，修复后可重新保存 |
@@ -225,6 +226,46 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 `draft_model` 可以是 `auto`（用检测到的同系列草稿模型）、`none`、草稿模型的 id，或一个路径或 Hugging Face 引用。
 其余键对应引擎描述文件里 `[[params]]` 的 `key`。
+
+### 事件流
+
+`GET /lmm/events` 返回 `text/event-stream`（SSE），仅限本机，家庭共享入口不提供。管理器替用户做了什么、为什么，都从这里推送。每条消息的 `id:` 和 `data:` 里的 `id` 相同，`data:` 是一个 JSON 对象：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | `{启动标识}-{序号}`。同一次运行内序号每条加 1，管理器重启后启动标识会变 |
+| `at_ms` | 毫秒时间戳 |
+| `code` | 稳定的事件类型，客户端按它判断 |
+| `message` | 英文说明，只用于显示和日志 |
+| `model_id`、`job_id` | 相关的模型和后台任务，没有时省略 |
+| `reason` | 同一种事件可能有不同原因时给出，见下表 |
+| `data` | 附加内容，各类型不同 |
+
+| `code` | 何时发出 | `reason` 和 `data` |
+| --- | --- | --- |
+| `connected` | 每次连上时的第一条，不保存 | `data.boot`、`data.version`；`id` 是连上时最新的事件 id |
+| `resync` | 无法补发漏掉的事件（id 来自上一次运行、太旧或格式不对），或客户端读得太慢被挤掉。不保存 | 收到后应重新读取完整状态。读得太慢时它的 `id` 是当时最新的，后面可能还跟着几条序号更小的事件，可以忽略 |
+| `model_loading` | 开始加载 | `request`（本机）或 `remote_request`（家庭设备触发）；`data.engine_id`、`data.estimated_bytes`、`data.unloaded`（为它卸载的模型） |
+| `model_ready` | 加载完成 | |
+| `model_failed` | 加载失败或运行中出错 | `load`（加载失败）、`fatal_log`（日志里出现致命错误）、`exited`（引擎退出） |
+| `model_unloading` | 开始停止引擎（最多约 15 秒），之后是 `model_unloaded` | 同 `model_unloaded` |
+| `model_unloaded` | 模型卸载 | `user`（手动或点“清除”）、`cleared`（重新加载前清掉了失败的实例）、`replaced`（达到 `max_loaded_models`，给别的模型让位）、`make_room`（为别的模型腾内存）、`idle`（超过闲置时间）、`quit`（程序退出） |
+| `models_changed` | 模型列表可能变了 | `rescan`（重新检测）、`folders`（模型目录变更）、`remote`（已连接服务的模型列表变了） |
+| `profile_changed` | 保存了某个模型的设置 | |
+| `settings_changed` | `PUT /lmm/settings` 之后 | `data.auto_load`、`data.max_loaded_models` |
+| `strays_changed` | 没人管的引擎进程有增减 | `data.count` |
+| `job_started`、`job_progress`、`job_finished` | 测速、自动调参、引擎测试 | `bench`、`autotune`、`engine_test`；`job_progress` 的 `message` 是进度行；`job_finished` 的 `data.status` 是 `done` 或 `failed`，结果仍从 `GET /lmm/jobs/{id}` 读取 |
+
+管理器在内存里保留最近 512 条。断线重连时用 `Last-Event-ID` 请求头（浏览器的 `EventSource` 会自动带上）或 `?last_id=` 参数传回最后收到的 id，先收到 `connected`，再收到漏掉的事件，之后是新事件。漏掉的超过 512 条或管理器重启过时，收到一条 `resync`。新连接不补发旧事件。连接空闲时每 15 秒发一行注释保持连接。程序退出时管理器会先关闭所有事件流。
+
+`GET /lmm/events/recent` 返回 `{"last_id":"…","events":[…]}`，即保留的事件，从旧到新。
+
+例子：
+
+```bash
+curl -N http://127.0.0.1:11500/lmm/events
+curl -N -H 'Last-Event-ID: 3f9a1c2b-41' http://127.0.0.1:11500/lmm/events
+```
 
 ### 目录状态和错误
 

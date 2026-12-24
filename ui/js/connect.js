@@ -115,7 +115,7 @@ function editDevice(models, device) {
 
 async function refreshSharing() {
   const panel = $("#sharing");
-  if (!panel || panel.busy || panel.saving || $("#view-connect").classList.contains("hidden")) return;
+  if (!panel || panel.busy || panel.saving || document.hidden || $("#view-connect").classList.contains("hidden")) return;
   panel.busy = true;
   try {
     const state = await api("/lmm/sharing");
@@ -595,11 +595,16 @@ async function renderClient(card, body = null, recheck = true) {
   };
 }
 
+// Only the client cards depend on auto_load (which models they list), so the rest of
+// the view, with any sharing or compaction edits in progress, stays as it is.
 document.addEventListener("change", async (e) => {
   if (e.target.id !== "autoload") return;
+  const box = e.target;
+  box.disabled = true;
   try {
-    status = await api("/lmm/settings", { method: "PUT", body: { auto_load: e.target.checked } });
-    toast(e.target.checked ? "已开启自动加载" : "仅显示已加载的模型");
-    renderConnect();
-  } catch (err) { toast(err.message); e.target.checked = !e.target.checked; }
+    status = await api("/lmm/settings", { method: "PUT", body: { auto_load: box.checked } });
+    toast(box.checked ? "已开启自动加载" : "仅显示已加载的模型");
+    for (const card of [$("#open-webui"), $("#opencode")]) if (card) renderClient(card);
+  } catch (err) { toast(err.message); box.checked = !box.checked; }
+  finally { box.disabled = false; }
 });

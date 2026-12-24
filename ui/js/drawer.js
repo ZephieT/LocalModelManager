@@ -434,24 +434,36 @@ async function saveProfile() {
 }
 
 function renderTune() {
-  const loaded = detail.instance?.state === "ready";
   $("#d-body").innerHTML = `
     <div class="row">
-      <button class="btn" id="bench" ${loaded ? "" : "disabled"}>开始测速</button>
-      ${loaded ? "" : '<span class="muted">测速需加载模型</span>'}
+      <button class="btn" id="bench">开始测速</button>
+      <span class="muted" id="bench-hint">测速需加载模型</span>
     </div>
     <h4>调参目标</h4>
     <div class="row">
       <select class="glass-input" id="goal" aria-label="调参目标"><option value="speed">最快生成速度</option><option value="context">最长上下文</option></select>
       <label for="trials">最多尝试</label>
       <input class="glass-input" type="number" id="trials" value="10" min="2" max="40" style="width:80px">
-      <button class="btn primary" id="tune" title="反复加载模型并测速，手动采用结果" ${detail.instance ? "disabled" : ""}>开始调参</button>
+      <button class="btn primary" id="tune" title="反复加载模型并测速，手动采用结果">开始调参</button>
     </div>
-    ${detail.instance ? '<p class="muted">调参前请卸载模型</p>' : ""}
+    <p class="muted" id="tune-hint">调参前请卸载模型</p>
     <div id="job" style="margin-top:14px"></div>`;
+  tuneButtons();
   $("#bench").addEventListener("click", () => runJob(`/lmm/models/${encodeURIComponent(current)}/bench`, {}));
   $("#tune").addEventListener("click", () =>
     runJob(`/lmm/models/${encodeURIComponent(current)}/autotune`, { goal: $("#goal").value, max_trials: parseInt($("#trials").value, 10) || 10 }));
+}
+
+// Speed tests need a loaded model and tuning an unloaded one. Called again when the
+// model's state changes, so the chosen goal, trial count and any job output stay.
+function tuneButtons() {
+  const bench = $("#bench"), tune = $("#tune");
+  if (!bench || !tune || !detail) return;
+  const loaded = detail.instance?.state === "ready";
+  bench.disabled = !loaded;
+  $("#bench-hint").hidden = loaded;
+  tune.disabled = !!detail.instance;
+  $("#tune-hint").hidden = !detail.instance;
 }
 
 async function runJob(path, body) {
@@ -459,6 +471,9 @@ async function runJob(path, body) {
   try {
     const { job } = await api(path, { body });
     for (;;) {
+      // Listen before reading, so an event that arrives during the read isn't missed.
+      // The timeout covers a closed event stream.
+      const next = nextEvent((e) => e.job_id === job, eventStream.connected ? 5000 : 1000);
       const j = await api(`/lmm/jobs/${job}`);
       box.innerHTML = jobHtml(j);
       if (j.status !== "running") {
@@ -476,7 +491,7 @@ async function runJob(path, body) {
         });
         break;
       }
-      await new Promise((r) => setTimeout(r, 1000));
+      await next;
     }
   } catch (e) { box.innerHTML = `<p style="color:var(--bad)">${esc(e.message)}</p>`; }
 }
@@ -505,6 +520,7 @@ async function renderLogs() {
   const id = current;
   const pull = async () => {
     if (run !== logsRun || tab !== "logs" || current !== id) return;
+    if (document.hidden) { setTimeout(pull, 1500); return; }
     try {
       const r = await api(`/lmm/models/${encodeURIComponent(id)}/logs`);
       const box = $("#logbox");
