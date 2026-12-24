@@ -372,6 +372,8 @@ def check_anthropic_reasoning(base, client, key):
     both = seen(B, {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
     # llama.cpp reads only chat_template_kwargs here, so the effort is not sent twice.
     assert both["chat_template_kwargs"] == {"enable_thinking": True} and "output_config" not in both
+    # The catalog lists off and on for such a model, so both are accepted here too.
+    assert seen(B, {"output_config": {"effort": "on"}})["chat_template_kwargs"] == {"enable_thinking": True}
     assert seen(B, {"output_config": {"effort": "low", "format": {"type": "json_schema", "schema": {}}}})["output_config"] == {
         "format": {"type": "json_schema", "schema": {}}
     }
@@ -395,6 +397,7 @@ def check_anthropic_reasoning(base, client, key):
         (A, {"thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}),
         (A, {"thinking": {"type": "enabled"}, "output_config": {"effort": "off"}}),
         (A, {"thinking": {"type": "sometimes"}}),
+        (A, {"output_config": {"effort": "on"}}),
         (B, {"output_config": {"effort": "turbo"}}),
     ]:
         assert seen(model, fields, 400)["error"]["message"] == "unsupported reasoning option for this model"

@@ -150,9 +150,11 @@ impl Reasoning {
         if thinking.is_some_and(|on| on == off) {
             return None;
         }
-        // An on/off template has no strength. Any named effort means thinking on.
+        // An on/off template has no strength. Any named effort means thinking on,
+        // including the `on` that our catalog lists for it.
         if self.levels.is_empty() {
-            return LEVELS.contains(&effort).then(|| self.request(None, Some(!off))).flatten().map(Some);
+            let known = effort == "on" || LEVELS.contains(&effort);
+            return known.then(|| self.request(None, Some(!off))).flatten().map(Some);
         }
         self.request(Some(effort), None).map(Some)
     }
@@ -313,7 +315,10 @@ mod tests {
         // Any named effort turns an on/off template on; an unknown word does not.
         assert_eq!(on_off.anthropic(Some("medium"), None), Some(Some(json!({"chat_template_kwargs":{"enable_thinking":true}}))));
         assert_eq!(on_off.anthropic(None, Some(false)), Some(Some(json!({"chat_template_kwargs":{"enable_thinking":false}}))));
+        assert_eq!(on_off.anthropic(Some("on"), None), Some(Some(json!({"chat_template_kwargs":{"enable_thinking":true}}))));
+        assert_eq!(on_off.anthropic(Some("on"), Some(false)), None);
         assert_eq!(on_off.anthropic(Some("turbo"), None), None);
+        assert_eq!(levels.anthropic(Some("on"), None), None);
         // A template without a switch keeps its default when a client sends one.
         assert_eq!(fixed.anthropic(None, Some(false)), Some(None));
         assert_eq!(fixed.anthropic(Some("high"), Some(true)), Some(Some(json!({"reasoning_effort":"high"}))));

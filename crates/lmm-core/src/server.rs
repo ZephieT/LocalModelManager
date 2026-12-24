@@ -624,9 +624,10 @@ fn apply_anthropic_reasoning(body: &mut Value, options: &Value, engine: &str) {
         kwargs.extend(chosen.clone());
     }
     let effort = options.get("reasoning_effort").cloned();
+    let off = effort.as_ref().is_some_and(|level| matches!(level.as_str(), Some("off" | "none")));
     if let Some(level) = &effort {
         kwargs.insert("reasoning_effort".into(), level.clone());
-        if matches!(level.as_str(), Some("off" | "none")) {
+        if off {
             kwargs.insert("enable_thinking".into(), json!(false));
         }
     }
@@ -638,7 +639,8 @@ fn apply_anthropic_reasoning(body: &mut Value, options: &Value, engine: &str) {
         match effort {
             // llama.cpp would check output_config.effort again against its own
             // reading of the template, and drop a level it doesn't recognize.
-            Some(level) if engine != "llamacpp" => {
+            // splash rejects off and none there; the template arguments turn thinking off.
+            Some(level) if engine != "llamacpp" && !off => {
                 config.insert("effort".into(), level);
             }
             _ => {
@@ -2694,6 +2696,9 @@ mod tests {
         let mut other = request.clone();
         apply_anthropic_reasoning(&mut other, &options, "splash");
         assert_eq!(other["output_config"], json!({"effort":"high"}));
+        let mut splash_off = json!({"output_config":{"effort":"off"}});
+        apply_anthropic_reasoning(&mut splash_off, &json!({"reasoning_effort":"off"}), "splash");
+        assert_eq!(splash_off, json!({"chat_template_kwargs":{"reasoning_effort":"off","enable_thinking":false}}));
         let mut off = json!({"output_config":{"effort":"none","format":{}}});
         apply_anthropic_reasoning(&mut off, &json!({"reasoning_effort":"none"}), "llamacpp");
         assert_eq!(off, json!({"output_config":{"format":{}},"chat_template_kwargs":{"reasoning_effort":"none","enable_thinking":false}}));
