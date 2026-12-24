@@ -1,0 +1,288 @@
+"use strict";
+// The model list: routing, system memory, status and warnings, model cards, loading and unloading.
+// Part of the built-in UI: index.html loads these files in order and they share one global scope.
+
+const TITLES = { models: "模型", folders: "模型目录", connect: "连接客户端", engines: "推理引擎", system: "本机状态" };
+function route() {
+  const v = (location.hash || "#models").slice(1);
+  const view = TITLES[v] ? v : "models";
+  document.querySelectorAll(".view").forEach((el) => el.classList.toggle("hidden", el.id !== "view-" + view));
+  document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("on", a.dataset.view === view));
+  $("#title").textContent = TITLES[view];
+  $("#search").classList.toggle("hidden", view !== "models");
+  $("#add-engine").classList.toggle("hidden", view !== "engines");
+  if (view === "connect") renderConnect();
+  else $("#sharing")?.replaceChildren();
+  if (view === "engines") renderEngines();
+  if (view === "folders") refreshFolders();
+  if (view === "system") renderSystem();
+}
+window.addEventListener("hashchange", route);
+
+let readingMemory = false;
+async function refreshMemory() {
+  if (document.hidden || readingMemory) return;
+  readingMemory = true;
+  try {
+    const { used_bytes: used, total_bytes: total } = await api("/lmm/memory");
+    if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0 || used < 0 || used > total) {
+      throw new Error("无效的系统内存读数");
+    }
+    const percent = used / total * 100;
+    $("#mem-percent").textContent = Math.round(percent) + "%";
+    $("#mem-bar").style.width = percent + "%";
+    const usedGiB = (used / 1024 ** 3).toFixed(1);
+    const totalGiB = Number((total / 1024 ** 3).toFixed(1));
+    $("#mem-text").textContent = `已用 ${usedGiB} / ${totalGiB} GiB`;
+  } catch {
+    $("#mem-percent").textContent = "–";
+    $("#mem-bar").style.width = "0%";
+    $("#mem-text").textContent = "暂时无法读取";
+  } finally {
+    readingMemory = false;
+  }
+}
+
+async function refreshStatus() {
+  status = await api("/lmm/status");
+  $(".brand").title = "v" + status.version;
+  $("#app-version").textContent = "v" + status.version;
+  const m = status.memory;
+  const modelBytes = m.measured_bytes ?? m.in_use_bytes;
+  const mapped = m.measured_mapped_bytes || 0;
+  const mappedLine = mapped > 256 * MiB ? `\n其中 ${gb(mapped)} 是映射进内存的模型文件（llama.cpp 默认这样读模型）。活动监视器进程的“内存”列不算这部分，所以那里看到的会少这么多。` : "";
+  const lines = [`系统可用内存 ${gb(m.available_bytes)}`];
+  if (modelBytes > 0) {
+    lines.push(`模型占用 ${gb(modelBytes)}（采样前按估算值计）${mappedLine}`, `加载时的估算 ${gb(m.in_use_bytes)}`);
+  } else {
+    lines.push("模型占用 0 GiB");
+  }
+  lines.push(`模型内存预算 ${gb(m.budget_bytes)}`);
+  $(".mem").title = lines.join("\n");
+  const available = $("#system-available");
+  if (available) available.textContent = gb(m.available_bytes);
+  const ws = status.warnings || [];
+  if (status.config_issues?.length) ws.push({ message: "配置文件需要修复，共享和客户端同步已暂停。请到「本机状态」查看。" });
+  if (status.legacy_bind && !localStorage.getItem("lan-migrated")) {
+    localStorage.setItem("lan-migrated", "1");
+    toast("升级后仅允许本机访问。如需家庭设备连接，请在「连接客户端」开启家庭局域网共享。", 10000);
+  }
+  if (location.hash === "#system" && $("#recovery")?.dataset.issues !== JSON.stringify(status.config_issues)) renderSystem();
+  $("#mem-bar").classList.toggle("low-memory", ws.some((w) => w.code === "system_memory_low"));
+  $("#sys-warn").classList.toggle("hidden", ws.length === 0);
+  $("#sys-warn").innerHTML = ws.map((w) => `<div class="warn-line">${esc(warnText(w))}${w.code === "stray_engine" ? ` <button class="btn small danger" data-stray="${Number(w.pid)}">停止</button>` : ""}</div>`).join("");
+}
+
+// Stopping a stray engine only happens on the user's press, after a second look.
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-stray]");
+  if (!b) return;
+  const pid = Number(b.dataset.stray);
+  const w = (status?.warnings || []).find((x) => x.code === "stray_engine" && x.pid === pid);
+  const ok = await ask(`停止进程 ${pid}${w ? `（${w.model_id || "引擎"}，约 ${gb(w.bytes)}）` : ""}？\n\n它不是本程序现在管理的。如果是你自己有意开着的，请选“取消”。`, [{ label: "停止", value: true, danger: true }]);
+  if (!ok) return;
+  b.disabled = true;
+  b.textContent = "正在停止…";
+  try {
+    await api(`/lmm/strays/${pid}/stop`, { body: {} });
+    toast(`已停止进程 ${pid}`);
+    await tick();
+  } catch (err) {
+    toast(err.message, 6000);
+    b.disabled = false;
+    b.textContent = "停止";
+  }
+});
+
+async function refreshModels() {
+  const r = await api("/lmm/models");
+  const peerState = list => JSON.stringify(list.filter(m => m.remote_capabilities)
+    .map(m => [m.id, m.display_name, m.remote_capabilities]).sort(([a], [b]) => a.localeCompare(b)));
+  const changed = peerState(models) !== peerState(r.models);
+  models = r.models;
+  renderModels();
+  if (changed && location.hash === "#connect" && $("#opencode")?.clientData) {
+    renderClient($("#opencode"));
+    renderClient($("#open-webui"));
+  }
+}
+
+function renderModels() {
+  const q = $("#search").value.trim().toLowerCase();
+  const list = models
+    .filter((m) => !m.is_draft)
+    .filter((m) => !q || (m.id + " " + (m.display_name || "") + " " + (m.repo || "")).toLowerCase().includes(q))
+    .sort((a, b) => (b.instance ? 1 : 0) - (a.instance ? 1 : 0) || a.id.localeCompare(b.id));
+  const empty = $("#models-empty");
+  empty.classList.toggle("hidden", list.length > 0);
+  if (!list.length) renderEmpty(empty, q);
+  $("#models").innerHTML = list.map(modelCard).join("");
+}
+
+function renderEmpty(panel, query) {
+  if (query) {
+    panel.innerHTML = '<p class="empty">没有匹配的模型</p>';
+    return;
+  }
+  const installed = (status?.engines || []).filter(e => e.installed).map(e => e.name);
+  const discovered = (status?.discovered || []).filter(e => !e.cli_only).map(e => e.name);
+  const drafts = models.filter(m => m.is_draft).length;
+  const header = drafts ? "还需要一个主模型" : "添加你的第一个模型";
+  const message = drafts
+    ? `已找到 ${drafts} 个草稿模型。添加同系列的主模型后，才能使用它们加速推理。`
+    : "选择存放 GGUF 文件或 MLX 权重的文件夹。管理器会扫描子目录，保留文件的原始位置。";
+  const html = `<div class="glass welcome">
+    <img src="/logo.png" width="64" height="64" alt="">
+    <h2>${header}</h2>
+    <p>${message}</p>
+    <div class="row"><a class="btn primary" href="#folders">添加模型目录</a>
+      <a class="btn" href="#engines">${installed.length ? "管理引擎" : "设置推理引擎"}</a></div>
+    <div class="welcome-engine">${installed.length
+      ? `<i class="dot ready"></i>已检测到 ${esc(installed.join("、"))}`
+      : discovered.length
+        ? `发现 ${esc(discovered.join("、"))}，可在「推理引擎」中设置。`
+        : "未检测到本机引擎。已有 llama-server 或 splash 时，请指定程序路径。"}
+    </div>
+  </div>`;
+  if (panel.innerHTML !== html) panel.innerHTML = html;
+}
+
+function loadHint(message) {
+  const rules = [
+    [/invalid memory size|expert_memory is out of range/i, "请检查总内存和专家权重内存上限，或将两项恢复为 auto。"],
+    [/out of memory|insufficient memory|failed to allocate|not enough memory/i, "引擎内存不足。请缩短上下文或关闭其他占用内存的程序。"],
+    [/vision projector is missing/i, "找不到视觉投影文件，请在调参页重新选择或清空视觉投影路径。"],
+    [/draft model is missing/i, "找不到草稿模型，请在调参页重新选择草稿或关闭起草。"],
+    [/model file is missing|no model file found|unknown model /i, "找不到模型文件。请检查模型目录或外接磁盘，然后重新检测。"],
+    [/not installed|no installed engine|engine executable is missing/i, "找不到引擎，请到「推理引擎」检查程序路径并重新检测。"],
+    [/not executable|permission denied|operation not permitted/i, "没有访问权限，请检查模型的读取权限和引擎的执行权限。"],
+    [/address already in use|no free port/i, "引擎端口被占用，请关闭冲突的服务后重试。"],
+    [/timed out|did not become ready|still loading/i, "引擎启动超时，请在日志中检查加载进度和内存占用。"],
+  ];
+  const hint = rules.find(([pattern]) => pattern.test(message))?.[1];
+  if (hint) return hint;
+  const match = String(message).match(/(\w+) (?:is out of range|must be an integer)|invalid choice for (\w+)/);
+  if (match) return `参数 ${match[1] || match[2]} 的值无效，请在调参页检查。`;
+}
+
+function modelCard(m) {
+  const inst = m.instance;
+  const st = inst ? inst.state : null;
+  // A [[custom_models]] entry: show GGUF when it points at a local file, otherwise that it is user-defined.
+  const fmt = m.format === "remote" ? (m.gguf ? "GGUF" : "自定义") : (m.format || "").toUpperCase();
+  const specs = [...new Set([fmt, m.quant, m.size_bytes && gb(m.size_bytes)].filter(Boolean))];
+  const source = [m.repo || m.source, m.gguf?.size_label, ...(m.engines || [])].filter(Boolean).join("\n");
+  const stateHtml = inst
+    ? `<span class="state"><span class="dot ${esc(st)}"></span>${esc(STATE[st] || st)}${inst.managed ? "" : "（外部）"}</span>`
+    : `<span class="state"><span class="dot"></span>未加载</span>`;
+  const canRun = (m.engines || []).some(id => !status || status.engines.some(e => e.installed && e.id === id));
+  let btn = "";
+  if (inst?.managed && st !== "failed") {
+    btn = `<button class="btn danger" data-act="unload" data-id="${esc(m.id)}">卸载</button>`;
+  } else if (!inst || st === "failed") {
+    btn = canRun
+      ? `<button class="btn primary" data-act="load" data-id="${esc(m.id)}">${inst ? "重试" : "加载"}</button>`
+      : '<a class="btn primary" href="#engines">设置引擎</a>';
+    if (st === "failed") btn = `<button class="btn ghost" data-act="unload" data-id="${esc(m.id)}">清除</button>` + btn;
+  }
+  const live = inst && (inst.port || inst.active || inst.last_gen_tps != null)
+    ? `<div class="model-activity">
+        ${inst.port ? `<span>端口 ${esc(inst.port)}</span>` : ""}
+        ${inst.active ? `<span>${inst.active} 个请求进行中</span>` : ""}
+        ${inst.last_gen_tps != null ? `<span>上次 ${fmtTps(inst.last_gen_tps)} tok/s</span>` : ""}
+      </div>`
+    : "";
+  const err = (st === "failed" ? failText(m.id, inst.detail) : "")
+    + (inst && st !== "failed" ? (inst.warnings || []).map((w) => `<div class="small warn-line">${esc(warnText(w))}</div>`).join("") : "");
+  return `<div class="glass model">
+    <h3 title="${esc(source)}">${esc(m.display_name || m.id)}</h3>
+    <div class="model-specs">
+      ${specs.map((value) => `<span>${esc(value)}</span>`).join("")}
+      ${m.draft_candidates?.length ? "<span>草稿可用</span>" : ""}
+      ${m.mmproj ? "<span>视觉</span>" : ""}
+    </div>
+    ${!inst && !canRun ? `<div class="small muted">未找到兼容引擎，请先设置程序路径。</div>` : ""}
+    ${err}${live}
+    <div class="row model-actions">${stateHtml}<span class="spacer"></span>
+      ${inst ? `<button class="btn ghost" data-act="monitor" data-id="${esc(m.id)}">监控</button>` : ""}${m.external ? "" : `<button class="btn ghost" data-act="open" data-id="${esc(m.id)}">调参</button>`}${btn}</div>
+  </div>`;
+}
+
+$("#models").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-act]");
+  if (!b) return;
+  const id = b.dataset.id;
+  if (b.dataset.act === "open") return openDrawer(id, "params");
+  if (b.dataset.act === "monitor") return openDrawer(id, "monitor");
+  b.disabled = true;
+  try {
+    if (b.dataset.act === "load") await loadModel(id);
+    else if (await unloadModel(id)) toast("已卸载");
+  } catch (err) { toast(err.message, 6000); }
+  await tick();
+});
+
+async function unloadModel(id) {
+  const url = `/lmm/models/${encodeURIComponent(id)}/unload`;
+  try {
+    await api(url, { body: {} });
+  } catch (err) {
+    if (err.type !== "model_busy") throw err;
+    if (!await ask("这个模型正在处理请求。强制卸载会中断正在生成的回复。", [
+      { label: "强制卸载", value: true, danger: true },
+    ])) return false;
+    await api(url, { body: { force: true } });
+  }
+  return true;
+}
+
+function gpuHint(gpu) {
+  return `按 ${gpu.adapter.name} 估算，专用显存需要约 ${gb(gpu.estimated_bytes)}，参考预算 ${gb(gpu.adapter.budget_bytes)}。建议将 GPU 层数调到 ${gpu.suggested_layers} 层或更少。`;
+}
+
+async function loadModel(id, params, opts = {}) {
+  if (status?.hardware?.gpu && !opts.force && !opts.make_room) {
+    const preview = await api(`/lmm/models/${encodeURIComponent(id)}/preview`, { body: { params } });
+    if (preview.gpu?.over_budget && !await ask(gpuHint(preview.gpu), [{ label: "仍然加载", value: true }])) {
+      throw new Error("已取消加载");
+    }
+  }
+  try {
+    const r = await api(`/lmm/models/${encodeURIComponent(id)}/load`, { body: { params, ...opts } });
+    const swapped = r.unloaded || [];
+    toast(swapped.length
+      ? `已卸载 ${swapped.join("、")}，正在加载 ${id}`
+      : "正在加载…", 4500);
+  } catch (err) {
+    if (err.type !== "not_enough_memory" || opts.force || opts.make_room) {
+      const hint = loadHint(err.message);
+      if (hint) throw new Error(hint);
+      throw err;
+    }
+    const d = err.details;
+    const head = `内存不够：${id} 需要约 ${gb(d.needed_bytes)}，现在已用 ${gb(d.in_use_bytes)}，上限 ${gb(d.budget_bytes)}。`;
+    const force = { label: "仍然加载", value: "force", danger: true };
+    const choice = d.would_unload.length
+      ? await ask(`${head}\n\n可以先卸载 ${d.would_unload.join("、")} 再加载。仍然加载可能会用到交换空间，速度很慢。`,
+          [{ label: "卸载后加载", value: "make_room", primary: true }, force])
+      : await ask(`${head}\n\n即使卸载其他模型也放不下，可以在调参页调小上下文长度。仍然加载可能会用到交换空间，速度很慢。`, [force]);
+    if (choice === "make_room") return loadModel(id, params, { make_room: true });
+    if (choice === "force") return loadModel(id, params, { force: true });
+    throw new Error("已取消加载");
+  }
+}
+
+$("#search").addEventListener("input", renderModels);
+$("#rescan").addEventListener("click", async () => {
+  $("#rescan").disabled = true;
+  try {
+    await api("/lmm/rescan", { body: {} });
+    await tick();
+    if (location.hash === "#connect") renderConnect();
+    if (location.hash === "#folders") await refreshFolders();
+    if (location.hash === "#engines") await renderEngines();
+    toast("检测完成");
+  }
+  catch (e) { toast(e.message); }
+  $("#rescan").disabled = false;
+});

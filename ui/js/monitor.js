@@ -1,0 +1,291 @@
+"use strict";
+// The drawer's live monitor: stat tiles and charts.
+// Part of the built-in UI: index.html loads these files in order and they share one global scope.
+
+// A smooth line through the points (Catmull-Rom drawn as cubic Béziers).
+function smoothPath(pts) {
+  if (!pts.length) return "";
+  if (pts.length === 1) return `M${pts[0][0]},${pts[0][1]}`;
+  let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] || pts[i], p1 = pts[i], p2 = pts[i + 1], p3 = pts[i + 2] || p2;
+    const c1 = [p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6];
+    const c2 = [p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6];
+    d += ` C${c1[0].toFixed(1)},${c1[1].toFixed(1)} ${c2[0].toFixed(1)},${c2[1].toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+  }
+  return d;
+}
+
+// Small trend line for a stat tile. `values` oldest first; nulls are skipped.
+function sparkline(values, color = "var(--accent)") {
+  const v = values.filter((x) => x != null && isFinite(x));
+  if (v.length < 2) return `<svg class="spark" viewBox="0 0 120 32" preserveAspectRatio="none"></svg>`;
+  const max = Math.max(...v) || 1, min = Math.min(0, ...v);
+  const pts = v.map((x, i) => [(i / (v.length - 1)) * 120, 30 - ((x - min) / (max - min || 1)) * 26]);
+  const line = smoothPath(pts);
+  const id = "g" + Math.random().toString(36).slice(2, 8);
+  return `<svg class="spark" viewBox="0 0 120 32" preserveAspectRatio="none">
+    <defs><linearGradient id="${id}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:${color};stop-opacity:.35"/><stop offset="1" style="stop-color:${color};stop-opacity:0"/></linearGradient></defs>
+    <path d="${line} L120,32 L0,32 Z" fill="url(#${id})"/><path d="${line}" fill="none" style="stroke:${color}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>`;
+}
+
+// A chart label in HTML over the stretched SVG, so the text keeps its shape.
+// x is a percentage of the width, y the top in pixels.
+function axLabel(text, x, y, anchor = "start") {
+  return `<span class="ax ${anchor}" style="left:${x.toFixed(2)}%;top:${y.toFixed(0)}px">${esc(text)}</span>`;
+}
+
+// Bars for the generation speed of recent requests (oldest left).
+function speedChart(recent) {
+  const rs = recent.slice().reverse();
+  const W = 600, H = 150, pad = 4;
+  if (!rs.length) return `<div class="chart-empty">暂无数据</div>`;
+  const vals = rs.map((r) => r.gen_tps || 0);
+  const max = Math.max(...vals, 1) * 1.15;
+  const slot = (W - pad) / Math.max(rs.length, 12);
+  const bw = Math.max(4, Math.min(26, slot * 0.62));
+  const tickY = (t) => H - 16 - (t / max) * (H - 30);
+  const ticks = [0, max / 2, max].map((t) => `<g class="tick"><line x1="${pad}" x2="${W}" y1="${tickY(t)}" y2="${tickY(t)}"/></g>`).join("");
+  const labels = [0, max / 2, max].map((t) => `<span class="ax y" style="top:${(tickY(t) - 6).toFixed(0)}px">${fmtTps(t)}</span>`).join("");
+  const bars = rs.map((r, i) => {
+    const h = Math.max(2, ((r.gen_tps || 0) / max) * (H - 30));
+    const x = pad + i * slot + (slot - bw) / 2;
+    const cls = r.error ? "bad" : r.aborted ? "stopped" : r.gen_tps == null ? "none" : "ok";
+    const tip = `${clock(r.started_ms)} ${API_NAME[r.api] || r.api}\n${r.error ? "出错：" + r.error : r.aborted ? "已停止" : "完成"}\n生成 ${fmtTps(r.gen_tps)} tok/s\n输出 ${fmtNum(r.completion_tokens)} token`;
+    return `<rect class="bar ${cls}" x="${x.toFixed(1)}" y="${(H - 16 - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(5, bw / 2)}"><title>${esc(tip)}</title></rect>`;
+  }).join("");
+  return `<div class="chart-wrap yaxis"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${ticks}${bars}</svg>
+    ${labels}<div class="xlabels">${axLabel("较早", 0.5, H - 12)}${axLabel("最新", 99.5, H - 12, "end")}</div></div>`;
+}
+
+function usageSize(bytes) {
+  if (bytes === 0) return "0 GiB";
+  if (bytes > 0 && bytes < 0.05 * 1024 ** 3) return "<0.1 GiB";
+  return gb(bytes);
+}
+
+function resourceLegend(proc, unified) {
+  const ram = unified ? "统一内存" : "内存";
+  const vram = proc && proc.vram_bytes == null ? "暂无数据" : usageSize(proc?.vram_bytes);
+  return `<span><i class="ram"></i>${ram} ${esc(usageSize(proc?.memory_bytes))}</span>
+    ${unified ? "" : `<span><i class="vram"></i>专用显存 ${esc(vram)}</span>`}
+    <span><i class="cpu"></i>CPU</span>`;
+}
+
+// RAM and dedicated VRAM share a GiB scale. CPU uses its own percentage scale.
+function resourceChart(samples, unified) {
+  const W = 600, H = 150, pad = 4;
+  if (samples.length < 2) return `<div class="chart-empty">采集中…</div>`;
+  const t1 = samples[samples.length - 1].t, t0 = Math.min(samples[0].t, t1 - 60000);
+  const x = (t) => pad + ((t - t0) / (t1 - t0 || 1)) * (W - pad * 2);
+  const peakMem = Math.max(...samples.map((s) => s.memory_bytes));
+  const vramValues = unified ? [] : samples.map((s) => s.vram_bytes).filter(Number.isFinite);
+  const peakVram = vramValues.length ? Math.max(...vramValues) : null;
+  const maxMem = Math.max(peakMem, peakVram ?? 0, 1) * 1.15;
+  const maxCpu = Math.max(100, ...samples.map((s) => s.cpu_percent)) * 1.1;
+  const y = (bytes) => H - 18 - (bytes / maxMem) * (H - 30);
+  const mem = smoothPath(samples.map((s) => [x(s.t), y(s.memory_bytes)]));
+  // Start a new segment after a missing measurement.
+  let vram = "";
+  if (vramValues.length) {
+    let start = true;
+    for (const s of samples) {
+      if (Number.isFinite(s.vram_bytes)) {
+        vram += `${start ? "M" : "L"}${x(s.t).toFixed(1)},${y(s.vram_bytes).toFixed(1)}`;
+        start = false;
+      } else {
+        start = true;
+      }
+    }
+  }
+  const cpu = smoothPath(samples.map((s) => [x(s.t), H - 18 - (s.cpu_percent / maxCpu) * (H - 30)]));
+  const span = Math.round((t1 - t0) / 60000);
+  const gpuNote = unified ? "CPU 和 GPU 共享内存" : peakVram == null ? "" : `显存最高 ${usageSize(peakVram)}`;
+  return `<div class="chart-wrap"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    <defs><linearGradient id="memfill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:var(--accent);stop-opacity:.32"/><stop offset="1" style="stop-color:var(--accent);stop-opacity:0"/></linearGradient></defs>
+    <g class="tick"><line x1="0" x2="${W}" y1="${H - 18}" y2="${H - 18}"/></g>
+    <path d="${mem} L${x(t1)},${H - 18} L${x(samples[0].t)},${H - 18} Z" fill="url(#memfill)"/>
+    <path d="${mem}" class="line ram" vector-effect="non-scaling-stroke"/>
+    ${vram ? `<path d="${vram}" class="line vram" vector-effect="non-scaling-stroke"/>` : ""}
+    <path d="${cpu}" class="line cpu" vector-effect="non-scaling-stroke"/></svg>
+    ${axLabel(`内存最高 ${usageSize(peakMem)}`, 0.5, 0)}
+    ${gpuNote ? axLabel(gpuNote, 99.5, 0, "end") : ""}
+    ${axLabel(span >= 1 ? span + " 分钟前" : "1 分钟前", 0.5, H - 12)}${axLabel("现在", 99.5, H - 12, "end")}</div>`;
+}
+
+// The memory tile's second line. Model files llama.cpp maps into memory are real RAM, but
+// Activity Monitor files them under Cached Files, so its Memory column shows less.
+function memNote(proc, d) {
+  const cpu = `CPU ${proc.cpu_percent.toFixed(0)}%`;
+  const mapped = proc.mapped_bytes || 0;
+  if (mapped > 256 * MiB) {
+    const why = `其中 ${gb(mapped)} 是映射进内存的模型文件。活动监视器进程的“内存”列不算它，所以只显示 ${gb(proc.memory_bytes - mapped)}。加载时估算 ${gb(d.est_memory_bytes)}。`;
+    return `<span title="${esc(why)}">${cpu}，映射 ${gb(mapped)}</span>`;
+  }
+  return `${cpu}，预估 ${gb(d.est_memory_bytes)}`;
+}
+
+function statTile(label, value, unit, sub, spark = "") {
+  return `<div class="stat glass-inset"><div class="stat-label">${label}</div>
+    <div class="stat-value">${value}<small>${unit}</small></div><div class="stat-sub">${sub}</div>${spark}</div>`;
+}
+
+let mon = { id: null, logNext: 0, timer: null };
+function renderMonitor() {
+  $("#drawer-panel").classList.add("wide");
+  // Opening the tab again replaces the previous poll instead of running a second one beside it,
+  // which would fetch the same log lines twice.
+  clearTimeout(mon.timer);
+  mon = { id: current, logNext: 0, timer: null, logs: [] };
+  $("#d-body").innerHTML = `<div id="mon"><div class="mon-wait muted">正在读取…</div></div>`;
+  pollMonitor(mon);
+}
+
+async function pollMonitor(run) {
+  const live = () => run === mon && tab === "monitor" && current === run.id && !$("#drawer").classList.contains("hidden");
+  if (!live()) return;
+  let d = null;
+  try {
+    d = await api(`/lmm/models/${encodeURIComponent(run.id)}/monitor?logs_since=${run.logNext}`);
+  } catch (e) {
+    if (!live()) return;
+    monitorEmpty(e);
+    run.timer = setTimeout(pollMonitor, 2000, run);
+    return;
+  }
+  if (!live()) return;
+  drawMonitor(d);
+  run.timer = setTimeout(pollMonitor, 1000, run);
+}
+
+function monitorEmpty(e) {
+  const box = $("#mon");
+  if (!box) return;
+  const notLoaded = /not loaded/.test(e.message);
+  box.innerHTML = `<div class="mon-empty glass-inset">
+    <b>${notLoaded ? "模型未加载" : "无法读取运行状态"}</b>
+    ${notLoaded ? "" : `<p class="muted">${esc(e.message)}</p>`}
+    ${notLoaded && detail && !detail.external ? `<button class="btn primary" id="mon-load">加载</button>` : ""}</div>`;
+  $("#mon-load")?.addEventListener("click", async (ev) => {
+    ev.target.disabled = true;
+    try { await loadModel(mon.id); await tick(); } catch (err) { toast(err.message, 6000); ev.target.disabled = false; }
+  });
+  mon.logNext = 0; mon.logs = [];
+}
+
+const CTX_SOURCE = { set: "手动", script: "启动脚本", fit: "按内存分配", auto: "自动", engine: "引擎默认" };
+function ctxSource(ctx) {
+  return CTX_SOURCE[ctx.source] || "来源未知";
+}
+function ctxNote(ctx) {
+  const parts = [];
+  if (ctx.engine_reported) parts.push(`引擎报告 ${fmtNum(ctx.engine_reported)}`);
+  if (ctx.set) parts.push(`启动时传入 ${fmtNum(ctx.set)}`);
+  else parts.push("启动时没传，由引擎决定");
+  if (ctx.model_max) parts.push(`模型自身上限 ${fmtNum(ctx.model_max)}`);
+  return parts.join("\n");
+}
+
+function drawMonitor(d) {
+  let box = $("#mon");
+  if (!box) return;
+  if (!box.querySelector(".mon-grid")) {
+    box.innerHTML = `
+      <div class="mon-head" id="mon-head"></div>
+      <div class="mon-grid" id="mon-stats"></div>
+      <div class="mon-charts">
+        <div class="glass-inset panel"><div class="panel-title">生成速度 <span class="muted small">tok/s</span></div><div id="mon-speed"></div></div>
+        <div class="glass-inset panel"><div class="panel-title">资源占用 <span class="legend" id="mon-legend"></span></div><div id="mon-res"></div></div>
+      </div>
+      <div class="glass-inset panel" id="mon-ctx"></div>
+      <div class="glass-inset panel"><div class="panel-title">最近请求</div><div id="mon-recent" class="mon-table"></div></div>
+      <details class="glass-inset panel" id="mon-logwrap"><summary class="panel-title">实时日志</summary><div class="logs mon-logs" id="mon-log"></div></details>`;
+    $("#mon-logwrap").addEventListener("toggle", (event) => {
+      const log = $("#mon-log", event.currentTarget);
+      if (event.currentTarget.open) log.scrollTop = log.scrollHeight;
+    });
+  }
+  const st = d.state?.state || "ready";
+  const last = d.last;
+  const res = d.resources || [];
+  const recent = d.recent || [];
+  const proc = d.process;
+  const stateText = st === "failed" ? "加载失败" : st === "loading" ? "正在加载" : d.active ? "正在生成" : "空闲";
+  $("#mon-head").innerHTML = `<span class="state"><span class="dot ${st === "ready" && d.active ? "ready busy" : esc(st)}"></span>${stateText}</span>
+    <span>${esc(d.engine)}</span>
+    <span>${d.managed ? `已运行 ${fmtDur(d.uptime_s)}` : "外部服务"}</span>
+    ${proc?.pid ? `<span>PID ${proc.pid}</span>` : ""}
+    ${d.paged_out ? `<div class="warn-line small mon-warn">${esc(warnText({ code: "model_paged_out", model_id: d.model_id, bytes: d.paged_out.in_memory_bytes, limit_bytes: d.paged_out.peak_bytes }))}</div>` : ""}`;
+
+  const gen = recent.map((r) => r.gen_tps).reverse();
+  const queued = d.queued ? `，排队 ${d.queued}` : "";
+  // The request under way (the newest one generating, or the oldest still reading its prompt).
+  const live = d.live || [];
+  const cur = live.filter((l) => l.phase === "generating").pop() || live[0];
+  const promptLine = (l) => l.prompt_total
+    ? `${fmtNum(l.prompt_done)} / ${fmtNum(l.prompt_total)} token`
+    : l.prompt_estimate ? `约 ${fmtNum(l.prompt_estimate)} token` : "";
+  const waiting = (l) => !l.stream && (!l.prompt_total || l.prompt_done >= l.prompt_total);
+  const genTile = cur && cur.phase === "generating"
+    ? statTile("生成速度", fmtTps(cur.current_tps ?? cur.gen_tps), " tok/s", `输出 ${fmtNum(cur.tokens)}，平均 ${fmtTps(cur.gen_tps)}`, sparkline(gen, "var(--ok)"))
+    : statTile("生成速度", fmtTps(last?.gen_tps), " tok/s", cur ? `${waiting(cur) ? "等待完整响应" : "读取提示"} ${fmtMs(cur.elapsed_ms)}` : last ? `上次输出 ${last.approx_tokens ? "约 " : ""}${fmtNum(last.completion_tokens)} token` : "暂无请求", sparkline(gen, "var(--ok)"));
+  const promptTile = cur && cur.phase === "prompt" && !waiting(cur)
+    ? statTile("读提示", cur.prompt_total ? Math.round((cur.prompt_done / cur.prompt_total) * 100) : "…", cur.prompt_total ? " %" : "", promptLine(cur), "")
+    : cur?.ttft_ms
+      ? statTile("读提示速度", fmtTps(cur.prompt_total ? cur.prompt_total / Math.max(0.01, cur.ttft_ms / 1000) : null), " tok/s", `首字 ${fmtMs(cur.ttft_ms)}${cur.prompt_total ? `，输入 ${fmtNum(cur.prompt_total)} token` : ""}`, sparkline(recent.map((r) => r.prompt_tps).reverse(), "var(--warn)"))
+      : statTile("读提示速度", fmtTps(last?.prompt_tps), " tok/s", last?.ttft_ms != null ? `首字 ${fmtMs(last.ttft_ms)}` : "首字 –", sparkline(recent.map((r) => r.prompt_tps).reverse(), "var(--warn)"));
+  const unified = status?.hardware?.unified_memory === true;
+  const memTile = d.managed
+    ? statTile(unified ? "统一内存" : "内存", proc ? esc(usageSize(proc.memory_bytes).replace(" GiB", "")) : "–", proc ? " GiB" : "", proc ? memNote(proc, d) : "正在测量…", sparkline(res.map((s) => s.memory_bytes), "var(--accent)"))
+    : statTile("内存", "–", "", "外部服务");
+  $("#mon-stats").innerHTML =
+    genTile +
+    promptTile +
+    statTile("请求", d.active, d.active ? " 进行中" : "", `${d.slots ? `并行 ${d.slots}` : "并行 –"}${queued}，累计 ${fmtNum(d.totals.requests)} 次`) +
+    memTile;
+
+  $("#mon-speed").innerHTML = speedChart(recent);
+  $("#mon-legend").innerHTML = d.managed ? resourceLegend(proc, unified) : "";
+  $("#mon-res").innerHTML = d.managed ? resourceChart(res, unified) : `<div class="chart-empty">外部服务无资源数据</div>`;
+
+  const ctx = d.context || {};
+  const pct = ctx.size && ctx.last_tokens ? Math.min(100, (ctx.last_tokens / ctx.size) * 100) : 0;
+  const t = d.totals;
+  $("#mon-ctx").innerHTML = `<div class="ctx-row"><div style="flex:1">
+      <div class="panel-title">上下文 <span class="muted small">${ctx.last_tokens ? `上次 ${d.last?.approx_prompt ? "约 " : ""}${fmtNum(ctx.last_tokens)} / ${fmtNum(ctx.size)} token` : ctx.size ? `上限 ${fmtNum(ctx.size)} token` : "上限未知"}</span>
+        <span class="tag" title="${esc(ctxNote(ctx))}">${esc(ctxSource(ctx))}</span></div>
+      <div class="bar ctx-bar"><div class="${pct > 90 ? "hot" : pct > 70 ? "warm" : ""}" style="width:${pct}%"></div></div></div>
+      <div class="totals"><div><b>${fmtNum(t.prompt_tokens)}</b><span>输入 token</span></div><div><b>${fmtNum(t.completion_tokens)}</b><span>输出 token</span></div>
+      <div><b class="${t.errors ? "bad" : ""}">${fmtNum(t.errors)}</b><span>出错</span></div><div><b>${fmtNum(t.aborted)}</b><span>中途停止</span></div></div></div>`;
+
+  const liveLabel = (l) => {
+    if (l.phase === "generating") return "生成中";
+    if (waiting(l)) return "等待响应";
+    return l.prompt_total ? `读提示 ${Math.round((l.prompt_done / l.prompt_total) * 100)}%` : "读提示";
+  };
+  const liveRows = live.slice().reverse().map((l) => `<tr class="live">
+        <td>${clock(l.started_ms)}</td><td>${esc(API_NAME[l.api] || l.api)}${l.stream ? "" : " <span class='muted'>整段</span>"}</td>
+        <td>${l.prompt_total ? fmtNum(l.prompt_total) : l.prompt_estimate ? fmtNum(l.prompt_estimate) + "<span class='muted'>≈</span>" : "–"}</td><td>${fmtNum(l.tokens)}</td>
+        <td>${fmtMs(l.ttft_ms)}</td><td><b>${fmtTps(l.current_tps ?? l.gen_tps)}</b></td><td>${fmtMs(l.elapsed_ms)}</td>
+        <td><span class="pill live">${liveLabel(l)}</span></td></tr>`).join("");
+  $("#mon-recent").innerHTML = recent.length || live.length
+    ? `<table><tr><th>时间</th><th>来源</th><th>输入</th><th>输出</th><th>首字</th><th>速度</th><th>耗时</th><th>结果</th></tr>${liveRows}${recent.slice(0, 20).map((r) => `<tr>
+        <td>${clock(r.started_ms)}</td><td>${esc(API_NAME[r.api] || r.api)}${r.stream ? "" : " <span class='muted'>整段</span>"}</td>
+        <td>${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}</td><td>${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
+        <td>${fmtMs(r.ttft_ms)}</td><td><b>${fmtTps(r.gen_tps)}</b></td><td>${fmtMs(r.duration_ms)}</td>
+        <td>${r.error ? `<span class="pill bad" title="${esc(logText(r.error))}">出错</span>` : r.aborted ? `<span class="pill">已停止</span>` : `<span class="pill ok">完成</span>`}</td></tr>`).join("")}</table>`
+    : `<div class="chart-empty">暂无请求</div>`;
+
+  if (d.logs) {
+    if (d.logs.next < mon.logNext) mon.logs = [];
+    mon.logs.push(...d.logs.lines);
+    if (mon.logs.length > 400) mon.logs.splice(0, mon.logs.length - 400);
+    mon.logNext = d.logs.next;
+    const lb = $("#mon-log");
+    if (lb && (d.logs.lines.length || !lb.textContent)) {
+      const stick = lb.scrollTop + lb.clientHeight >= lb.scrollHeight - 20;
+      lb.textContent = logText(mon.logs.join("\n")) || (d.managed ? "暂无输出" : "外部服务没有日志。");
+      if (stick) lb.scrollTop = lb.scrollHeight;
+    }
+  }
+}

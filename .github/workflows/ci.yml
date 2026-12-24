@@ -36,5 +36,15 @@ jobs:
           python3 tools/smoke/gateway.py
       - name: UI script syntax
         run: |
-          node --check ui/app.js
+          for f in ui/js/*.js; do node --check "$f"; done
           node --input-type=module --check < tools/opencode/lmm-remote.js
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/ui-test/package-lock.json
+      - name: UI regression tests
+        # jsdom drives the page against the modeld built above and the fake engine.
+        run: |
+          npm ci --prefix tools/ui-test
+          npm test --prefix tools/ui-test

@@ -103,6 +103,15 @@
 <div id="wizard" class="modal hidden"><div class="glass modal-box" id="wizard-box" role="dialog" aria-modal="true"></div></div>
 <div id="toast" class="toast hidden"></div>
 <div id="ask" class="ask hidden"><div class="glass card ask-box"><p id="ask-text"></p><div id="ask-buttons" class="row"></div></div></div>
-<script src="/app.js"></script>
+<!-- Classic scripts in this order; they share one global scope. The daemon serves the same list (server.rs UI_SCRIPTS). -->
+<script src="/js/core.js"></script>
+<script src="/js/models.js"></script>
+<script src="/js/folders.js"></script>
+<script src="/js/drawer.js"></script>
+<script src="/js/monitor.js"></script>
+<script src="/js/connect.js"></script>
+<script src="/js/engines.js"></script>
+<script src="/js/system.js"></script>
+<script src="/js/main.js"></script>
 </body>
 </html>

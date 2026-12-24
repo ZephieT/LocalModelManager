@@ -1,0 +1,12 @@
+{
+  "name": "lmm-ui-test",
+  "private": true,
+  "description": "UI regression tests: the built-in page in jsdom against a real modeld with a fake engine",
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  },
+  "devDependencies": {
+    "jsdom": "31.3.0"
+  }
+}

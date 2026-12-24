@@ -58,6 +58,7 @@ shasum -a 256 -c Local.Model.Manager_1.1.1_aarch64.dmg.sha256
 | `docs/` | 架构、引擎格式、接口、计划 |
 | `tools/opencode/lmm-remote.js` | 内置的 OpenCode 远程插件，可在共享端导出 |
 | `tools/smoke/` | 测试引擎、小型 GGUF、网关和真实 OpenCode 联调用例 |
+| `tools/ui-test/` | 界面回归测试：用 jsdom 打开页面，连到用测试引擎运行的后台程序（需要 Node，只用于开发） |
 | `.github/workflows/` | Linux 检查、Windows 原生联调和安装包测试 |
 
 ## 在 macOS 上编译和运行

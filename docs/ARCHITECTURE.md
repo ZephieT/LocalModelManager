@@ -29,6 +29,26 @@
   - `app/src-tauri`：Tauri 2 桌面程序。启动时在进程内跑同一个核心；端口被占用时只复用版本及配置目录匹配的 modeld。窗口加载的是 `http://127.0.0.1:{port}/?shell=tauri`，所以界面只有一份（`ui/`）
 - 界面是纯 HTML/CSS/JS，没有构建步骤，用 `include_str!` / `include_bytes!` 编进二进制
 
+## 界面脚本
+
+`ui/js/` 下是几个普通脚本（不是 ES 模块），`index.html` 按顺序加载，共用一个全局作用域：后加载的文件可以直接用前面文件里的函数和变量。加新文件时，要同时改 `index.html` 的 `<script>` 和 `server.rs` 的 `UI_SCRIPTS`，单元测试会检查两边顺序一致。
+
+| 文件 | 内容 |
+| --- | --- |
+| `core.js` | `$`、`esc`、`gb` 和各种格式化、页内对话框 `ask`、`api`、`toast`、主题、窗口拖动、共享状态 `status` / `models` / `current` |
+| `models.js` | 路由 `route`、侧栏内存、`refreshStatus` 和顶部警告、模型卡片、加载和卸载、搜索、重新检测 |
+| `folders.js` | 「模型目录」 |
+| `drawer.js` | 模型抽屉：测试对话、调参表单和启动命令预览、测速和自动调参、日志 |
+| `monitor.js` | 抽屉里的实时监控：统计块和图表 |
+| `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode、压缩阈值 |
+| `engines.js` | 「推理引擎」、外部服务和添加引擎向导 |
+| `system.js` | 「本机状态」：版本和检查更新、系统信息、多模型开关、配置修复 |
+| `main.js` | 启动和轮询 `tick`，最后加载 |
+
+只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
+
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）。
+
 ## 模型目录
 
 `detect/models.rs` 在一次遍历中生成目录报告和模型列表。按扫描顺序对文件去重，主模型和草稿分开计数。界面新增的目录排在已有扫描来源之后。管理器缓存最近一次结果，打开“模型目录”时直接读取。
@@ -152,7 +172,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
 | 内存估算 | `engine::kv_cache_bytes`、`engine::estimate_bytes`、引擎 TOML 的 `memory_limit` |
 | 自动调参 | `tune.rs` |
-| 界面 | `ui/index.html`、`ui/app.js`、`ui/style.css` |
+| 界面 | `ui/index.html`、`ui/js/*.js`、`ui/style.css`；回归测试在 `tools/ui-test/` |
 | 窗口、托盘、毛玻璃、权限 | `app/src-tauri/src/lib.rs`、`tauri.conf.json`、`capabilities/main.json` |
 | 图标 | `app/src-tauri/icons/make_icon.py` 生成全部尺寸；`ui/logo.png` 是侧栏用的小图 |
 

@@ -135,7 +135,7 @@ pub fn router(mgr: Shared) -> Router {
 
     let ui = Router::new()
         .route("/", get(|| async { static_file("text/html; charset=utf-8", include_str!("../../../ui/index.html")) }))
-        .route("/app.js", get(|| async { static_file("text/javascript; charset=utf-8", include_str!("../../../ui/app.js")) }))
+        .route("/js/{name}", get(ui_script))
         .route("/style.css", get(|| async { static_file("text/css; charset=utf-8", include_str!("../../../ui/style.css")) }))
         .route(
             "/logo.png",
@@ -149,6 +149,30 @@ pub fn router(mgr: Shared) -> Router {
         );
 
     gateway(false).merge(manage).merge(ui).layer(middleware::from_fn_with_state(mgr.clone(), guard)).with_state(mgr)
+}
+
+/// The page's scripts, in the order `ui/index.html` loads them.
+const UI_SCRIPTS: &[(&str, &str)] = &[
+    ("core.js", include_str!("../../../ui/js/core.js")),
+    ("models.js", include_str!("../../../ui/js/models.js")),
+    ("folders.js", include_str!("../../../ui/js/folders.js")),
+    ("drawer.js", include_str!("../../../ui/js/drawer.js")),
+    ("monitor.js", include_str!("../../../ui/js/monitor.js")),
+    ("connect.js", include_str!("../../../ui/js/connect.js")),
+    ("engines.js", include_str!("../../../ui/js/engines.js")),
+    ("system.js", include_str!("../../../ui/js/system.js")),
+    ("main.js", include_str!("../../../ui/js/main.js")),
+];
+
+async fn ui_script(Path(name): Path<String>) -> Response {
+    match UI_SCRIPTS.iter().find(|(n, _)| *n == name) {
+        Some((_, body)) => static_file("text/javascript; charset=utf-8", body),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn is_ui_path(path: &str) -> bool {
+    matches!(path, "/" | "/style.css" | "/logo.png") || path.strip_prefix("/js/").is_some_and(|n| UI_SCRIPTS.iter().any(|(s, _)| *s == n))
 }
 
 fn static_file(ct: &'static str, body: &'static str) -> Response {
@@ -220,7 +244,7 @@ async fn guard(State(mgr): State<Shared>, req: Request, next: Next) -> Response 
     let cfg = mgr.config.read().await.clone();
     let path = req.uri().path().to_string();
     let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let is_ui = path == "/" || path == "/app.js" || path == "/style.css" || path == "/logo.png";
+    let is_ui = is_ui_path(&path);
     let is_manage = path.starts_with("/lmm/");
     let allowed_cors = origin.as_deref().map(|o| cfg.cors_origins.iter().any(|c| c == "*" || c == o)).unwrap_or(false);
 
@@ -2675,6 +2699,17 @@ async fn job_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Response 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_loads_every_served_script_in_order() {
+        let html = include_str!("../../../ui/index.html");
+        let loaded: Vec<&str> = html.split("<script src=\"/js/").skip(1).filter_map(|s| s.split('"').next()).collect();
+        let served: Vec<&str> = UI_SCRIPTS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(loaded, served);
+        assert!(is_ui_path("/js/core.js"));
+        assert!(!is_ui_path("/js/missing.js"));
+        assert!(!is_ui_path("/app.js"));
+    }
 
     #[test]
     fn anthropic_reasoning_goes_into_template_arguments() {
