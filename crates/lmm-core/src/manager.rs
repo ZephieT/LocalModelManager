@@ -163,6 +163,14 @@ pub struct InstanceView {
     pub context_source: &'static str,
 }
 
+/// Elsewhere mapped model files are file cache, already in the available count.
+/// On a Mac the GPU wires them once the model is loaded, so they count as used
+/// and come back when the engine stops (measured: wired 16.5 to 3.3 GiB).
+fn reclaimable_bytes(resident: u64, mapped: u64, estimate: u64, mapped_is_used: bool) -> u64 {
+    let resident = if mapped_is_used { resident } else { resident.saturating_sub(mapped) };
+    resident.min(estimate)
+}
+
 impl Instance {
     /// Memory this model counts against the budget: none once it has failed.
     pub fn held_memory(&self) -> u64 {
@@ -173,12 +181,15 @@ impl Instance {
         }
     }
 
-    /// Memory the OS gets back when this engine stops. Mapped model files are
-    /// file cache, already part of the available count, so only the rest counts,
-    /// and never more than the estimate. 0 before the first measurement.
+    /// Memory the OS gets back when this engine stops, never more than the
+    /// estimate. 0 before the first measurement.
     pub fn reclaimable(&self) -> u64 {
-        let resident = self.monitor.memory_bytes().unwrap_or(0).saturating_sub(self.monitor.mapped_bytes());
-        resident.min(self.held_memory())
+        reclaimable_bytes(
+            self.monitor.memory_bytes().unwrap_or(0),
+            self.monitor.mapped_bytes(),
+            self.held_memory(),
+            cfg!(target_os = "macos"),
+        )
     }
 
     pub async fn view(&self) -> InstanceView {
@@ -1020,6 +1031,10 @@ impl Manager {
         for other in &unloaded {
             self.unload_locked(other, !remote).await?;
         }
+        // macOS VM statistics can lag about a second behind a process exit.
+        if !unloaded.is_empty() && self.hardware.unified_memory {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
         // Measured after the stops above, so a switch compares against the
         // memory the old model gave back, not what it held.
         if !warnings.iter().any(|w| w.code == "over_budget") {
@@ -1575,16 +1590,18 @@ mod tests {
     async fn a_switch_counts_memory_the_stopped_model_gives_back() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = test_manager(dir.path(), 24 * GIB_BYTES);
-        // Mapped model files are file cache and already count as available.
-        let old = loaded("old", 12 * GIB_BYTES, 2, 13 * GIB_BYTES, 3 * GIB_BYTES);
-        assert_eq!(old.reclaimable(), 10 * GIB_BYTES);
-        // Never more than the estimate.
-        assert_eq!(loaded("x", 4 * GIB_BYTES, 0, 9 * GIB_BYTES, 0).reclaimable(), 4 * GIB_BYTES);
+        let old = loaded("old", 12 * GIB_BYTES, 2, 12 * GIB_BYTES, 3 * GIB_BYTES);
+        assert_eq!(old.reclaimable(), if cfg!(target_os = "macos") { 12 } else { 9 } * GIB_BYTES);
+        // Mapped files count as used only on a Mac, and never more than the estimate.
+        assert_eq!(reclaimable_bytes(13 * GIB_BYTES, 3 * GIB_BYTES, 12 * GIB_BYTES, false), 10 * GIB_BYTES);
+        assert_eq!(reclaimable_bytes(13 * GIB_BYTES, 3 * GIB_BYTES, 12 * GIB_BYTES, true), 12 * GIB_BYTES);
+        assert_eq!(reclaimable_bytes(9 * GIB_BYTES, 0, 4 * GIB_BYTES, false), 4 * GIB_BYTES);
+        let old_back = old.reclaimable();
         mgr.instances.write().await.insert("old".into(), old);
         mgr.instances.write().await.insert("older".into(), loaded("older", 2 * GIB_BYTES, 1, 2 * GIB_BYTES, 0));
 
         mgr.config.write().await.max_loaded_models = 1;
-        assert_eq!(mgr.eviction_reclaim("big").await, 12 * GIB_BYTES);
+        assert_eq!(mgr.eviction_reclaim("big").await, old_back + 2 * GIB_BYTES);
         // Two slots: only the least recently used one makes room.
         mgr.config.write().await.max_loaded_models = 2;
         assert_eq!(mgr.eviction_reclaim("big").await, 2 * GIB_BYTES);
