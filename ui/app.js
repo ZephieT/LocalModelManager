@@ -920,10 +920,10 @@ function renderParams() {
 
 function collectLoad() {
   const f = $("#pform");
-  const eng = f.engine.value;
+  const eng = f.elements.engine.value;
   const schema = detail.engine_params?.[eng] || { params: [] };
-  const out = { engine: eng, extra_args: f.extra_args.value.trim() ? f.extra_args.value.trim().split(/\s+/) : [] };
-  if (f.draft_model) out.draft_model = f.draft_model.value;
+  const out = { engine: eng, extra_args: f.elements.extra_args.value.trim() ? f.elements.extra_args.value.trim().split(/\s+/) : [] };
+  if (f.elements.draft_model) out.draft_model = f.elements.draft_model.value;
   const prev = detail.profile?.load || {};
   for (const p of schema.params) {
     const el = f.elements[`p_${p.key}`];
@@ -947,7 +947,7 @@ async function refreshDetail() {
 }
 
 async function saveProfile() {
-  const sf = $("#sform");
+  const sf = $("#sform").elements;
   const num = (v) => (v === "" ? null : Number(v));
   const profile = {
     load: collectLoad(),
