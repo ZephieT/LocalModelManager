@@ -127,6 +127,9 @@ pub struct NotEnoughMemory {
     pub budget_bytes: u64,
     /// Loaded models whose unloading would make it fit (empty when even that is not enough).
     pub would_unload: Vec<String>,
+    /// The part of `in_use_bytes` that tuning trials and engine tests hold. They can't be
+    /// unloaded, but end by themselves or when the user cancels them.
+    pub reserved_bytes: u64,
     /// Other programs holding models, already taken off `budget_bytes`. Local clients only.
     pub other_programs: Vec<OtherProgram>,
 }
@@ -141,7 +144,13 @@ impl std::fmt::Display for NotEnoughMemory {
             self.in_use_bytes as f64 / GIB,
             self.budget_bytes as f64 / GIB
         )?;
-        if self.would_unload.is_empty() {
+        if self.would_unload.is_empty() && self.reserved_bytes > 0 {
+            write!(
+                f,
+                "A tuning run or engine test holds {:.1} GiB of it; wait until it ends or cancel it, or load with force.",
+                self.reserved_bytes as f64 / GIB
+            )
+        } else if self.would_unload.is_empty() {
             write!(f, "It doesn't fit even with nothing else loaded; lower ctx_size or use a smaller KV cache type, or load with force.")
         } else {
             write!(f, "Unloading {} would make room (load with make_room), or load with force.", self.would_unload.join(", "))
@@ -369,6 +378,8 @@ pub struct Manager {
     cleaned: std::sync::Mutex<(Vec<crate::orphans::RunningRecord>, u64)>,
     /// Memory of engines started outside the model list (auto-tuning trials, engine tests).
     reserved: Arc<AtomicU64>,
+    /// When an engine was last stopped (see `settle_memory`).
+    last_stop: std::sync::Mutex<Option<std::time::Instant>>,
     /// Other programs that hold models in memory.
     pub(crate) others: crate::other_programs::Tracker,
     /// Published model ids and the aliases of renamed or moved models (model-ids.json).
@@ -434,6 +445,7 @@ impl Manager {
             strays: Default::default(),
             cleaned: std::sync::Mutex::new((cleaned, now())),
             reserved: Arc::default(),
+            last_stop: Default::default(),
             others: Default::default(),
             ids: std::sync::Mutex::new(crate::ids::ModelIds::load(&config_dir_for_ids)),
             ids_lock: Mutex::new(()),
@@ -1134,14 +1146,19 @@ impl Manager {
                 return Ok(LoadOutcome { instance: i.clone(), unloaded: vec![] });
             }
         }
-        // A failed or stopped instance is replaced.
-        if self.instances.write().await.remove(id).is_some() {
+        // A failed or stopped instance is replaced, once its engine has really ended.
+        let old = self.instances.write().await.remove(id);
+        if let Some(old) = old {
+            if let Some(p) = &old.proc_ {
+                self.stop_engine(p, Duration::from_secs(5)).await;
+            }
             self.events.emit(Draft::new("model_unloaded", unload_message(id, "cleared")).model(id).reason("cleared"));
         }
         let entry = self.entry(id).await.ok_or_else(|| anyhow!("unknown model {id}"))?;
         if entry.is_draft {
             bail!("{id} is a draft model; pick it as the draft of a main model instead");
         }
+        self.settle_memory().await;
 
         let params = self.effective_params(id, overrides).await;
         let cfg = self.config.read().await.clone();
@@ -1193,6 +1210,10 @@ impl Manager {
                     in_use_bytes: used,
                     budget_bytes: budget,
                     would_unload: if fits_after { would } else { vec![] },
+                    // Only when it would fit without them (and without what `make_room` can stop).
+                    reserved_bytes: Some(self.reserved_bytes())
+                        .filter(|r| (used - freed).saturating_sub(*r).saturating_add(n) <= budget)
+                        .unwrap_or(0),
                     other_programs: if other_bytes > 0 { other_programs } else { vec![] },
                 }
                 .into());
@@ -1248,10 +1269,7 @@ impl Manager {
             let reason = if n < replaced { "replaced" } else { "make_room" };
             self.unload_locked(other, !remote, reason).await?;
         }
-        // macOS VM statistics can lag about a second behind a process exit.
-        if !unloaded.is_empty() && self.hardware.unified_memory {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-        }
+        self.settle_memory().await;
         // Measured after the stops above, so a switch compares against the
         // memory the old model gave back, not what it held.
         if !warnings.iter().any(|w| w.code == "over_budget") {
@@ -1332,7 +1350,7 @@ impl Manager {
                 Err(e) => {
                     tracing::warn!("{} failed to load: {e}", watch.model_id);
                     watch.failed.store(true, Ordering::Relaxed);
-                    proc_.stop(Duration::from_secs(5)).await;
+                    me.stop_engine(&proc_, Duration::from_secs(5)).await;
                     *watch.state.write().await = InstanceState::Failed(e.to_string());
                     if !remote {
                         me.clients_changed.notify_one();
@@ -1364,7 +1382,7 @@ impl Manager {
                             .model(&watch.model_id)
                             .reason("fatal_log"),
                     );
-                    proc_.stop(Duration::from_secs(5)).await;
+                    me.stop_engine(&proc_, Duration::from_secs(5)).await;
                     return;
                 }
                 if let Some(status) = proc_.exited().await {
@@ -1438,7 +1456,7 @@ impl Manager {
         self.events
             .emit(Draft { data: data.clone(), ..Draft::new("model_unloading", format!("{id} is stopping")).model(id).reason(reason) });
         if let Some(p) = &inst.proc_ {
-            p.stop(Duration::from_secs(15)).await;
+            self.stop_engine(p, Duration::from_secs(15)).await;
         }
         self.instances.write().await.remove(id);
         self.save_running().await;
@@ -1449,15 +1467,37 @@ impl Manager {
         Ok(())
     }
 
+    /// Stops an engine. Every stop goes through here, so the next launch can tell how
+    /// recent the last one is.
+    pub(crate) async fn stop_engine(&self, proc_: &process::ProcHandle, grace: Duration) {
+        proc_.stop(grace).await;
+        *self.last_stop.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    /// macOS VM statistics can lag about a second behind a process exit. Waits until they
+    /// include the last stop, so a launch that sizes itself by the free memory doesn't
+    /// come out small because of an engine that is already gone.
+    pub(crate) async fn settle_memory(&self) {
+        const LAG: Duration = Duration::from_millis(1200);
+        let stopped = *self.last_stop.lock().unwrap();
+        if let Some(left) = stopped.filter(|_| self.hardware.unified_memory).and_then(|at| LAG.checked_sub(at.elapsed())) {
+            tokio::time::sleep(left).await;
+        }
+    }
+
     /// Stops every model this app started, all at the same time (quitting shouldn't
-    /// take 15 seconds per model).
+    /// take 15 seconds per model), and whatever is being tuned.
     pub async fn unload_all(&self) {
+        tokio::join!(self.stop_measuring(Duration::from_secs(16)), self.unload_models());
+    }
+
+    async fn unload_models(&self) {
         let _g = self.load_lock.lock().await;
         let list: Vec<Arc<Instance>> = self.instances.read().await.values().filter(|i| i.managed).cloned().collect();
         let stops = list.iter().map(|inst| async move {
             *inst.state.write().await = InstanceState::Stopping;
             if let Some(p) = &inst.proc_ {
-                p.stop(Duration::from_secs(15)).await;
+                self.stop_engine(p, Duration::from_secs(15)).await;
             }
         });
         futures_util::future::join_all(stops).await;
@@ -1922,6 +1962,7 @@ pub(crate) mod tests {
             strays: Default::default(),
             cleaned: std::sync::Mutex::new((vec![], 0)),
             reserved: Arc::default(),
+            last_stop: Default::default(),
             others: Default::default(),
             ids: Default::default(),
             ids_lock: Mutex::new(()),
@@ -2109,6 +2150,13 @@ pub(crate) mod tests {
         // A trial's default cache stays nearly empty, so it doesn't keep a load out.
         let _trial = mgr.reserve_for(&alone);
         assert_eq!(mgr.reserved_bytes(), est - 8 * GIB_BYTES);
+
+        // When that is what keeps a model out, the error says so instead of blaming the model.
+        let _more = mgr.reserve(12 * GIB_BYTES);
+        let err = mgr.load("big", None, LoadOptions::default()).await.err().unwrap();
+        let short = err.downcast_ref::<NotEnoughMemory>().unwrap();
+        assert_eq!(short.reserved_bytes, mgr.reserved_bytes());
+        assert!(short.to_string().contains("A tuning run or engine test holds"), "{short}");
     }
 
     #[tokio::test]

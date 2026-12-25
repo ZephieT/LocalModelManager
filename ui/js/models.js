@@ -276,6 +276,8 @@ async function loadModel(id, params, opts = {}) {
     const choice = d.would_unload.length
       ? await ask(`${head}\n\n可以先卸载 ${d.would_unload.join("、")} 再加载。仍然加载可能会用到交换空间，速度很慢。`,
           [{ label: "卸载后加载", value: "make_room", primary: true }, force])
+      : d.reserved_bytes
+      ? await ask(`${head}\n\n正在进行的调参或引擎测试占了 ${gb(d.reserved_bytes)}，等它结束或先取消它就能加载。仍然加载可能会用到交换空间，速度很慢。`, [force])
       : await ask(`${head}\n\n即使卸载其他模型也放不下，可以在调参页调小上下文长度。仍然加载可能会用到交换空间，速度很慢。`, [force]);
     if (choice === "make_room") return loadModel(id, params, { ...opts, make_room: true });
     if (choice === "force") return loadModel(id, params, { ...opts, force: true });

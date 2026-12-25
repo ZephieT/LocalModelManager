@@ -204,7 +204,14 @@ enum Stop {
     Cancelled,
     /// A client loaded the model meanwhile, so no further copy can be started.
     Loaded,
+    /// Another model or program took the memory this tuning started with.
+    Memory,
 }
+
+/// How often a trial that no longer fits looks again: a model that is
+/// just being unloaded shouldn't end the whole tuning.
+const MEMORY_RETRIES: usize = 5;
+const RETRY_AFTER: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(2) };
 
 struct Tuner {
     mgr: Arc<Manager>,
@@ -222,6 +229,8 @@ struct Tuner {
     /// depends on the other parameters and on free memory; the trials after the first
     /// use its length, or they would be compared at different ones.
     context: Option<(String, u64)>,
+    /// The memory budget that was free for the first trial.
+    first_free: std::sync::OnceLock<u64>,
 }
 
 impl Tuner {
@@ -279,34 +288,50 @@ impl Tuner {
         let cfg = mgr.config.read().await.clone();
         // Same admission as a load, under the same lock, so a load can't start beside a
         // trial that doesn't fit with it (and the other way round).
+        let mut retries = 0;
         let admitted = async {
-            let _guard = mgr.load_lock.lock().await;
-            // Checked under the lock: a client may have loaded the model since the last trial.
-            if mgr.instances.read().await.contains_key(&self.id) {
-                return Ok(None);
-            }
-            let taken: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
-            let port = process::free_port(cfg.backend_port_start + 200, &taken)?;
-            let (free, _) = mgr.unlisted_budget().await;
-            let (spec, est, _) = mgr.plan_with_budget(&self.id, params, port, free).await?;
-            trial.est_memory_bytes = est;
-            trial.context = spec.context;
-            let required = spec.required_bytes();
-            if required > free {
-                bail!("skipped: {}", crate::manager::unlisted_over_budget(required));
-            }
+            let mut _guard = mgr.load_lock.lock().await;
+            let spec = loop {
+                // Checked under the lock: a client may have loaded the model since the last trial.
+                if mgr.instances.read().await.contains_key(&self.id) {
+                    return Ok(Err(Stop::Loaded));
+                }
+                mgr.settle_memory().await;
+                let taken: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
+                let port = process::free_port(cfg.backend_port_start + 200, &taken)?;
+                let (free, _) = mgr.unlisted_budget().await;
+                let (spec, est, _) = mgr.plan_with_budget(&self.id, params, port, free).await?;
+                trial.est_memory_bytes = est;
+                trial.context = spec.context;
+                let required = spec.required_bytes();
+                if required <= free {
+                    self.first_free.get_or_init(|| free);
+                    break spec;
+                }
+                // It would have fitted at the start, so this says nothing about the parameters.
+                if required > *self.first_free.get_or_init(|| free) {
+                    bail!("skipped: {}", crate::manager::unlisted_over_budget(required));
+                }
+                if retries == MEMORY_RETRIES {
+                    return Ok(Err(Stop::Memory));
+                }
+                retries += 1;
+                drop(_guard);
+                tokio::time::sleep(RETRY_AFTER).await;
+                _guard = mgr.load_lock.lock().await;
+            };
             // Nothing waits from here on, so a cancel can't drop an engine that just started.
             let proc_ = process::spawn(&spec)?;
             let reserved = mgr.reserve_for(&spec);
-            Ok(Some((spec, proc_, reserved, Instant::now())))
+            Ok(Ok((spec, proc_, reserved, Instant::now())))
         };
         let admitted = tokio::select! {
             a = admitted => a,
             _ = self.cancel.cancelled() => return Err(Stop::Cancelled),
         };
         let (spec, proc_, _reserved, started) = match admitted {
-            Ok(Some(x)) => x,
-            Ok(None) => return Err(Stop::Loaded),
+            Ok(Ok(x)) => x,
+            Ok(Err(stop)) => return Err(stop),
             Err(e) => return Ok(Err(e)),
         };
         let peak = proc_.pid.map(|pid| bench::PeakMemory::watch(pid, spec.mapped_files.clone()));
@@ -324,7 +349,7 @@ impl Tuner {
         if measured.is_none() {
             self.progress.phase("stopping").await;
         }
-        proc_.stop(Duration::from_secs(15)).await;
+        mgr.stop_engine(&proc_, Duration::from_secs(15)).await;
         Ok(measured.ok_or(Stop::Cancelled)?.map(|mut m| {
             if let Some(p) = &peak {
                 p.write_to(&mut m);
@@ -406,6 +431,7 @@ pub async fn autotune(mgr: Arc<Manager>, job: String, id: String, req: TuneReque
         trials: vec![],
         seen: HashSet::new(),
         context: None,
+        first_free: Default::default(),
     };
     let mut record = new_record("autotune", &id, engine);
     record.goal = Some(req.goal);
@@ -426,7 +452,11 @@ pub async fn autotune(mgr: Arc<Manager>, job: String, id: String, req: TuneReque
     match found.stopped {
         Some(Stop::Cancelled) => record.status = "cancelled".into(),
         Some(Stop::Loaded) if found.best_index.is_none() => bail!("{id} was loaded by a client while tuning"),
-        Some(Stop::Loaded) => record.status = "interrupted".into(),
+        Some(Stop::Memory) if found.best_index.is_none() => bail!("another model or program took the memory while tuning"),
+        Some(stop) => {
+            record.status = "interrupted".into();
+            record.interrupted_by = Some(if stop == Stop::Memory { "memory" } else { "loaded" }.into());
+        }
         None => {}
     }
     if !record.trials.is_empty() {
@@ -662,5 +692,37 @@ mod tests {
     fn an_old_trial_record_still_reads() {
         let t: Trial = serde_json::from_str(r#"{"values":{"batch":512},"ok":true}"#).unwrap();
         assert!(t.ok && t.bench.is_none() && t.changed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_taken_meanwhile_ends_the_tuning_instead_of_failing_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(dir.path(), 32 << 30);
+        let tuner = Tuner {
+            progress: Reporter::new(mgr.clone(), "job".into(), State::default()),
+            mgr: mgr.clone(),
+            id: "big".into(),
+            goal: Goal::Speed,
+            repeats: 1,
+            max_trials: 5,
+            base: LoadParams::default(),
+            cancel: CancelFlag::default(),
+            trials: vec![],
+            seen: HashSet::new(),
+            context: None,
+            first_free: Default::default(),
+        };
+        let params = LoadParams::default();
+        // It fits; only the engine is missing.
+        let e = tuner.start_and_measure(&params, 1, &mut Trial::default()).await.unwrap().unwrap_err();
+        assert!(!e.to_string().contains("budget"), "{e}");
+        mgr.set_other_programs(&[("Ollama", 24 << 30)]).await;
+        let stop = tuner.start_and_measure(&params, 1, &mut Trial::default()).await.unwrap_err();
+        assert_eq!(stop, Stop::Memory);
+        // Tuning that starts in this state says what is wrong with these parameters.
+        let tuner = Tuner { first_free: Default::default(), ..tuner };
+        let e = tuner.start_and_measure(&params, 1, &mut Trial::default()).await.unwrap().unwrap_err();
+        assert!(e.to_string().contains("more than the memory budget"), "{e}");
+        assert_eq!(mgr.reserved_bytes(), 0);
     }
 }

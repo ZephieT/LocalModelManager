@@ -44,8 +44,8 @@
 
 1. **钉住的模型**不会被计时器卸载，也不会被客户端的请求换掉（返回 409 `model_pinned`，响应头 `x-should-retry: false`，本机请求的 `error.details.models` 列出是哪些；Ollama 接口只返回文字和响应头）。用户仍可手动卸载。钉住只影响已加载的模型，程序启动时不会自动加载它
 2. **用户手动加载的模型**只看它自己保存的 `idle_unload_minutes`，没设或设为 0 就一直留着。换模型时仍会被替换，和以前一样。本机的 Ollama 客户端也可以明确请求卸载它（见 [Ollama 风格](#ollama-风格)）
-3. **客户端请求触发加载的模型**先看模型自己的 `idle_unload_minutes`，没设时用全局的 `residency.idle_unload_minutes`（默认 0，不自动卸载）。模型自己设为 0 表示不受全局设置影响
-4. **请求里的 `keep_alive` 或 `ttl`** 只对客户端触发加载的模型有效，最后一个带这个字段的请求算数。本机客户端可以比全局时间长或短，但不能超过模型自己保存的时间
+3. **客户端请求触发加载的模型**先看模型自己的 `idle_unload_minutes`，没设时用全局的 `residency.idle_unload_minutes`（默认 0，不自动卸载）。模型自己设为 0 表示一直留着，全局设置和请求里的时间都不影响它，只有明确请求卸载才会卸载
+4. **请求里的 `keep_alive` 或 `ttl`** 只对客户端触发加载的模型有效，最后一个带这个字段的请求算数。本机客户端可以比全局时间长或短，但不能超过模型自己保存的时间，模型设为 0 时忽略
 
 `keep_alive` 按 Ollama 的写法：秒数、`"5m"`、`"1h30m"`，0 表示回答完就卸载，负数表示不自动卸载。`ttl` 是 LM Studio 的写法，单位为秒。两个字段在 `/v1` 和 `/api` 的推理接口上都能用，不会转给本机引擎；转发到外部服务时，`/v1` 接口原样带上。写法无效时忽略，不报错。
 
@@ -226,7 +226,7 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | GET | `/lmm/models/{id}` | 单个模型，包括保存的参数、可用引擎的参数表、`effective`（下次加载实际会传的参数，`sources` 标出每项是 `saved`、`script`（来自记住的启动脚本）还是 `auto`；`script_path` 是记住的脚本；`context_source` 是上下文长度的来源：`set` 你设的、`script` 启动脚本、`fit` 按内存自动、`auto` 固定默认、`engine` 没传由引擎决定）和 `running`（正在运行的进程用的参数，没运行时是 null） |
 | POST | `/lmm/models/{id}/load` | `{"params": {...}, "make_room": false, "force": false, "replace_pinned": false}`；params 可省略，省略时用保存的参数。要换掉钉住的模型时返回 409 `model_pinned`，用户确认后带 `replace_pinned: true` 重试。对已加载的模型调用等于由用户接手，客户端的时限不再生效。返回实例信息，`unloaded` 列出为它卸载的模型，`warnings` 列出 `over_budget`、`memory_capped`、`memory_pressure_risk` 等提示 |
 | POST | `/lmm/models/{id}/unload` | `{}` 仅卸载空闲模型，忙时返回 409。用户确认后传 `{"force":true}` 中断请求并卸载 |
-| PUT | `/lmm/models/{id}/pin` | `{"pinned": true}` 钉住，`false` 取消。保存到 settings.json，重启和重新加载后仍有效。模型不需要已加载；外部服务的模型返回 409 |
+| PUT | `/lmm/models/{id}/pin` | `{"pinned": true}` 钉住，`false` 取消。保存到 settings.json，重启和重新加载后仍有效。返回 `{"id": "…", "pinned": true}`。模型不需要已加载；外部服务的模型返回 409 |
 | GET | `/lmm/models/{id}/logs` | 引擎进程最后 500 行输出 |
 | GET/PUT | `/lmm/models/{id}/profile` | 保存的加载参数、默认采样参数、闲置卸载时间。llama.cpp 的 `load.ctx_checkpoints` 控制每槽检查点个数，`load.cache_ram` 指定额外提示缓存上限（MiB，0 关闭），`load.mmproj` 可传投影文件路径或 `auto` |
 | POST | `/lmm/models/{id}/preview` | 返回启动命令、内存估计和预算，不启动。`est_memory_bytes` 为占用估算，`required_bytes` 为启动所需预算，`budget_bytes` 为本次预算，`pressure_limited` 表示系统内存压力是否降低了上限。`other_programs` 列出别的程序里的模型（`name`、`memory_bytes`），`other_programs_bytes` 是已经从 `budget_bytes` 里扣掉的部分。`kv_bytes` 为 KV 缓存估算（未知时为 null），`prompt_cache` 为已计入估算的提示缓存：`bytes`、`limit_mib`（-1 为不限）、`source`（`set` 用户、脚本或模型默认值给的，`engine` 引擎默认值，`auto` 默认值放不下、由管理器调小）和 `engine_default_mib`，引擎没有这种缓存时为 null。`projector_bytes` 为选中的视觉投影文件大小。`memory_warning` 在 Apple 芯片上预估占用超过系统当前可用值（加上为了不超过 `max_loaded_models` 会先停掉的模型腾出的内存）且引擎未设内存上限时返回 `memory_pressure_risk`，其余情况为 null。加载时这个检查在停掉旧模型之后进行 |
@@ -265,9 +265,9 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 加载时的内存处理：
 
-- `max_loaded_models` 默认是 1：加载新模型时，先卸载最久没用的模型，再加载
-- 允许多个模型时，内存预算放不下会返回 409，`error.type` 是 `not_enough_memory`，`error.details` 里有 `needed_bytes`、`in_use_bytes`、`budget_bytes` 和 `would_unload`（卸载哪些模型就放得下；为空表示卸载全部也放不下），以及 `other_programs`（已从 `budget_bytes` 里扣除的别的程序，没有时为空）
-- 带 `"make_room": true` 重试会先卸载 `would_unload` 里的模型；带 `"force": true` 会不管预算直接加载，实例带 `over_budget` 警告
+- `max_loaded_models` 默认是 1：加载新模型时，先卸载别的模型，再加载。顺序是加载失败的、最久没用的，最后才轮到钉住的（要先确认，见 `model_pinned`）
+- 允许多个模型时，内存预算放不下会返回 409，`error.type` 是 `not_enough_memory`，`error.details` 里有 `needed_bytes`、`in_use_bytes`、`budget_bytes` 和 `would_unload`（卸载哪些模型就放得下；为空表示卸载全部也放不下）、`reserved_bytes`（`in_use_bytes` 里正在调参或试启动的引擎占的部分；大于 0 表示等它结束或取消它就放得下），以及 `other_programs`（已从 `budget_bytes` 里扣除的别的程序，没有时为空）
+- 带 `"make_room": true` 重试会先卸载 `would_unload` 里的模型，其中有钉住的时返回 409 `model_pinned`，确认后再加 `replace_pinned: true`；带 `"force": true` 会不管预算直接加载，实例带 `over_budget` 警告
 - splash 这类按 `--max-memory` 运行的引擎，分到的上限少于它想要的一半时，也算放不下
 - 别的程序（Ollama、LM Studio、手动启动的 llama-server 等）里的模型会从预算里扣除，只算占 1 GiB 以上的进程，`config.toml` 里 `count_other_programs = false` 可以关掉。管理器只读取占用，不会让它们卸载。程序名和占用只出现在本机的 `/lmm` 接口和本机客户端的错误说明里，家庭设备只收到 `not_enough_memory` 和固定文字
 - 没人管的引擎（`stray_engine`）占的内存也算在已用里：它们映射的模型文件在系统看来是“可用”的缓存，不算进去就会以为放得下
@@ -289,7 +289,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 ### 测速和自动调参
 
-同一时间只运行一个测速或调参任务，再开一个返回 409 `tune_busy`，`error.details` 给出正在运行的 `job`、`kind`、`model_id`。请求体可以省略，所有字段都有默认值。
+同一时间只运行一个测速或调参任务，再开一个返回 409 `tune_busy`，`error.details` 给出正在运行的 `job`、`kind`、`model_id`。请求体可以省略，所有字段都有默认值；格式不对返回 400 `invalid_request`。任务不存在时，查询和取消返回 404 `unknown_job`。
 
 | 字段 | 说明 |
 | --- | --- |
@@ -300,13 +300,13 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 每组先发一个不计入结果的短请求预热，再用固定的提示词测速，取各次的中位数。提示词开头每次不同，避免命中引擎的提示缓存。一组参数要比目前最好的一组好 2% 以上，并且超过测量本身的波动，才会被选中。启动命令和已测过的完全相同的组合会跳过。调参只给建议，不改保存的参数；要采用时由客户端把最好那组的 `changed` 合并进 `PUT /lmm/models/{id}/profile` 的 `load`。起始参数没有固定上下文时，后面各组都用第一组自动得到的长度，保证可比。`context` 从现在的长度开始往上试，现在的长度加载不了才往下试。
 
-运行时 `GET /lmm/jobs/{id}` 的 `detail` 是当前状态：`phase`（`loading`、`warmup`、`measuring`、`stopping`）、`trial`（第几组，测速为 0）、`planned`（最多几组）、`run`（第几次）、`repeats`、`changed`（这一组改了什么）、`trials`（已测完的各组）、`best_index`。
+运行时 `GET /lmm/jobs/{id}` 的 `detail` 是当前状态：`phase`（`loading`、`warmup`、`measuring`、`stopping`）、`trial`（第几组，测速为 0）、`planned`（最多几组）、`run`（第几次）、`repeats`、`changed`（这一组改了什么）、`trials`（已测完的各组）、`best_index`，以及 `goal` 和 `engine`。
 
-调参的 `result` 和历史记录是同一个结构：
+调参的 `result` 和历史记录是同一个结构，另外带 `best_trial`（`trials` 里最好的那组）：
 
 | 字段 | 说明 |
 | --- | --- |
-| `id`、`kind`、`model_id`、`at`、`status`、`app_version` | 记录 ID、`bench` 或 `autotune`、测量时的模型 ID、结束时间（秒）、`done`、`cancelled` 或 `interrupted`（中途有客户端加载了这个模型，任务本身的状态仍是 `done`）、管理器版本 |
+| `id`、`kind`、`model_id`、`at`、`status`、`app_version` | 记录 ID、`bench` 或 `autotune`、测量时的模型 ID、结束时间（秒）、`done`、`cancelled` 或 `interrupted`（提前结束，任务本身的状态仍是 `done`；`interrupted_by` 是 `loaded`，中途有客户端加载了这个模型，或 `memory`，开始时有的内存被别的模型或程序占了）、管理器版本 |
 | `engine` | `id`、`name`、`version`（引擎没报告版本时为 null） |
 | `goal`、`base`、`best`、`best_index`、`gain` | 目标、起始参数、最好的一组参数、它在 `trials` 里的位置、按目标算比起始参数好多少（1.12 是好 12%） |
 | `complete` | 还有没试的值时为 false（到了 `max_trials`、被取消或被打断） |
@@ -314,7 +314,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 | `trials` | 每组的 `changed`、`values`、`draft_model`、`context`、`ok`、`error`、`est_memory_bytes`、`load_secs`、`gain` 和 `bench`。第一组是起始参数（`context` 除外） |
 | `params`、`bench` | 只有测速记录有：模型当时的加载参数和测量结果 |
 
-一次测量（`bench`，也是测速任务的 `result`）含中位数 `decode_tps`、`ttft_ms`、`total_ms`、`prefill_tps`、`prompt_tokens`、`completion_tokens`、`draft_acceptance`，各次的原始值 `runs`，波动 `decode_noise`、`ttft_noise`（占中位数的比例），以及引擎进程树的峰值内存 `peak_memory_bytes`（和监控的算法一致，每秒采样一次；Windows 另有 `peak_vram_bytes`）。取消测速时没有结果，也不留记录。
+一次测量（`bench`；测速任务的 `result` 是同样的内容，另外带 `record_id` 和 `engine`）含中位数 `decode_tps`、`ttft_ms`、`total_ms`、`prefill_tps`、`prompt_tokens`、`completion_tokens`、`draft_acceptance`，各次的原始值 `runs`，波动 `decode_noise`、`ttft_noise`（占中位数的比例），以及引擎进程树的峰值内存 `peak_memory_bytes`（和监控的算法一致，每秒采样一次；Windows 另有 `peak_vram_bytes`）。取消测速时没有结果，也不留记录。
 
 ### 事件流
 

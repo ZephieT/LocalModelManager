@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -120,6 +121,22 @@ impl Manager {
         );
     }
 
+    /// Cancels a running speed test or tuning when the app quits, and waits until its
+    /// engine has stopped and its results are saved.
+    pub(crate) async fn stop_measuring(&self, limit: Duration) {
+        for j in self.jobs.read().await.values().filter(|j| j.status == "running") {
+            if let Some(cancel) = &j.cancel {
+                cancel.set();
+            }
+        }
+        let ended = async {
+            while self.jobs.read().await.values().any(|j| j.status == "running" && j.cancel.is_some()) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let _ = tokio::time::timeout(limit, ended).await;
+    }
+
     /// Asks a running job to stop. It ends shortly after, once its engine has stopped.
     pub async fn cancel_job(&self, id: &str) -> std::result::Result<(), CancelError> {
         let jobs = self.jobs.read().await;
@@ -135,7 +152,6 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     async fn status(mgr: &Manager, id: &str) -> String {
         for _ in 0..100 {
@@ -167,9 +183,14 @@ mod tests {
         let last = mgr.events.recent().last().unwrap().clone();
         assert_eq!((last.code, last.data.as_ref().unwrap()["status"].as_str()), ("job_finished", Some("cancelled")));
 
+        // Quitting ends what is being measured, but doesn't wait for other jobs.
+        let last = mgr.start_measuring("bench", "big", wait).await.unwrap();
+
         // An engine test has no cancel flag.
         let test = mgr.new_job("engine-test", "").await;
         assert_eq!(mgr.cancel_job(&test).await, Err(CancelError::Unsupported));
+        mgr.unload_all().await;
+        assert_eq!(mgr.jobs.read().await[&last].status, "cancelled");
     }
 
     #[tokio::test]

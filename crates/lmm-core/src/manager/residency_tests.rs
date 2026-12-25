@@ -60,6 +60,9 @@ fn a_local_client_may_pass_the_default_but_not_the_models_limit() {
     assert_eq!(r.limit(None, 30), default(1800));
     assert_eq!(r.limit(Some(5), 30), model(300));
     assert_eq!(r.limit(Some(0), 30), None, "0 is never for this model");
+    r.set_keep(&Caller::Local, Keep::Secs(300));
+    assert_eq!(r.limit(Some(0), 30), None, "whatever a request asks");
+    r.0.lock().unwrap().keep = None;
 
     r.set_keep(&Caller::Local, Keep::Secs(3600));
     assert_eq!(r.limit(None, 0), request(3600));

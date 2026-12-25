@@ -66,10 +66,17 @@ function jobError(message) {
   if (/^unload .* first/.test(text)) return "调参前请先卸载模型。";
   if (/^model not available/.test(text)) return "模型没有加载，加载后再测速。";
   if (/was loaded by a client while tuning/.test(text)) return "刚开始调参就有客户端加载了这个模型，没有测成。请卸载后再试。";
-  if (/more than the memory budget/.test(text)) return "预计占用超过内存预算，没有加载。";
+  if (/more than the memory budget/.test(text)) return "已加载的模型和其他程序占用后，剩下的内存预算不够，没有加载。可以先卸载其他模型再试。";
+  if (/took the memory while tuning/.test(text)) return "刚开始调参，内存就被别的模型或程序占用了，没有测成。空出内存后再试。";
   const start = text.match(/^the starting parameters don't load: ([\s\S]*)/);
   if (start) return "现在的参数加载不了：" + jobError(start[1]);
-  return loadHint(text) || text;
+  const hint = loadHint(text);
+  if (hint) return hint;
+  if (/^engine exited/.test(text)) return "引擎启动后退出了，可以在引擎输出里找原因。";
+  if (/^benchmark request failed/.test(text)) return "测速请求出错了：" + text.replace(/^benchmark request failed /, "");
+  if (/returned no text/.test(text)) return "模型没有输出任何文字，测不出速度。";
+  if (/stopped unexpectedly/.test(text)) return "管理器内部出错，这次没有做完。请再试一次。";
+  return text;
 }
 
 async function startJob(path, body) {
@@ -240,7 +247,8 @@ function trialTable(r, baseName) {
 function tuneHeadline(r, now) {
   const best = r.trials[r.best_index];
   const only = r.trials.length === 1 && r.goal !== "context" ? `只测完了${now}的参数，还没有和别的比较。` : "只比较了测完的几组。";
-  const rest = { cancelled: "已取消，" + only, interrupted: "有客户端加载了这个模型，提前结束，" + only }[r.status]
+  const why = r.interrupted_by === "memory" ? "内存被别的模型或程序占用了" : "有客户端加载了这个模型";
+  const rest = { cancelled: "已取消，" + only, interrupted: `${why}，提前结束，${only}` }[r.status]
     || (r.complete ? "" : "到了最多尝试的组数，还有没试的值。");
   if (!best) return (r.status === "cancelled" ? "已取消，还没有测完任何一组。" : "没有一档能加载，请看下面的原因。");
   if (r.goal === "context") {
@@ -310,7 +318,7 @@ async function loadTuneHistory() {
     const when = new Date(r.at * 1000).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
     const engine = [r.engine?.name, r.engine?.version].filter(Boolean).join("\n");
     const gain = r.best_index > 0 && r.gain ? ` <span class="muted">${r.goal === "ttft" ? shorter(1 / r.gain) : faster(r.gain)}</span>` : "";
-    return `<tr><td>${when}</td><td>${esc(goal)}${r.status === "cancelled" ? "（已取消）" : ""}${gain}</td><td>${fmtTps(best?.decode_tps)}</td><td>${fmtMs(best?.ttft_ms)}</td>
+    return `<tr><td>${when}</td><td>${esc(goal)}${{ cancelled: "（已取消）", interrupted: "（提前结束）" }[r.status] || ""}${gain}</td><td>${fmtTps(best?.decode_tps)}</td><td>${fmtMs(best?.ttft_ms)}</td>
       <td>${gb(best?.peak_memory_bytes)}</td><td title="${esc(engine)}" class="tune-engine">${esc(r.engine?.version || r.engine?.name || "–")}</td>
       <td><button class="btn small" data-rec="${i}" aria-expanded="false">详情</button></td></tr>`;
   };

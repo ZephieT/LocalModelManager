@@ -9,7 +9,7 @@
 //! 3. A model a client's request loaded uses that limit, else the global default.
 //! 4. A request's `keep_alive` or `ttl` changes the limit of a model a client
 //!    loaded. A local client may go past the global default but not past the limit
-//!    set for the model. A shared device can only shorten, and only while it is
+//!    set for the model, and a model set to 0 stays. A shared device can only shorten, and only while it is
 //!    the only one that has used a model it loaded itself.
 
 use std::collections::BTreeSet;
@@ -163,10 +163,13 @@ impl Residency {
 
     fn limit(&self, model_minutes: Option<u64>, default_minutes: u64) -> Option<Limit> {
         let s = self.0.lock().unwrap();
-        // 0 keeps this model whatever the global default says.
+        // 0 keeps this model whatever the global default or a request says.
         let of_model = model_minutes.filter(|m| *m > 0).map(|m| Limit { secs: m.saturating_mul(60), source: "model" });
         if s.origin == Origin::User {
             return of_model;
+        }
+        if model_minutes == Some(0) {
+            return None;
         }
         let of_default =
             (default_minutes > 0 && model_minutes.is_none()).then(|| Limit { secs: default_minutes.saturating_mul(60), source: "default" });

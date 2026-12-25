@@ -69,7 +69,8 @@ function confirmReplacePinned(details) {
 // Rows for the system view's list. Values set elsewhere (config.toml, the API) are listed too.
 function residencySettings() {
   const now = status.residency || {};
-  const pick = (id, value, options) => `<select class="glass-input" id="${id}">${[...new Set([...options.map(([v]) => v), value])]
+  // The value as shown last, so a change made in another window can be told from the user's own.
+  const pick = (id, value, options) => `<select class="glass-input" id="${id}" data-saved="${value}">${[...new Set([...options.map(([v]) => v), value])]
     .sort((a, b) => a - b)
     .map((v) => `<option value="${v}" ${v === value ? "selected" : ""}>${esc(options.find(([x]) => x === v)?.[1] ?? (id === "idle-default" ? `${v} 分钟` : `${v} 秒`))}</option>`).join("")}</select>`;
   return `<dt>闲置自动卸载</dt><dd>${pick("idle-default", now.idle_unload_minutes ?? 0, [[0, "不自动卸载"], [5, "5 分钟"], [15, "15 分钟"], [30, "30 分钟"], [60, "1 小时"], [240, "4 小时"]])}
@@ -78,12 +79,26 @@ function residencySettings() {
       <div class="small muted">客户端要换模型，而当前模型还在回答时，最多等这么久，超时再让客户端重试。</div></dd>`;
 }
 
+const RESIDENCY_FIELDS = { "idle-default": "idle_unload_minutes", "switch-wait": "switch_wait_secs" };
+
+// Shows values changed in another window or through the API.
+function syncResidencySettings() {
+  for (const [id, key] of Object.entries(RESIDENCY_FIELDS)) {
+    const box = $(`#${id}`);
+    const value = String(status.residency?.[key] ?? 0);
+    if (!box || box.disabled || box === document.activeElement || box.dataset.saved === value) continue;
+    if (![...box.options].some((o) => o.value === value)) { renderSystem(); return; }
+    box.value = box.dataset.saved = value;
+  }
+}
+
 document.addEventListener("change", async (e) => {
-  const key = { "idle-default": "idle_unload_minutes", "switch-wait": "switch_wait_secs" }[e.target.id];
+  const key = RESIDENCY_FIELDS[e.target.id];
   if (!key) return;
   e.target.disabled = true;
   try {
     status = await api("/lmm/settings", { method: "PUT", body: { residency: { [key]: Number(e.target.value) } } });
+    e.target.dataset.saved = e.target.value;
     toast("已保存，马上生效");
   } catch (err) {
     toast(err.message, 6000);

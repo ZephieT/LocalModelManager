@@ -16,6 +16,7 @@ async function tick() {
 function syncOpenViews() {
   const box = $("#autoload");
   if (box && !box.disabled) box.checked = !!status.auto_load;
+  syncResidencySettings();
   if (!current || $("#drawer").classList.contains("hidden") || !detail || detail.id !== current) return;
   const m = models.find((x) => x.id === current);
   if (!m) return;

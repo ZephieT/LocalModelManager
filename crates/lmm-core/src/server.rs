@@ -3021,6 +3021,7 @@ mod tests {
                 in_use_bytes: 0,
                 budget_bytes: 1 << 33,
                 would_unload: vec![],
+                reserved_bytes: 0,
                 other_programs: vec![crate::other_programs::OtherProgram {
                     name: "Ollama".into(),
                     memory_bytes: 1 << 33,

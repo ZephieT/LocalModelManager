@@ -38,8 +38,12 @@ pub struct Record {
     pub model_id: String,
     /// When it ended (Unix seconds).
     pub at: u64,
-    /// "done", "cancelled" by the user, or "interrupted" because the model was loaded meanwhile.
+    /// "done", "cancelled" by the user, or "interrupted" (see `interrupted_by`).
     pub status: String,
+    /// "loaded": a client loaded the model meanwhile. "memory": another model or program
+    /// took the memory the tuning started with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted_by: Option<String>,
     pub engine: EngineInfo,
     pub app_version: String,
     /// Speed test: the parameters the model was loaded with, and the result.

@@ -41,6 +41,7 @@ const slug = (s) => String(s || "").toLowerCase().normalize("NFKD").replace(/[^a
 function engineErrorText(msg) {
   const m = String(msg || "");
   const rules = [
+    [/more than the memory budget/, "已加载的模型和其他程序占用后，剩下的内存预算不够，没有试启动。可以先卸载其他模型再试。"],
     [/was not found in PATH/, "没找到这个程序。填程序文件的完整路径试试。"],
     [/is not a program file/, "这个路径不是程序文件。"],
     [/runs .* models, .* is/, "这个引擎不支持所选模型的格式。"],

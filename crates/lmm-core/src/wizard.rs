@@ -269,6 +269,7 @@ pub async fn test_engine(
         };
         let start = mgr.config.read().await.backend_port_start.saturating_add(400);
         let port = process::free_port(start, &taken)?;
+        mgr.settle_memory().await;
         let (free, _) = mgr.unlisted_budget().await;
         let mem = engine::MemInfo { total_bytes: mgr.hardware.total_memory_bytes, free_budget_bytes: free, ..Default::default() };
         let spec = engine::build_launch(&eng, &entry, &LoadParams::default(), None, port, mem)?;
@@ -324,7 +325,7 @@ pub async fn test_engine(
     .await;
     r.log_tail = proc_.logs.tail(40);
     p("stopping the test process".into()).await;
-    proc_.stop(Duration::from_secs(5)).await;
+    mgr.stop_engine(&proc_, Duration::from_secs(5)).await;
     match outcome {
         Ok(()) => Ok(serde_json::to_value(r)?),
         // Keep the log with the error: it's what the user needs to fix the flags.
