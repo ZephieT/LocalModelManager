@@ -21,9 +21,12 @@ use crate::clients::{self, Action, Client, ClientModel};
 use crate::config::{LoadParams, ModelProfile};
 use crate::engine;
 use crate::events::{Draft, Replay};
-use crate::manager::{InstanceState, LoadOptions, Manager, ModelBusy, ModelUnavailable, NotEnoughMemory, RequestLease};
+use crate::manager::{InstanceState, LoadOptions, Manager, ModelBusy, ModelPinned, ModelUnavailable, NotEnoughMemory, RequestLease};
 use crate::tune;
 use crate::{config, monitor, sharing};
+
+mod embed;
+mod residency;
 
 type Shared = Arc<Manager>;
 
@@ -60,6 +63,14 @@ fn gateway(remote: bool) -> Router<Shared> {
         .route(
             "/api/generate",
             post(move |s: State<Shared>, b: Bytes| async move { ollama_error(ollama_chat(s, remote, b, true).await).await }),
+        )
+        .route(
+            "/api/embed",
+            post(move |s: State<Shared>, b: Bytes| async move { ollama_error(embed::ollama_embed(s, remote, b, false).await).await }),
+        )
+        .route(
+            "/api/embeddings",
+            post(move |s: State<Shared>, b: Bytes| async move { ollama_error(embed::ollama_embed(s, remote, b, true).await).await }),
         )
         .layer(DefaultBodyLimit::max(GATEWAY_BODY_LIMIT))
 }
@@ -124,6 +135,7 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/models/{id}/load", post(model_load))
         .route("/lmm/models/{id}/test", post(test_chat))
         .route("/lmm/models/{id}/unload", post(model_unload))
+        .route("/lmm/models/{id}/pin", put(residency::pin_put))
         .route("/lmm/models/{id}/logs", get(model_logs))
         .route("/lmm/models/{id}/monitor", get(model_monitor))
         .route("/lmm/models/{id}/profile", get(profile_get).put(profile_put))
@@ -159,6 +171,7 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("core.js", include_str!("../../../ui/js/core.js")),
     ("events.js", include_str!("../../../ui/js/events.js")),
     ("models.js", include_str!("../../../ui/js/models.js")),
+    ("residency.js", include_str!("../../../ui/js/residency.js")),
     ("folders.js", include_str!("../../../ui/js/folders.js")),
     ("drawer.js", include_str!("../../../ui/js/drawer.js")),
     ("monitor.js", include_str!("../../../ui/js/monitor.js")),
@@ -478,8 +491,10 @@ fn request_error(e: anyhow::Error, remote: bool) -> Response {
         return err(StatusCode::BAD_REQUEST, InvalidReasoning.to_string());
     }
     if e.is::<ModelBusy>() {
-        return (StatusCode::CONFLICT, Json(json!({"error":{"type":"model_busy","message":"model is serving another request"}})))
-            .into_response();
+        return residency::busy();
+    }
+    if let Some(pinned) = e.downcast_ref::<ModelPinned>() {
+        return residency::pinned(pinned, remote);
     }
     if e.is::<ModelUnavailable>() {
         return err(StatusCode::NOT_FOUND, "model not available");
@@ -802,6 +817,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
             fields.remove("context_management");
         }
     }
+    let keep = residency::KeepFields::take(&mut v);
     if remote && !inference_fields(&v, chat) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
     }
@@ -828,6 +844,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
         Ok(i) => i,
         Err(e) => return request_error(e, remote),
     };
+    keep.apply(&mgr, &inst, remote, &mut v);
     if anthropic && !inst.api.iter().any(|a| a == "anthropic") {
         return err(StatusCode::BAD_REQUEST, format!("{} runs on {}, which has no Anthropic Messages API", inst.model_id, inst.engine_id));
     }
@@ -1039,7 +1056,11 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
 // ---------------------------------------------------------------- Ollama style
 
 fn rfc3339_now() -> String {
-    let secs = crate::manager::now() as i64;
+    rfc3339(crate::manager::now())
+}
+
+fn rfc3339(secs: u64) -> String {
+    let secs = secs as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     // Civil-from-days (Howard Hinnant).
@@ -1088,7 +1109,8 @@ async fn ollama_tags(State(mgr): State<Shared>, remote: bool) -> Response {
 async fn ollama_ps(State(mgr): State<Shared>, remote: bool) -> Response {
     let visible = if remote { Some(sharing::visible(&mgr).await) } else { None };
     let mut models = Vec::new();
-    for i in mgr.instances.read().await.values() {
+    let instances: Vec<_> = mgr.instances.read().await.values().cloned().collect();
+    for i in instances {
         if visible.as_ref().is_some_and(|list| !list.iter().any(|(id, _, _)| *id == i.model_id)) {
             continue;
         }
@@ -1097,6 +1119,7 @@ async fn ollama_ps(State(mgr): State<Shared>, remote: bool) -> Response {
             if !remote {
                 model["size"] = json!(i.est_memory_bytes);
                 model["size_vram"] = json!(i.est_memory_bytes);
+                model["expires_at"] = json!(residency::expires_at(&mgr, &i).await);
             }
             models.push(model);
         }
@@ -1110,12 +1133,17 @@ async fn ollama_error(resp: Response) -> Response {
     if status.is_success() {
         return resp;
     }
+    let retry = resp.headers().get(header::RETRY_AFTER).cloned();
     let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap_or_default();
     let message = serde_json::from_slice::<Value>(&body)
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
         .unwrap_or_else(|| status.canonical_reason().unwrap_or("request failed").to_lowercase());
-    (status, Json(json!({ "error": message }))).into_response()
+    let mut resp = (status, Json(json!({ "error": message }))).into_response();
+    if let Some(retry) = retry {
+        resp.headers_mut().insert(header::RETRY_AFTER, retry);
+    }
+    resp
 }
 
 async fn ollama_show(State(mgr): State<Shared>, remote: bool, body: Bytes) -> Response {
@@ -1275,8 +1303,12 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     };
     let model = v["model"].as_str().unwrap_or_default().to_string();
     let think = v.as_object_mut().and_then(|o| o.remove("think"));
+    let keep = residency::KeepFields::take(&mut v);
     if remote && !inference_fields(&v, false) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
+    }
+    if residency::without_prompt(&v, generate) {
+        return residency::load_or_unload(&mgr, remote, &model, keep, generate).await;
     }
     let mut oa = ollama_to_openai(&v, generate);
     match think {
@@ -1289,6 +1321,7 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
         Ok(i) => i,
         Err(e) => return request_error(e, remote),
     };
+    keep.apply(&mgr, &inst, remote, &mut Value::Null);
     if let Some(obj) = oa.as_object_mut() {
         mgr.profile(&inst.model_id).await.sampling.apply(obj);
     }
@@ -1777,6 +1810,7 @@ async fn status(State(mgr): State<Shared>) -> Response {
         },
         "max_loaded_models": cfg.max_loaded_models,
         "auto_load": cfg.auto_load,
+        "residency": cfg.residency,
         "warnings": mgr.system_warnings().await,
         "engines": *mgr.engine_status.read().await,
         "discovered": *mgr.discovered.read().await,
@@ -2288,6 +2322,10 @@ async fn model_rows(mgr: &Shared) -> Vec<Value> {
         let mut row = serde_json::to_value(e).unwrap_or(Value::Null);
         row["instance"] = serde_json::to_value(inst).unwrap_or(Value::Null);
         row["aliases"] = json!(mgr.aliases_of(&e.id));
+        row["pinned"] = json!(mgr.is_pinned(&e.id).await);
+        if let Some(i) = instances.get(&e.id) {
+            row["residency"] = json!(mgr.residency_view(i).await);
+        }
         rows.push(row);
     }
     for (id, i) in &instances {
@@ -2361,7 +2399,7 @@ async fn model_load(State(mgr): State<Shared>, Path(id): Path<String>, body: Opt
             v["unloaded"] = json!(o.unloaded);
             Json(v).into_response()
         }
-        Err(e) if e.is::<ModelBusy>() => request_error(e, false),
+        Err(e) if e.is::<ModelBusy>() || e.is::<ModelPinned>() => request_error(e, false),
         Err(e) => match e.downcast_ref::<NotEnoughMemory>() {
             Some(n) => {
                 (StatusCode::CONFLICT, Json(json!({"error": {"message": n.to_string(), "type": "not_enough_memory", "details": n}})))
@@ -2376,6 +2414,7 @@ async fn model_load(State(mgr): State<Shared>, Path(id): Path<String>, body: Opt
 struct SettingsBody {
     max_loaded_models: Option<usize>,
     auto_load: Option<bool>,
+    residency: Option<residency::Patch>,
     ui: Option<UiPatch>,
 }
 
@@ -2399,6 +2438,11 @@ async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) ->
     if b.auto_load.is_some() {
         s.auto_load = b.auto_load;
     }
+    if let Some(patch) = &b.residency {
+        if let Err(message) = patch.apply(&mut s) {
+            return err(StatusCode::BAD_REQUEST, message);
+        }
+    }
     if let Some(ui) = b.ui {
         if let Some(theme) = ui.theme {
             if !matches!(theme.as_str(), "system" | "light" | "dark") {
@@ -2414,9 +2458,12 @@ async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) ->
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     s.apply(&mut *mgr.config.write().await);
+    if b.residency.is_some() {
+        mgr.restart_idle(None).await;
+    }
     mgr.clients_changed.notify_one();
     let cfg = mgr.config.read().await;
-    let data = json!({"auto_load": cfg.auto_load, "max_loaded_models": cfg.max_loaded_models});
+    let data = json!({"auto_load": cfg.auto_load, "max_loaded_models": cfg.max_loaded_models, "residency": cfg.residency});
     drop(cfg);
     mgr.events.emit(Draft::new("settings_changed", "app settings changed").data(data));
     status(State(mgr.clone())).await

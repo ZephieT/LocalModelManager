@@ -1,0 +1,39 @@
+{
+  "client": "Open WebUI 0.13",
+  "source": "reconstructed from Open WebUI's Ollama embedding call for its knowledge base: /api/embed with a batch of texts",
+  "request": {
+    "method": "POST",
+    "path": "/api/embed",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "{model}",
+      "input": [
+        "first text",
+        "second"
+      ],
+      "truncate": true
+    }
+  },
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "json": {
+      "/embeddings/0/0": 10,
+      "/embeddings/1/1": 1,
+      "/prompt_eval_count": 4
+    },
+    "engine": {
+      "path": "/v1/embeddings",
+      "json": {
+        "/input/1": "second",
+        "/encoding_format": "float"
+      },
+      "absent": [
+        "/truncate",
+        "/keep_alive"
+      ]
+    }
+  }
+}

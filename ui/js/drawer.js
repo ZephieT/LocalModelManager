@@ -314,7 +314,7 @@ function renderParams() {
     <form id="sform" class="form">
       ${[["temperature", "温度"], ["top_p", "top_p"], ["top_k", "top_k"], ["min_p", "min_p"], ["repeat_penalty", "重复惩罚"], ["max_tokens", "最大输出 token"]]
         .map(([k, l]) => `<label>${l}</label><input class="glass-input" type="number" step="any" name="${k}" value="${esc(s[k] ?? "")}" placeholder="不设置">`).join("")}
-      <label>闲置自动卸载（分钟）</label><input class="glass-input" type="number" name="idle" value="${esc(d.profile?.idle_unload_minutes ?? "")}" placeholder="不卸载">
+      <label>闲置自动卸载（分钟）</label><input class="glass-input" type="number" name="idle" value="${esc(d.profile?.idle_unload_minutes ?? "")}" placeholder="${status?.residency?.idle_unload_minutes ? `按全局设置，${status.residency.idle_unload_minutes} 分钟` : "不卸载"}">
     </form>
     <details class="command"><summary>启动命令</summary><pre class="code" id="cmd">…</pre></details>
     <div id="est"></div>

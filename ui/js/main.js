@@ -28,7 +28,7 @@ function syncOpenViews() {
 // Events that change the status or the model list. Several in a row cause one refresh.
 const REFRESH_ON = new Set([
   "model_loading", "model_ready", "model_failed", "model_unloading", "model_unloaded", "models_changed",
-  "settings_changed", "profile_changed", "strays_changed", "resync", "stream_open",
+  "settings_changed", "profile_changed", "strays_changed", "model_pinned", "model_unpinned", "resync", "stream_open",
 ]);
 let refreshTimer = null;
 let missedWhileHidden = false;

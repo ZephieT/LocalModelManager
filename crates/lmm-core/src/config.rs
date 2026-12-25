@@ -1,7 +1,7 @@
 //! Persistent settings: `config.toml` (user-editable) and `profiles.json`
 //! (per-model load and sampling parameters, written by the app).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -62,6 +62,8 @@ pub struct AppConfig {
     /// How many models this app keeps loaded at once. 1 (the default) unloads the
     /// current model when another one is loaded; 0 means no limit.
     pub max_loaded_models: usize,
+    /// When models that clients loaded are unloaded again, and how long a switch waits.
+    pub residency: ResidencyConfig,
     /// Models that are not files on disk, e.g. a Hugging Face reference that splash downloads itself.
     pub custom_models: Vec<CustomModel>,
 }
@@ -87,8 +89,30 @@ impl Default for AppConfig {
             stream_idle_timeout_secs: 600,
             memory_budget_fraction: 0.85,
             max_loaded_models: 1,
+            residency: ResidencyConfig::default(),
             custom_models: Vec::new(),
         }
+    }
+}
+
+/// `[residency]`: how long models stay loaded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResidencyConfig {
+    /// Unload a model that a client's request loaded after this many idle minutes.
+    /// 0 (the default) never does. Models loaded by hand and pinned models stay.
+    pub idle_unload_minutes: u64,
+    /// How many seconds a request for another model waits for the loaded one to finish
+    /// answering before it gets 409. 0 refuses at once.
+    pub switch_wait_secs: u64,
+    /// Models that stay loaded, set in the app.
+    #[serde(skip)]
+    pub pinned: BTreeSet<String>,
+}
+
+impl Default for ResidencyConfig {
+    fn default() -> Self {
+        Self { idle_unload_minutes: 0, switch_wait_secs: 10, pinned: BTreeSet::new() }
     }
 }
 
@@ -197,7 +221,8 @@ impl SamplingDefaults {
 pub struct ModelProfile {
     pub load: LoadParams,
     pub sampling: SamplingDefaults,
-    /// Unload after this many idle minutes (None = never).
+    /// Unload after this many idle minutes, also when loaded by hand
+    /// (None = the global default for models a client loaded, else never).
     pub idle_unload_minutes: Option<u64>,
     /// Fields a newer version wrote, kept when this one saves.
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
@@ -267,6 +292,27 @@ impl UiPrefs {
     }
 }
 
+/// The app's changes to `[residency]`, kept in settings.json.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ResidencySettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_unload_minutes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_wait_secs: Option<u64>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub pinned: BTreeSet<String>,
+    /// Fields a newer version wrote, kept when this one saves.
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl ResidencySettings {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Settings changed from the app. Kept in `settings.json` so config.toml and its
 /// comments stay as the user wrote them; these win over config.toml.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -282,6 +328,8 @@ pub struct AppSettings {
     #[serde(skip_serializing_if = "FolderSettings::is_empty")]
     pub folders: FolderSettings,
     pub max_loaded_models: Option<usize>,
+    #[serde(skip_serializing_if = "ResidencySettings::is_empty")]
+    pub residency: ResidencySettings,
     /// List every model to clients and load one when a client asks for it.
     pub auto_load: Option<bool>,
     /// Program paths for engines, set in the add-engine wizard (win over config.toml).
@@ -310,6 +358,13 @@ impl AppSettings {
         if let Some(n) = self.max_loaded_models {
             cfg.max_loaded_models = n;
         }
+        if let Some(n) = self.residency.idle_unload_minutes {
+            cfg.residency.idle_unload_minutes = n;
+        }
+        if let Some(n) = self.residency.switch_wait_secs {
+            cfg.residency.switch_wait_secs = n;
+        }
+        cfg.residency.pinned.clone_from(&self.residency.pinned);
         // On unless switched off in the app. config.toml's old default (false) was written
         // out automatically, so it can't tell us what the user wants.
         cfg.auto_load = self.auto_load.unwrap_or(true);

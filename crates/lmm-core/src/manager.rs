@@ -21,6 +21,10 @@ use crate::process::{self, LogBuffer, ProcHandle};
 use crate::remote::Catalog;
 use crate::sharing::{SharedModel, Sharing};
 
+pub(crate) mod residency;
+
+pub use residency::ModelPinned;
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "state", content = "detail", rename_all = "lowercase")]
 pub enum InstanceState {
@@ -42,6 +46,8 @@ pub struct Instance {
     pub(crate) client_model: Option<ClientModel>,
     pub(crate) shared_model: Option<SharedModel>,
     remote_load: bool,
+    /// Who loaded it and how long it may stay idle.
+    pub(crate) residency: residency::Residency,
     in_use: AtomicU64,
     pub state: RwLock<InstanceState>,
     pub upstream_model: RwLock<String>,
@@ -99,6 +105,8 @@ pub struct LoadOptions {
     pub force: bool,
     /// Unload other models (least recently used first) until this one fits.
     pub make_room: bool,
+    /// Also unload pinned models when they are in the way (the user confirmed it).
+    pub replace_pinned: bool,
 }
 
 pub struct LoadOutcome {
@@ -533,6 +541,7 @@ impl Manager {
                         in_use: AtomicU64::new(0),
                         shared_model: None,
                         remote_load: false,
+                        residency: Default::default(),
                         state: RwLock::new(InstanceState::Ready),
                         upstream_model: RwLock::new(m.clone()),
                         proc_: None,
@@ -567,6 +576,7 @@ impl Manager {
         published.extend(crate::clients::load_thresholds(self).unwrap_or_default().into_keys());
         if let Ok(settings) = config::load_settings(&self.config_dir) {
             published.extend(settings.launch_scripts.into_keys());
+            published.extend(settings.residency.pinned);
         }
         let syncing = ["opencode-sync.json", "open-webui-sync.json"].iter().any(|f| self.config_dir.join(f).exists());
         let before = self.catalog.read().await.clone();
@@ -641,6 +651,7 @@ impl Manager {
         *all = next;
         drop(all);
         self.clients_changed.notify_one();
+        self.restart_idle(Some(id)).await;
         self.events.emit(Draft::new("profile_changed", format!("saved settings of {id}")).model(id));
         Ok(())
     }
@@ -964,8 +975,9 @@ impl Manager {
         Ok((spec, est, eng.manifest.api.clone()))
     }
 
-    /// Other models this app started, least recently used first.
+    /// Other models this app started, least recently used first and pinned ones last.
     async fn others_by_lru(&self, id: &str) -> Vec<(String, u64)> {
+        let pinned = self.config.read().await.residency.pinned.clone();
         let mut v: Vec<(String, u64, u64)> = self
             .instances
             .read()
@@ -974,8 +986,16 @@ impl Manager {
             .filter(|i| i.managed && i.model_id != id)
             .map(|i| (i.model_id.clone(), i.last_used.load(Ordering::Relaxed), i.held_memory()))
             .collect();
-        v.sort_by_key(|(_, used, _)| *used);
+        v.sort_by_key(|(m, used, _)| (self.pinned_in(&pinned, m), *used));
         v.into_iter().map(|(m, _, e)| (m, e)).collect()
+    }
+
+    /// Models that loading `id` would unload to stay within `max_loaded_models`.
+    async fn switch_victims(&self, id: &str) -> Vec<String> {
+        let max = self.config.read().await.max_loaded_models;
+        let others = self.others_by_lru(id).await;
+        let excess = if max == 0 { 0 } else { (others.len() + 1).saturating_sub(max) };
+        others.into_iter().take(excess).map(|(m, _)| m).collect()
     }
 
     /// Memory given back by the least recently used models that loading `id`
@@ -992,7 +1012,9 @@ impl Manager {
     /// With `max_loaded_models` reached, the least recently used models are unloaded first.
     pub async fn load(self: &Arc<Self>, id: &str, overrides: Option<LoadParams>, opts: LoadOptions) -> Result<LoadOutcome> {
         let _g = self.load_lock.lock().await;
-        self.load_locked(id, overrides, opts, None).await
+        let outcome = self.load_locked(id, overrides, opts, None).await?;
+        self.loaded_by_user(&outcome.instance);
+        Ok(outcome)
     }
 
     async fn load_locked(
@@ -1033,6 +1055,7 @@ impl Manager {
         // Unloaded because of max_loaded_models; the rest of `unloaded` makes room in memory.
         let replaced = victims.len();
         unloaded.extend(victims.iter().map(|(id, _)| id.clone()));
+        self.check_pinned(&unloaded, opts.replace_pinned).await?;
         self.check_idle(&unloaded).await?;
 
         let taken: Vec<u16> = self.instances.read().await.values().filter_map(|i| i.port).collect();
@@ -1058,6 +1081,7 @@ impl Manager {
             let fits_after = n <= budget && (used - freed).saturating_add(n) <= budget;
             if opts.make_room && fits_after {
                 unloaded.extend(would);
+                self.check_pinned(&unloaded, opts.replace_pinned).await?;
                 self.check_idle(&unloaded).await?;
                 used -= freed;
                 (spec, est, api) = self.plan_with_budget(id, &params, port, budget.saturating_sub(used)).await?;
@@ -1146,6 +1170,7 @@ impl Manager {
             in_use: AtomicU64::new(0),
             shared_model: spec.shared_model.clone(),
             remote_load: remote,
+            residency: Default::default(),
             state: RwLock::new(InstanceState::Loading),
             upstream_model: RwLock::new(id.to_string()),
             logs: proc_.logs.clone(),
@@ -1191,6 +1216,8 @@ impl Manager {
                     if let Some(name) = process::upstream_model_name(&me.http, &watch.base_url).await {
                         *watch.upstream_model.write().await = name;
                     }
+                    // The idle time starts now, not when the load began.
+                    watch.residency.restart();
                     *watch.state.write().await = InstanceState::Ready;
                     if !remote {
                         me.clients_changed.notify_one();
@@ -1293,14 +1320,19 @@ impl Manager {
     }
 
     /// Unload with load_lock held and the entire victim set checked. `reason` goes
-    /// into the `model_unloaded` event: user, replaced, make_room or idle.
+    /// into the `model_unloaded` event: user, replaced, make_room, idle, keep_alive or client_request.
     async fn unload_locked(&self, id: &str, notify: bool, reason: &'static str) -> Result<()> {
+        self.unload_locked_with(id, notify, reason, None).await
+    }
+
+    async fn unload_locked_with(&self, id: &str, notify: bool, reason: &'static str, data: Option<serde_json::Value>) -> Result<()> {
         let inst = self.instances.read().await.get(id).cloned().ok_or_else(|| anyhow!("{id} is not loaded"))?;
         if !inst.managed {
             bail!("{id} runs in another program; stop it there");
         }
         *inst.state.write().await = InstanceState::Stopping;
-        self.events.emit(Draft::new("model_unloading", format!("{id} is stopping")).model(id).reason(reason));
+        self.events
+            .emit(Draft { data: data.clone(), ..Draft::new("model_unloading", format!("{id} is stopping")).model(id).reason(reason) });
         if let Some(p) = &inst.proc_ {
             p.stop(Duration::from_secs(15)).await;
         }
@@ -1309,7 +1341,7 @@ impl Manager {
         if notify {
             self.clients_changed.notify_one();
         }
-        self.events.emit(Draft::new("model_unloaded", unload_message(id, reason)).model(id).reason(reason));
+        self.events.emit(Draft { data, ..Draft::new("model_unloaded", unload_message(id, reason)).model(id).reason(reason) });
         Ok(())
     }
 
@@ -1449,23 +1481,6 @@ impl Manager {
         Ok(())
     }
 
-    /// Unloads models whose profile sets an idle limit. Runs every 30 seconds.
-    pub async fn idle_sweeper(self: Arc<Self>) {
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let _guard = self.load_lock.lock().await;
-            let list: Vec<Arc<Instance>> = self.instances.read().await.values().cloned().collect();
-            for i in list.into_iter().filter(|i| i.managed && i.in_use.load(Ordering::Acquire) == 0) {
-                let Some(mins) = self.profile(&i.model_id).await.idle_unload_minutes else { continue };
-                let idle = now().saturating_sub(i.last_used.load(Ordering::Relaxed));
-                if *i.state.read().await == InstanceState::Ready && idle > mins.saturating_mul(60) {
-                    tracing::info!("unloading {} after {} idle minutes", i.model_id, mins);
-                    let _ = self.unload_locked(&i.model_id, !i.remote_load, "idle").await;
-                }
-            }
-        }
-    }
-
     pub async fn new_job(&self, kind: &str, model_id: &str) -> String {
         let id = format!("job{}", self.job_seq.fetch_add(1, Ordering::Relaxed));
         self.jobs.write().await.insert(
@@ -1552,6 +1567,7 @@ impl Manager {
         let lease = {
             let _guard = self.load_lock.lock().await;
             let loaded = self.load_locked(id, None, LoadOptions::default(), None).await?;
+            self.used_by(&loaded.instance, &residency::Caller::Local);
             RequestLease::acquire(loaded.instance)
         };
         let timeout = Duration::from_secs(self.config.read().await.load_timeout_secs);
@@ -1616,11 +1632,23 @@ impl Manager {
     ) -> Result<RequestLease> {
         let model = self.resolve_id(model).await;
         let model = model.as_str();
-        let lease = {
-            let _guard = self.load_lock.lock().await;
+        let caller = if remote { residency::Caller::Remote(crate::sharing::caller()?) } else { residency::Caller::Local };
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_secs(self.config.read().await.residency.switch_wait_secs);
+        let mut check = Some(check);
+        let mut checked = None;
+        // Once, or again while the model to replace is still answering, up to `switch_wait_secs`.
+        let lease = loop {
+            let guard = self.load_lock.lock().await;
             let shared = if remote {
                 let (approved, info) = crate::sharing::approved(self, model).await.ok_or(ModelUnavailable)?;
-                check(&info)?;
+                match check.take() {
+                    Some(check) => check(&info)?,
+                    // The options were checked against another plan; let the client ask again.
+                    None if checked.as_ref() != Some(&info) => return Err(ModelBusy.into()),
+                    None => {}
+                }
+                checked = Some(info);
                 Some(approved)
             } else {
                 None
@@ -1642,10 +1670,22 @@ impl Manager {
                     if (!remote && !self.config.read().await.auto_load) || self.entry(model).await.is_none() {
                         return Err(ModelUnavailable.into());
                     }
-                    self.load_locked(model, None, LoadOptions::default(), shared.as_ref()).await?.instance
+                    match self.load_locked(model, None, LoadOptions::default(), shared.as_ref()).await {
+                        Ok(loaded) => loaded.instance,
+                        Err(e) if e.is::<ModelBusy>() && std::time::Instant::now() < deadline => {
+                            drop(guard);
+                            self.wait_for_switch(model, deadline).await;
+                            continue;
+                        }
+                        Err(e) => {
+                            self.report_refused_switch(model, &caller, &e, start.elapsed());
+                            return Err(e);
+                        }
+                    }
                 }
             };
-            RequestLease::acquire(inst)
+            self.used_by(&inst, &caller);
+            break RequestLease::acquire(inst);
         };
         let timeout = Duration::from_secs(self.config.read().await.load_timeout_secs);
         self.wait_ready(&lease, timeout).await?;
@@ -1677,6 +1717,8 @@ fn unload_message(id: &str, reason: &str) -> String {
         "replaced" => format!("{id} was unloaded to make way for another model (max_loaded_models)"),
         "make_room" => format!("{id} was unloaded to free memory for another model"),
         "idle" => format!("{id} was unloaded after its idle limit"),
+        "keep_alive" => format!("{id} was unloaded when the time a client asked for ran out"),
+        "client_request" => format!("{id} was unloaded because a client asked for it"),
         "quit" => format!("{id} was unloaded because the app is quitting"),
         "cleared" => format!("{id}'s failed instance was cleared before loading it again"),
         _ => format!("{id} was unloaded"),
@@ -1689,7 +1731,7 @@ mod tests {
 
     const GIB_BYTES: u64 = 1 << 30;
 
-    fn test_manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
+    pub(super) fn test_manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
         let llama = engine::BUILTIN.iter().find(|(n, _)| *n == "llamacpp.toml").unwrap().1;
         let eng = InstalledEngine {
             manifest: toml::from_str(llama).unwrap(),
@@ -1753,7 +1795,7 @@ mod tests {
         })
     }
 
-    fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
+    pub(super) fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
         let inst = Instance {
             model_id: id.into(),
             engine_id: "llamacpp".into(),
@@ -1766,6 +1808,7 @@ mod tests {
             in_use: AtomicU64::new(0),
             shared_model: None,
             remote_load: false,
+            residency: Default::default(),
             state: RwLock::new(InstanceState::Ready),
             upstream_model: RwLock::new(id.into()),
             proc_: None,

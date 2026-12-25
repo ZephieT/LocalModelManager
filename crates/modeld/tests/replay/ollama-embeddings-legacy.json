@@ -1,0 +1,33 @@
+{
+  "client": "Ollama clients that use the older endpoint",
+  "source": "reconstructed from Ollama's API docs: /api/embeddings with one prompt",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "{model}",
+      "prompt": "hello",
+      "keep_alive": "5m"
+    }
+  },
+  "expect": {
+    "status": 200,
+    "content_type": "application/json",
+    "json": {
+      "/embedding/0": 5
+    },
+    "engine": {
+      "path": "/v1/embeddings",
+      "json": {
+        "/input": "hello"
+      },
+      "absent": [
+        "/prompt",
+        "/keep_alive"
+      ]
+    }
+  }
+}
