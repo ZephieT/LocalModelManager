@@ -269,7 +269,7 @@ pub async fn test_engine(
         let start = mgr.config.read().await.backend_port_start.saturating_add(400);
         let port = process::free_port(start, &taken)?;
         let (free, _) = mgr.unlisted_budget().await;
-        let mem = engine::MemInfo { total_bytes: mgr.hardware.total_memory_bytes, free_budget_bytes: free };
+        let mem = engine::MemInfo { total_bytes: mgr.hardware.total_memory_bytes, free_budget_bytes: free, ..Default::default() };
         let spec = engine::build_launch(&eng, &entry, &LoadParams::default(), None, port, mem)?;
         r.command_line = Some(spec.command_line());
         let required = spec.required_bytes();

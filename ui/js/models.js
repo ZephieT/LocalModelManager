@@ -59,6 +59,7 @@ async function refreshStatus() {
     lines.push("模型占用 0 GiB");
   }
   lines.push(`模型内存预算 ${gb(m.budget_bytes)}`);
+  if (m.other_programs?.length) lines.push(`其他程序的模型：${programsText(m.other_programs)}${m.other_programs_counted ? "，加载时会从预算里扣除" : ""}`);
   $(".mem").title = lines.join("\n");
   const available = $("#system-available");
   if (available) available.textContent = gb(m.available_bytes);
@@ -266,7 +267,7 @@ async function loadModel(id, params, opts = {}) {
       throw err;
     }
     const d = err.details;
-    const head = `内存不够：${id} 需要约 ${gb(d.needed_bytes)}，现在已用 ${gb(d.in_use_bytes)}，上限 ${gb(d.budget_bytes)}。`;
+    const head = `内存不够：${id} 需要约 ${gb(d.needed_bytes)}，现在已用 ${gb(d.in_use_bytes)}，上限 ${gb(d.budget_bytes)}。${d.other_programs?.length ? `\n\n${programsText(d.other_programs)}，已从上限里扣除。在那边卸载模型后再加载，就能用上这部分内存。` : ""}`;
     const force = { label: "仍然加载", value: "force", danger: true };
     const choice = d.would_unload.length
       ? await ask(`${head}\n\n可以先卸载 ${d.would_unload.join("、")} 再加载。仍然加载可能会用到交换空间，速度很慢。`,
