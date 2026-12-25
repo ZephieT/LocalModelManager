@@ -10,9 +10,19 @@ use serde::{Deserialize, Serialize};
 /// Default port of the OpenAI-compatible gateway and the management API.
 pub const DEFAULT_GATEWAY_PORT: u16 = 11500;
 
+/// Format version of config.toml and the files the app writes, separate from the
+/// API version. Files without one are from 1.1.x or earlier (version 1). Every
+/// version reads the others' files: unknown fields are ignored when reading and
+/// kept when the app saves settings.json or profiles.json, so going back to an
+/// older version and forward again loses nothing. A new version only adds fields.
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Written into a newly created config.toml. The app never rewrites an existing one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     /// Legacy setting retained to show the migration notice. Management always uses loopback.
     pub bind: String,
     pub gateway_port: u16,
@@ -28,6 +38,9 @@ pub struct AppConfig {
     pub model_dirs: Vec<PathBuf>,
     #[serde(skip)]
     pub folders: FolderSettings,
+    /// Interface preferences, kept in settings.json.
+    #[serde(skip)]
+    pub ui: UiPrefs,
     /// Explicit executable path per engine id, e.g. `llamacpp = "/opt/llama/bin/llama-server"`.
     pub engine_paths: BTreeMap<String, PathBuf>,
     /// OpenAI-compatible servers you run yourself (Ollama, LM Studio, vLLM, another machine).
@@ -56,6 +69,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            schema_version: Some(CONFIG_SCHEMA_VERSION),
             bind: "127.0.0.1".into(),
             gateway_port: DEFAULT_GATEWAY_PORT,
             api_key: None,
@@ -64,6 +78,7 @@ impl Default for AppConfig {
             auto_load: true,
             model_dirs: Vec::new(),
             folders: FolderSettings::default(),
+            ui: UiPrefs::default(),
             engine_paths: BTreeMap::new(),
             remote_servers: Vec::new(),
             cors_origins: Vec::new(),
@@ -184,6 +199,9 @@ pub struct ModelProfile {
     pub sampling: SamplingDefaults,
     /// Unload after this many idle minutes (None = never).
     pub idle_unload_minutes: Option<u64>,
+    /// Fields a newer version wrote, kept when this one saves.
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 pub type Profiles = BTreeMap<String, ModelProfile>;
@@ -227,11 +245,35 @@ impl FolderSettings {
     }
 }
 
+/// Interface preferences. They used to live in the page's localStorage, which the
+/// app's install identity owns; here they survive a reinstall or a new bundle id.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UiPrefs {
+    /// "system", "light" or "dark".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    /// The notice about the 0.3 LAN change was shown.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lan_migrated: bool,
+}
+
+impl UiPrefs {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Settings changed from the app. Kept in `settings.json` so config.toml and its
 /// comments stay as the user wrote them; these win over config.toml.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    /// See `CONFIG_SCHEMA_VERSION`. Set when the app saves the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    #[serde(skip_serializing_if = "UiPrefs::is_empty")]
+    pub ui: UiPrefs,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_webui_db: Option<PathBuf>,
     #[serde(skip_serializing_if = "FolderSettings::is_empty")]
@@ -249,6 +291,9 @@ pub struct AppSettings {
     /// hasn't saved are read from it at every load, in place of automatic values.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub launch_scripts: BTreeMap<String, PathBuf>,
+    /// Fields a newer version wrote, kept when this one saves.
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl AppSettings {
@@ -258,6 +303,7 @@ impl AppSettings {
             cfg.open_webui_db.clone_from(&self.open_webui_db);
         }
         cfg.folders.clone_from(&self.folders);
+        cfg.ui.clone_from(&self.ui);
         if let Some(n) = self.max_loaded_models {
             cfg.max_loaded_models = n;
         }
@@ -283,7 +329,16 @@ pub fn load_profiles(dir: &Path) -> Result<Profiles> {
 }
 
 pub fn save_settings(dir: &Path, settings: &AppSettings) -> Result<()> {
-    save_json(&dir.join("settings.json"), settings)
+    let mut settings = settings.clone();
+    // Never mark a newer version's file as older.
+    settings.schema_version = Some(settings.schema_version.unwrap_or(0).max(CONFIG_SCHEMA_VERSION));
+    save_json(&dir.join("settings.json"), &settings)
+}
+
+/// Whether a newer version of the app wrote config.toml or settings.json.
+pub(crate) fn written_by_newer(dir: &Path, cfg: &AppConfig) -> bool {
+    let settings = load_settings(dir).ok().and_then(|s| s.schema_version);
+    [cfg.schema_version, settings].into_iter().flatten().any(|v| v > CONFIG_SCHEMA_VERSION)
 }
 
 pub fn save_profiles(dir: &Path, profiles: &Profiles) -> Result<()> {
@@ -431,6 +486,67 @@ mod tests {
         assert_eq!(load_config(dir.path()).unwrap().max_loaded_models, 1);
         save_settings(dir.path(), &AppSettings { max_loaded_models: Some(0), ..Default::default() }).unwrap();
         assert_eq!(load_config(dir.path()).unwrap().max_loaded_models, 0);
+    }
+
+    #[test]
+    fn reads_and_keeps_a_1_1_config_dir() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config-1.1");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for name in ["settings.json", "profiles.json", "compaction.json", "sharing.json"] {
+            std::fs::copy(fixtures.join(name), dir.join(name)).unwrap();
+        }
+        assert!(issues(dir).is_empty());
+        let cfg = load_config(dir).unwrap();
+        assert!(!written_by_newer(dir, &cfg));
+        assert_eq!(cfg.remote_servers[0].name, "study");
+        assert!(crate::sharing::published_ids(dir).contains(&"tiny-test-q4_k_m".to_string()));
+
+        // Saving keeps every field 1.1 wrote, and adds only the schema version.
+        let read = |name: &str| serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        let before = read("settings.json");
+        save_settings(dir, &load_settings(dir).unwrap()).unwrap();
+        let mut after = read("settings.json");
+        assert_eq!(after["schema_version"], CONFIG_SCHEMA_VERSION);
+        after.as_object_mut().unwrap().remove("schema_version");
+        assert_eq!(before, after);
+        let before = read("profiles.json");
+        save_profiles(dir, &load_profiles(dir).unwrap()).unwrap();
+        assert_eq!(before, read("profiles.json"));
+    }
+
+    #[test]
+    fn fields_from_a_newer_version_survive_a_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"schema_version":7,"auto_load":false,"ui":{"theme":"dark","accent":"teal"},"pins":{"a":1}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("profiles.json"), r#"{"m":{"idle_unload_minutes":3,"keep_alive":"10m"}}"#).unwrap();
+        let cfg = load_config(dir).unwrap();
+        assert!(written_by_newer(dir, &cfg));
+        assert_eq!(cfg.ui.theme.as_deref(), Some("dark"));
+        let mut s = load_settings(dir).unwrap();
+        s.auto_load = Some(true);
+        save_settings(dir, &s).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 7);
+        assert_eq!(saved["pins"]["a"], 1);
+        assert_eq!(saved["auto_load"], true);
+        save_profiles(dir, &load_profiles(dir).unwrap()).unwrap();
+        assert!(std::fs::read_to_string(dir.join("profiles.json")).unwrap().contains("keep_alive"));
+    }
+
+    #[test]
+    fn a_new_config_toml_carries_the_schema_version_and_old_ones_none() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(load_config(temp.path()).unwrap().schema_version, Some(CONFIG_SCHEMA_VERSION));
+        std::fs::write(temp.path().join("config.toml"), "gateway_port = 11501\n").unwrap();
+        let cfg = load_config(temp.path()).unwrap();
+        assert_eq!(cfg.schema_version, None);
+        assert_eq!(cfg.gateway_port, 11501);
     }
 
     #[test]

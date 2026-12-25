@@ -43,6 +43,7 @@ async function refreshMemory() {
   }
 }
 
+let lanNoticeSaved = false;
 async function refreshStatus() {
   status = await api("/lmm/status");
   $(".brand").title = "v" + status.version;
@@ -63,9 +64,12 @@ async function refreshStatus() {
   if (available) available.textContent = gb(m.available_bytes);
   const ws = status.warnings || [];
   if (status.config_issues?.length) ws.push({ message: "配置文件需要修复，共享和客户端同步已暂停。请到「本机状态」查看。" });
-  if (status.legacy_bind && !localStorage.getItem("lan-migrated")) {
-    localStorage.setItem("lan-migrated", "1");
-    toast("升级后仅允许本机访问。如需家庭设备连接，请在「连接客户端」开启家庭局域网共享。", 10000);
+  syncUiPrefs(status.ui);
+  if (status.legacy_bind && !status.ui?.lan_migrated && !lanNoticeSaved) {
+    lanNoticeSaved = true;
+    saveUiPrefs({ lan_migrated: true });
+    // Shown once; a page from before 1.2 may already have shown it.
+    if (!cachedPref("lan-migrated")) toast("升级后仅允许本机访问。如需家庭设备连接，请在「连接客户端」开启家庭局域网共享。", 10000);
   }
   if (location.hash === "#system" && $("#recovery")?.dataset.issues !== JSON.stringify(status.config_issues)) renderSystem();
   $("#mem-bar").classList.toggle("low-memory", ws.some((w) => w.code === "system_memory_low"));

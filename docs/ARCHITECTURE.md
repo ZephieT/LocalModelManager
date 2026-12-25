@@ -196,10 +196,22 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 
 下表列出管理器的本机文件。各平台的默认路径见[配置文件](../README.md#配置文件)，可用 `LMM_CONFIG_DIR` 指定其他目录。
 
+配置格式有自己的版本号 `config::CONFIG_SCHEMA_VERSION`（和接口版本 `API_VERSION`、程序版本分开）。新生成的 config.toml 和每次保存的 settings.json 写入 `schema_version`，没有这个字段的是 1.1 及以前写的（版本 1）。规则：
+
+- 读取时忽略不认识的字段，任何版本都能读别的版本写的文件。只加字段，不改已有字段的含义
+- settings.json 和 profiles.json 保存时保留不认识的字段（`extra`），所以“新版 → 旧版 → 新版”之间，只要旧版是 1.2 以后的，新版写的设置不会丢。1.1 保存时会丢掉它不认识的字段
+- profiles.json、compaction.json 这类以模型 ID 为键的文件不加顶层版本字段，否则旧版会把它当成一个模型
+- 程序从不改写已有的 config.toml
+- 读到比自己新的版本时照常读取，保存时保留更高的版本号，`/lmm/status` 的 `config_schema.newer` 为 true，「本机状态」里提示一句
+
+`tools/smoke/upgrade.sh` 用真的旧版 modeld（默认自动构建 v1.1.1）走一遍“旧版写配置 → 当前版本读写 → 旧版再启动 → 模拟更新版本的文件”。`crates/lmm-core/tests/fixtures/config-1.1/` 是 1.1.1 写出的配置目录（路径和密钥换成了占位符），单元测试检查当前版本能读并原样保存。
+
+界面偏好（主题、局域网迁移提示是否已显示）保存在 settings.json 的 `ui` 里，不再只放在网页的 localStorage：WebView 的存储跟着安装身份（bundle id）走，换 id 或重装会丢。页面仍把主题缓存在 localStorage，首屏不闪；状态返回后以管理器保存的为准，旧页面只在 localStorage 里的主题会保存一次。
+
 | 文件 | 内容 | 谁写 |
 | --- | --- | --- |
 | `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
-| `settings.json` | 界面里改的设置：允许多模型、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
+| `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
 | `compaction.json` | 按网关模型 ID 保存客户端压缩阈值，独立于引擎加载参数 | app，在连接页保存时 |
 | `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
 | `profiles.json` | 每个模型保存的参数和调参结果 | app，用户点“保存”时 |

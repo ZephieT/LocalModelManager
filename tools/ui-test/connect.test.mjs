@@ -206,6 +206,23 @@ test("the system view shows the machine, memory and config folder", async () => 
   }
 });
 
+test("a config folder a newer version used gets a note in the system view", async () => {
+  const file = path.join(lmm.root, "settings.json");
+  const before = await readFile(file, "utf8").catch(() => null);
+  await writeFile(file, JSON.stringify({ ...JSON.parse(before || "{}"), schema_version: 99, from_a_newer_version: true }));
+  const page = await openPage(lmm.base, { hash: "#system" });
+  try {
+    await page.waitFor(() => page.$("#config-newer"), { message: "newer config note" });
+    assert.match(page.text("#config-newer"), /更新版本的管理器用过/);
+    assert.equal((await statusOf(lmm.base)).config_schema.newer, true);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+    if (before === null) await rm(file, { force: true });
+    else await writeFile(file, before);
+  }
+});
+
 test("a corrupt config file shows the repair card; reset and restore clear it", async () => {
   const profiles = path.join(lmm.root, "profiles.json");
   const compaction = path.join(lmm.root, "compaction.json");

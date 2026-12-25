@@ -1,0 +1,22 @@
+{
+  "folders": {
+    "added": ["/Users/example/Models"],
+    "paused": []
+  },
+  "max_loaded_models": 1,
+  "auto_load": true,
+  "engine_paths": {
+    "llamacpp": "/opt/example/bin/llama-server"
+  },
+  "remote_servers": [
+    {
+      "name": "study",
+      "base_url": "http://192.168.1.20:11500/v1",
+      "api_key": "example-shared-key",
+      "lmm_catalog": true
+    }
+  ],
+  "launch_scripts": {
+    "tiny-test-q4_k_m": "/Users/example/bin/start-tiny"
+  }
+}

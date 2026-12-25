@@ -1,0 +1,20 @@
+{
+  "tiny-test-q4_k_m": {
+    "load": {
+      "engine": null,
+      "draft_model": null,
+      "extra_args": [],
+      "ctx_size": 2048,
+      "flash_attn": "on"
+    },
+    "sampling": {
+      "temperature": 0.3,
+      "top_p": 0.9,
+      "top_k": null,
+      "min_p": null,
+      "repeat_penalty": null,
+      "max_tokens": null
+    },
+    "idle_unload_minutes": 5
+  }
+}

@@ -1771,6 +1771,8 @@ async fn status(State(mgr): State<Shared>) -> Response {
         "running_servers": *mgr.running_found.read().await,
         "config_dir": mgr.config_dir,
         "config_issues": config::issues(&mgr.config_dir),
+        "config_schema": {"version": config::CONFIG_SCHEMA_VERSION, "newer": config::written_by_newer(&mgr.config_dir, &cfg)},
+        "ui": cfg.ui,
         "legacy_bind": !matches!(cfg.bind.as_str(),"127.0.0.1"|"localhost"|"::1"|"[::1]") && !mgr.config_dir.join("sharing.json").exists(),
     }))
     .into_response()
@@ -2360,6 +2362,14 @@ async fn model_load(State(mgr): State<Shared>, Path(id): Path<String>, body: Opt
 struct SettingsBody {
     max_loaded_models: Option<usize>,
     auto_load: Option<bool>,
+    ui: Option<UiPatch>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UiPatch {
+    theme: Option<String>,
+    lan_migrated: Option<bool>,
 }
 
 /// Settings the app can change; saved to settings.json beside config.toml.
@@ -2374,6 +2384,17 @@ async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) ->
     }
     if b.auto_load.is_some() {
         s.auto_load = b.auto_load;
+    }
+    if let Some(ui) = b.ui {
+        if let Some(theme) = ui.theme {
+            if !matches!(theme.as_str(), "system" | "light" | "dark") {
+                return err(StatusCode::BAD_REQUEST, "theme must be system, light or dark");
+            }
+            s.ui.theme = Some(theme);
+        }
+        if let Some(done) = ui.lan_migrated {
+            s.ui.lan_migrated = done;
+        }
     }
     if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());

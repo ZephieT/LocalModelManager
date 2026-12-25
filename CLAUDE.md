@@ -24,6 +24,8 @@ cargo run -p modeld                          # 无界面运行，浏览器开 ht
 cd app/src-tauri && cargo tauri build --bundles app,dmg   # 打包（只能在 Mac 上）
 ```
 
+改了配置文件格式就跑 `tools/smoke/upgrade.sh`：它用真的 v1.1.1 modeld 检查升级再降级后配置还能用（第一次会构建旧版本，之后有缓存）。
+
 不用真模型也能测加载流程：`tools/smoke/run.sh` 用一个假引擎（Python 写的，模拟 OpenAI 和 Anthropic 接口）和一个 4 KB 的小 GGUF，在临时配置目录里启动 modeld（端口 11599），脚本开头有 `curl` 示例。不要用开发机上的真实配置目录做实验。
 
 界面回归测试在 `tools/ui-test/`：每个测试文件用同一个假引擎在临时配置目录里起一个 modeld，用 jsdom 打开它提供的页面，点按钮、读 DOM，页面上有任何脚本错误就算失败。改了界面就跑一遍，新功能顺手加一个用例。测试只看页面上显示的内容和接口返回，不依赖脚本怎么分文件。
