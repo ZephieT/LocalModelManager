@@ -83,9 +83,12 @@ function saveUiPrefs(ui) {
   return api("/lmm/settings", { method: "PUT", body: { ui } }).catch(() => {});
 }
 // Called with each status. A saved theme wins; one only this page knew is saved once.
+// While a click is being saved, a status read before it doesn't switch the theme back.
 let uiPrefsSynced = false;
+let themeSaving = null;
 function syncUiPrefs(ui) {
   const saved = ui?.theme;
+  if (themeSaving) return;
   if (saved && saved !== shownTheme) {
     shownTheme = saved;
     cacheTheme(saved);
@@ -99,7 +102,8 @@ document.querySelectorAll("#theme button").forEach((b) => b.addEventListener("cl
   shownTheme = b.dataset.theme;
   cacheTheme(shownTheme);
   applyTheme(shownTheme);
-  saveUiPrefs({ theme: shownTheme });
+  const saving = (themeSaving = saveUiPrefs({ theme: shownTheme }));
+  saving.finally(() => { if (themeSaving === saving) themeSaving = null; });
 }));
 
 async function api(path, opts = {}) {

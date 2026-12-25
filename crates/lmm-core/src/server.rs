@@ -808,6 +808,9 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     let anthropic = suffix.starts_with("/messages");
     // Check before loading: in single-model mode a load would stop the model another client is using.
     if anthropic && mgr.serves_api(&model, remote, "anthropic").await == Some(false) {
+        if remote {
+            return err(StatusCode::BAD_REQUEST, "this model has no Anthropic Messages API");
+        }
         return no_messages_api(&mgr, &model).await;
     }
     let mut reasoning = None;
@@ -855,6 +858,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
 }
 
 async fn no_messages_api(mgr: &Manager, model: &str) -> Response {
+    let model = &mgr.resolve_id(model).await;
     let engine = match mgr.instances.read().await.get(model) {
         Some(i) => i.engine_id.clone(),
         None => mgr.entry(model).await.and_then(|e| e.engines.first().cloned()).unwrap_or_else(|| "its engine".into()),
@@ -905,11 +909,16 @@ fn public_event(line: &[u8], output: &mut Vec<u8>) {
     }
 }
 
-/// Sends the request, waiting at most `idle` for the engine to start answering.
-async fn send_within(req: reqwest::RequestBuilder, idle: Duration) -> Result<reqwest::Response, String> {
-    match tokio::time::timeout(idle, req.send()).await {
+/// How long the engine may take to start answering: reading a long prompt, or the
+/// whole answer of a request that doesn't stream. The same as the old total limit.
+const FIRST_RESPONSE: Duration = Duration::from_secs(3600);
+
+/// Sends the request and waits for the engine to start answering. After that,
+/// `idle` is the longest gap between two parts of the answer.
+async fn send_within(req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+    match tokio::time::timeout(FIRST_RESPONSE, req.send()).await {
         Ok(result) => result.map_err(|e| e.to_string()),
-        Err(_) => Err(idle_message(idle)),
+        Err(_) => Err(idle_message(FIRST_RESPONSE)),
     }
 }
 
@@ -918,9 +927,9 @@ fn idle_message(idle: Duration) -> String {
 }
 
 /// Passes the engine's answer through while the tracker reads speed and token counts from it.
-/// A stream may run for hours; it only stops when the engine sends nothing for `idle`.
+/// A stream may run for hours; once it has started, it stops when the engine sends nothing for `idle`.
 async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: RequestLease, remote: bool, idle: Duration) -> Response {
-    match send_within(req, idle).await {
+    match send_within(req).await {
         Err(e) => {
             t.fail(format!("engine did not answer: {e}"));
             t.finish();
@@ -934,7 +943,7 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
             let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             t.set_status(status.as_u16());
             if remote && !status.is_success() {
-                let detail = tokio::time::timeout(idle, up.json::<Value>()).await.ok().and_then(Result::ok);
+                let detail = tokio::time::timeout(FIRST_RESPONSE, up.json::<Value>()).await.ok().and_then(Result::ok);
                 t.fail("upstream rejected inference request");
                 t.finish();
                 return remote_rejection(status, detail.as_ref());
@@ -946,7 +955,7 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
                 .unwrap_or(HeaderValue::from_static("application/json"));
             let content_type = ct.to_str().unwrap_or("");
             if remote && !content_type.contains("event-stream") {
-                let Ok(Ok(value)) = tokio::time::timeout(idle, up.json::<Value>()).await else {
+                let Ok(Ok(value)) = tokio::time::timeout(FIRST_RESPONSE, up.json::<Value>()).await else {
                     t.fail("invalid engine response");
                     t.finish();
                     return err(StatusCode::SERVICE_UNAVAILABLE, "invalid engine response");
@@ -1294,7 +1303,7 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     let mut t = inst.monitor.begin("ollama", if generate { "/api/generate" } else { "/api/chat" }, stream);
     t.estimate_prompt(&oa);
     t.set_log_mark(inst.logs.total());
-    let up = match send_within(req, idle).await {
+    let up = match send_within(req).await {
         Ok(r) => r,
         Err(e) => {
             t.fail(format!("engine did not answer: {e}"));
@@ -1308,7 +1317,7 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     t.set_status(up.status().as_u16());
     if !up.status().is_success() {
         let st = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let text = tokio::time::timeout(idle, up.text()).await.ok().and_then(Result::ok).unwrap_or_default();
+        let text = tokio::time::timeout(FIRST_RESPONSE, up.text()).await.ok().and_then(Result::ok).unwrap_or_default();
         let detail = serde_json::from_str(&text).ok();
         let message = monitor::error_text(detail.as_ref(), text.as_bytes());
         t.fail(message.clone());
@@ -1325,18 +1334,21 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     };
 
     if !stream {
-        let r: Value =
-            match tokio::time::timeout(idle, up.json()).await.map_err(|_| idle_message(idle)).and_then(|r| r.map_err(|e| e.to_string())) {
-                Ok(r) => r,
-                Err(e) => {
-                    t.fail(format!("engine answer is not JSON: {e}"));
-                    t.finish();
-                    if remote {
-                        return err(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable");
-                    }
-                    return err(StatusCode::BAD_GATEWAY, e);
+        let r: Value = match tokio::time::timeout(FIRST_RESPONSE, up.json())
+            .await
+            .map_err(|_| idle_message(FIRST_RESPONSE))
+            .and_then(|r| r.map_err(|e| e.to_string()))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                t.fail(format!("engine answer is not JSON: {e}"));
+                t.finish();
+                if remote {
+                    return err(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable");
                 }
-            };
+                return err(StatusCode::BAD_GATEWAY, e);
+            }
+        };
         if remote && engine_error(&r) {
             t.fail("inference request failed");
             t.finish();
@@ -1864,6 +1876,7 @@ async fn edit_model_dir(State(mgr): State<Shared>, Json(edit): Json<FolderEdit>)
     let Ok((mut catalog, reports)) = Manager::scan_catalog(&cfg, &engines).await else {
         return folder_error("unreadable");
     };
+    let ids_guard = mgr.ids_lock.lock().await;
     let ids = mgr.settle_ids(&mut catalog).await;
     {
         let _load = mgr.load_lock.lock().await;
@@ -1882,6 +1895,7 @@ async fn edit_model_dir(State(mgr): State<Shared>, Json(edit): Json<FolderEdit>)
         *current = catalog;
         drop(current);
         mgr.commit_ids(ids).await;
+        drop(ids_guard);
         *mgr.folders.write().await = reports;
         mgr.config.write().await.folders.clone_from(&cfg.folders);
     }
@@ -2596,7 +2610,11 @@ async fn profile_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Respo
     Json(mgr.profile(&id).await).into_response()
 }
 
-async fn profile_put(State(mgr): State<Shared>, Path(id): Path<String>, Json(p): Json<ModelProfile>) -> Response {
+async fn profile_put(State(mgr): State<Shared>, Path(id): Path<String>, Json(mut p): Json<ModelProfile>) -> Response {
+    // Keep what a newer version saved for this model; this page doesn't send it.
+    for (k, v) in mgr.profile(&id).await.extra {
+        p.extra.entry(k).or_insert(v);
+    }
     match mgr.set_profile(&id, p).await {
         Ok(()) => Json(mgr.profile(&id).await).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

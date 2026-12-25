@@ -338,6 +338,8 @@ pub struct Manager {
     reserved: Arc<AtomicU64>,
     /// Published model ids and the aliases of renamed or moved models (model-ids.json).
     pub(crate) ids: std::sync::Mutex<crate::ids::ModelIds>,
+    /// Held from `settle_ids` to `commit_ids`, so two scans don't overwrite each other's ids.
+    pub(crate) ids_lock: Mutex<()>,
 }
 
 /// Memory an engine outside the model list holds against the budget until this drops.
@@ -398,6 +400,7 @@ impl Manager {
             cleaned: std::sync::Mutex::new((cleaned, now())),
             reserved: Arc::default(),
             ids: std::sync::Mutex::new(crate::ids::ModelIds::load(&config_dir_for_ids)),
+            ids_lock: Mutex::new(()),
         });
         m.rescan().await;
         m.scan_strays().await;
@@ -442,6 +445,7 @@ impl Manager {
             tracing::warn!("Model directory scan failed; keeping the previous catalog");
             return;
         };
+        let ids_guard = self.ids_lock.lock().await;
         let ids = self.settle_ids(&mut catalog).await;
         let mut skip: Vec<u16> = vec![cfg.gateway_port];
         skip.extend(self.instances.read().await.values().filter_map(|i| i.port));
@@ -462,6 +466,7 @@ impl Manager {
         *self.catalog.write().await = catalog;
         *self.folders.write().await = folders;
         self.commit_ids(ids).await;
+        drop(ids_guard);
         self.attach_external(&cfg, &found).await;
         *self.running_found.write().await = found;
         self.clients_changed.notify_one();
@@ -557,7 +562,6 @@ impl Manager {
     /// is on. Returns the new id map; `commit_ids` saves it once the catalog is used.
     pub(crate) async fn settle_ids(&self, catalog: &mut [CatalogEntry]) -> (crate::ids::ModelIds, Vec<crate::ids::Aliased>) {
         let mut ids = self.ids.lock().unwrap().clone();
-        let aliased = ids.apply(catalog);
         let mut published: Vec<String> = crate::sharing::published_ids(&self.config_dir);
         published.extend(self.profiles.read().await.keys().cloned());
         published.extend(crate::clients::load_thresholds(self).unwrap_or_default().into_keys());
@@ -565,10 +569,15 @@ impl Manager {
             published.extend(settings.launch_scripts.into_keys());
         }
         let syncing = ["opencode-sync.json", "open-webui-sync.json"].iter().any(|f| self.config_dir.join(f).exists());
+        let before = self.catalog.read().await.clone();
         if syncing {
-            published.extend(catalog.iter().filter(|e| !e.is_draft).map(|e| e.id.clone()));
+            published.extend(before.iter().chain(catalog.iter()).filter(|e| !e.is_draft).map(|e| e.id.clone()));
         }
-        ids.pin(catalog, published.iter().map(String::as_str));
+        // First the ids as clients know them (the catalog before this scan), so a
+        // model shared just now keeps its id even if this scan would give it another.
+        ids.pin(&before, published.iter().map(String::as_str), now());
+        let aliased = ids.apply(catalog, now());
+        ids.pin(catalog, published.iter().map(String::as_str), now());
         catalog.sort_by(|a, b| a.is_draft.cmp(&b.is_draft).then(a.id.cmp(&b.id)));
         (ids, aliased)
     }
@@ -1561,6 +1570,16 @@ impl Manager {
     pub async fn serves_api(&self, model: &str, remote: bool, api: &str) -> Option<bool> {
         let model = self.resolve_id(model).await;
         let model = model.as_str();
+        if remote {
+            // A shared device learns nothing about models it may not use (None leads to 404),
+            // and a shared model runs on the engine that was approved for it.
+            let (approved, _) = crate::sharing::approved(self, model).await?;
+            if let Some(i) = self.instances.read().await.get(model).filter(|i| i.shared_model.as_ref() == Some(&approved)) {
+                return Some(i.api.iter().any(|a| a == api));
+            }
+            let engines = self.engines.read().await;
+            return engines.iter().find(|e| e.id() == approved.engine).map(|e| e.manifest.api.iter().any(|a| a == api));
+        }
         let instances = self.instances.read().await;
         let mut found = instances.get(model).cloned();
         if !remote && found.is_none() {
@@ -1730,6 +1749,7 @@ mod tests {
             cleaned: std::sync::Mutex::new((vec![], 0)),
             reserved: Arc::default(),
             ids: Default::default(),
+            ids_lock: Mutex::new(()),
         })
     }
 
@@ -1864,7 +1884,8 @@ mod tests {
         assert_eq!(mgr.serves_api("missing", false, "anthropic").await, None);
         mgr.engines.write().await[0].manifest.api = vec!["openai".into()];
         assert_eq!(mgr.serves_api("big", false, "anthropic").await, Some(false));
-        assert_eq!(mgr.serves_api("big", true, "openai").await, Some(true));
+        // A shared device learns nothing about a model that isn't shared with it.
+        assert_eq!(mgr.serves_api("big", true, "openai").await, None);
         // Nothing was started to find out.
         assert!(mgr.instances.read().await.is_empty());
     }
@@ -1888,9 +1909,8 @@ mod tests {
         // Without a GGUF name, a renamed file isn't recognized.
         let settled = mgr.settle_ids(&mut next.clone()).await;
         assert!(settled.1.is_empty());
-        let mut pinned = mgr.ids.lock().unwrap().clone();
-        pinned.pinned.get_mut("big").unwrap().name = Some("Big".into());
-        *mgr.ids.lock().unwrap() = pinned;
+        // With the GGUF name it is: the catalog the clients saw had it too.
+        mgr.catalog.write().await[0].gguf = Some(crate::detect::gguf::GgufInfo { name: Some("Big".into()), ..Default::default() });
         next[0].gguf = Some(crate::detect::gguf::GgufInfo { name: Some("Big".into()), ..Default::default() });
         let settled = mgr.settle_ids(&mut next).await;
         assert_eq!(settled.1.len(), 1);

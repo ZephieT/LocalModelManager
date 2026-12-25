@@ -69,7 +69,9 @@ async function refreshStatus() {
     lanNoticeSaved = true;
     saveUiPrefs({ lan_migrated: true });
     // Shown once; a page from before 1.2 may already have shown it.
-    if (!cachedPref("lan-migrated")) toast("升级后仅允许本机访问。如需家庭设备连接，请在「连接客户端」开启家庭局域网共享。", 10000);
+    const shown = cachedPref("lan-migrated");
+    try { localStorage.setItem("lan-migrated", "1"); } catch {}
+    if (!shown) toast("升级后仅允许本机访问。如需家庭设备连接，请在「连接客户端」开启家庭局域网共享。", 10000);
   }
   if (location.hash === "#system" && $("#recovery")?.dataset.issues !== JSON.stringify(status.config_issues)) renderSystem();
   $("#mem-bar").classList.toggle("low-memory", ws.some((w) => w.code === "system_memory_low"));

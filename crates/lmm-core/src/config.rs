@@ -54,7 +54,7 @@ pub struct AppConfig {
     /// Seconds to wait for a backend to become ready after it starts.
     pub load_timeout_secs: u64,
     /// A request to an engine is stopped when the engine sends nothing for this many
-    /// seconds (including the wait for the first token). A stream that keeps
+    /// seconds once it has started answering (the first answer may take up to an hour). A stream that keeps
     /// producing tokens is never cut off, however long it runs.
     pub stream_idle_timeout_secs: u64,
     /// Fraction of total memory the app plans to use for models (0.0 to 1.0).
@@ -256,6 +256,9 @@ pub struct UiPrefs {
     /// The notice about the 0.3 LAN change was shown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lan_migrated: bool,
+    /// Preferences a newer version saved, kept when this one saves.
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl UiPrefs {
@@ -534,6 +537,7 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
         assert_eq!(saved["schema_version"], 7);
         assert_eq!(saved["pins"]["a"], 1);
+        assert_eq!(saved["ui"]["accent"], "teal");
         assert_eq!(saved["auto_load"], true);
         save_profiles(dir, &load_profiles(dir).unwrap()).unwrap();
         assert!(std::fs::read_to_string(dir.join("profiles.json")).unwrap().contains("keep_alive"));
