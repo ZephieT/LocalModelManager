@@ -7,7 +7,7 @@
 
 在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接，须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
 
-共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400，不可见的模型和未提供的接口返回 404。切换会打断在途请求时返回 409 和 `error.type = "model_busy"`。引擎启动或连接失败返回 503。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
+共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时返回 409 和 `error.type = "model_busy"`。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
 
 本机 `GET /lmm/status` 返回 `legacy_bind` 迁移标志和 `config_issues` 列表。每项包含文件名 `name`、原因 `reason`（invalid 或 unreadable）及是否有可恢复的 `backup`。
 
@@ -15,6 +15,10 @@
 
 按请求里的 `model` 字段转给对应的引擎进程。模型 id 就是界面上显示的 id（仅本机可以用引擎报告的上游名字）。
 本机 `auto_load = true` 时，请求没加载的模型会先加载再回答。推理接口的请求体上限为 64 MiB，超过时返回 413。
+
+- 自动加载时内存预算放不下，返回 503，`error.type` 为 `lmm_error`，`error.code` 为 `not_enough_memory`（Ollama 风格接口只返回字符串说明）。状态码和以前一样，旧客户端不受影响。手动加载接口 `/lmm/models/{id}/load` 仍返回 409
+- 请求转给引擎后不再有总时长上限。引擎连续 `stream_idle_timeout_secs` 秒（默认 600）没有任何输出时（包括等第一个字），网关断开连接，监控里记为失败。流式回答不会被当成完整的回答结束
+- 浏览器跨源访问：来源在 `cors_origins` 里时，预检请求原样允许它在 `Access-Control-Request-Headers` 里列出的请求头（OpenAI、Anthropic 浏览器 SDK 会带 `x-stainless-*`、`anthropic-beta` 等），并返回 `Access-Control-Max-Age: 600` 和 `Vary: Origin`。密钥错误的 401 也带 CORS 头，网页能看到真正的原因。管理接口 `/lmm` 不提供 CORS
 
 ### OpenAI 兼容
 
@@ -66,6 +70,7 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 }
 ```
 
+- `supports_function_calling` 只有确认不支持时才是 `false`：GGUF 的聊天模板里没有工具相关内容，且引擎没有通用的工具调用格式（llama.cpp 有，所以它总是 `true`）。没有模板、外部服务和 MLX 模型无法判断，报告 `true`，和以前一样。`/api/show` 的 `capabilities` 按同样规则决定是否包含 `tools`。接收端读到 1.1 版共享端的 `true` 时照常使用
 - `max_input_tokens` 为当前实例上下文或启动计划容量，未知时省略。`supports_vision` 表示内置引擎的启动命令启用了视觉投影。`lmm.threshold` 为建议开始压缩的 token 数，`lmm.input` 为按 OpenCode 2.5 默认预留规则推算的输入窗口。未设置或无法换算的值为 `null`。
 - 模板只提供开关时，`reasoning` 包含 `toggle: true` 和空的 `levels`，可选 ID 为 `off`、`on`。无可调选项时 `reasoning` 为 `null`，可选 ID 为空。只有能从启动参数确定时才提供 `default`。
 - 共享入口的 `/v1/chat/completions` 接受模型列出的 `reasoning_effort`，支持开关的模型也接受 `chat_template_kwargs` 中唯一的布尔字段 `enable_thinking`。例如关闭思考可传 `{"chat_template_kwargs":{"enable_thinking":false}}`。不传时保持引擎默认设置。档位无效、两个选项矛盾或包含额外模板参数时，网关在加载前返回 400。
@@ -106,6 +111,8 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 | POST | `/v1/messages` | 引擎描述文件的 `api` 里有 `anthropic` 时转发（llama-server 和 splash 都有）。`thinking` 和 `output_config.effort` 先换成模板参数，见下文 |
 | POST | `/v1/messages/count_tokens` | 同上 |
 
+模型对应的引擎（已加载的看实例，没加载的看会选用的引擎描述文件）没有 `anthropic` 时，两个接口都在加载前返回 400，不会为此卸载别的模型。
+
 Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabled` 为关）和 `output_config.effort` 选择推理。管理器按模型的 `lmm.reasoning` 检查后写入 `chat_template_kwargs`（`enable_thinking` 和 `reasoning_effort`），和 OpenAI 接口一样作用于聊天模板。llama.cpp 的 Anthropic 接口只转发 `chat_template_kwargs`，不按 `thinking.type` 开关思考，所以转给 llama-server 时去掉 `output_config.effort`；其他引擎保留该字段，值为模板档位。关闭思考（`off`、`none`）时所有引擎都去掉该字段，只靠模板参数，因为 splash 不接受这两个值。
 
 - 有档位列表的模型：`effort` 必须是列表里的值，`off`、`none` 关闭思考。
@@ -123,7 +130,7 @@ Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabl
 | GET | `/api/version`、`/api/tags`、`/api/ps` |
 | POST | `/api/show`、`/api/chat`、`/api/generate` |
 
-支持流式（NDJSON）、`options` 里的常用采样参数、`images`、`tools`、`format`。不支持 `/api/pull`、`/api/create` 等管理模型文件的接口。出错时按 Ollama 的格式返回字符串 `{"error":"…"}`。流式回答中途断开时，最后一行是 `{"error":"inference request failed"}`，不会以 `done: true` 结束。
+支持流式（NDJSON）、`options` 里的常用采样参数（`temperature`、`top_p`、`top_k`、`min_p`、`seed`、`stop`、`num_predict`、`repeat_penalty`、`presence_penalty`、`frequency_penalty`；`num_ctx` 等加载参数被忽略，上下文由模型的加载参数决定）、`images`、`tools`、`format`。不支持 `/api/pull`、`/api/create` 等管理模型文件的接口。出错时按 Ollama 的格式返回字符串 `{"error":"…"}`。流式回答中途断开时，最后一行是 `{"error":"inference request failed"}`，不会以 `done: true` 结束。
 
 `/api/tags` 返回可供缓存的元数据摘要。`/api/show` 返回相同的 `details`、有效的 `model_info.general.context_length` 和 `capabilities`。可调思考的模型包含 `thinking` 能力。默认值可确定时返回 `thinking.values` 和 `thinking.default`。[聊天](https://docs.ollama.com/api/chat)和[生成](https://docs.ollama.com/api/generate)均可传 `think` 选择布尔开关或模型支持的强度字符串。`null` 和省略该字段都会使用引擎默认值。引擎返回的思考内容分别放在 `message.thinking` 和 `thinking`。
 

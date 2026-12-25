@@ -1480,6 +1480,35 @@ impl Manager {
         Ok(lease)
     }
 
+    /// How long a gateway request may wait for the engine's next bytes.
+    pub async fn stream_idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.read().await.stream_idle_timeout_secs.max(1))
+    }
+
+    /// Whether the engine that serves (or would serve) `model` offers `api`, without
+    /// loading anything. None when the model is unknown; the request path reports that.
+    pub async fn serves_api(&self, model: &str, remote: bool, api: &str) -> Option<bool> {
+        let instances = self.instances.read().await;
+        let mut found = instances.get(model).cloned();
+        if !remote && found.is_none() {
+            for i in instances.values() {
+                if *i.upstream_model.read().await == model {
+                    found = Some(i.clone());
+                    break;
+                }
+            }
+        }
+        drop(instances);
+        if let Some(i) = found.filter(|i| !i.failed.load(Ordering::Relaxed)) {
+            return Some(i.api.iter().any(|a| a == api));
+        }
+        let entry = self.entry(model).await?;
+        let params = self.effective_params(model, None).await;
+        let engines = self.engines.read().await;
+        let eng = engine::choose_engine(&entry, &params, &engines).ok()?;
+        Some(eng.manifest.api.iter().any(|a| a == api))
+    }
+
     /// Finds the instance for a request, loading it if auto_load allows.
     pub async fn instance_for(self: &Arc<Self>, model: &str, remote: bool) -> Result<RequestLease> {
         self.checked_instance_for(model, remote, |_| Ok(())).await
@@ -1749,5 +1778,18 @@ mod tests {
         // With the trial gone the load passes the memory check and stops at the missing program.
         let err = mgr.load("big", None, LoadOptions::default()).await.err().unwrap();
         assert!(err.to_string().contains("engine executable is missing"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn messages_api_is_known_before_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        assert_eq!(mgr.serves_api("big", false, "anthropic").await, Some(true));
+        assert_eq!(mgr.serves_api("missing", false, "anthropic").await, None);
+        mgr.engines.write().await[0].manifest.api = vec!["openai".into()];
+        assert_eq!(mgr.serves_api("big", false, "anthropic").await, Some(false));
+        assert_eq!(mgr.serves_api("big", true, "openai").await, Some(true));
+        // Nothing was started to find out.
+        assert!(mgr.instances.read().await.is_empty());
     }
 }

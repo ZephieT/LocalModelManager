@@ -14,6 +14,9 @@ pub struct GgufInfo {
     pub architecture: Option<String>,
     #[serde(skip)]
     pub(crate) reasoning: Option<crate::reasoning::Reasoning>,
+    /// Whether the chat template renders tool definitions; None without a template.
+    #[serde(skip)]
+    pub(crate) template_tools: Option<bool>,
     pub name: Option<String>,
     pub size_label: Option<String>,
     pub file_type: Option<u32>,
@@ -354,6 +357,10 @@ pub fn read_gguf(path: &Path) -> Result<GgufInfo> {
         key_length: u("attention.key_length"),
         value_length: u("attention.value_length"),
         expert_count: u("expert_count"),
+        template_tools: match kv.get("tokenizer.chat_template") {
+            Some(Val::Str(template)) => Some(template_renders_tools(template)),
+            _ => None,
+        },
         reasoning: match kv.get("tokenizer.chat_template") {
             Some(Val::Str(template)) => crate::reasoning::Reasoning::from_template(template, arch.as_deref()),
             _ => None,
@@ -362,9 +369,21 @@ pub fn read_gguf(path: &Path) -> Result<GgufInfo> {
     })
 }
 
+/// Templates that support tool calling read the `tools` variable or emit tool calls.
+fn template_renders_tools(template: &str) -> bool {
+    template.contains("tools") || template.contains("tool_call")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn templates_that_render_tools() {
+        assert!(template_renders_tools("{% if tools %}{{ tools | tojson }}{% endif %}"));
+        assert!(template_renders_tools("<tool_call>{{ message.content }}</tool_call>"));
+        assert!(!template_renders_tools("{% for message in messages %}{{ message.content }}{% endfor %}"));
+    }
     use std::io::Write;
 
     fn put_str(buf: &mut Vec<u8>, s: &str) {

@@ -148,6 +148,7 @@ memory_budget_fraction = 0.85
 max_loaded_models = 1       # 同时加载几个模型：1 表示加载新模型时先卸载当前的；0 表示不限
 probe_ports = [8000, 8080, 1234, 11434, 10000]  # 启动时探测已在运行的服务
 cors_origins = []           # 浏览器里的网页客户端要直接调用网关时，填它的来源
+stream_idle_timeout_secs = 600  # 引擎这么多秒没有任何输出就断开请求；一直在出字的长回答不受限
 
 [engine_paths]              # 找不到程序时手动指定：可以写程序本身，也可以写运行时文件夹
 llamacpp = "/opt/homebrew/bin/llama-server"

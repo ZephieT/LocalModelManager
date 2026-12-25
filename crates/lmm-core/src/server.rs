@@ -213,7 +213,7 @@ async fn lan_guard(State(mgr): State<Shared>, req: Request, next: Next) -> Respo
             return StatusCode::FORBIDDEN.into_response();
         }
         if req.method() == Method::OPTIONS {
-            return cors(Response::new(Body::empty()), Some(o));
+            return cors(Response::new(Body::empty()), Some(o), requested_headers(req.headers()));
         }
     }
     let (visit, principal) = {
@@ -225,7 +225,8 @@ async fn lan_guard(State(mgr): State<Shared>, req: Request, next: Next) -> Respo
             let mut row = visit.lock().unwrap();
             row.status = Some(401);
             row.result = "failed";
-            return err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
+            // With CORS headers, so a browser page can tell a wrong key from a blocked origin.
+            return cors(err(StatusCode::UNAUTHORIZED, "missing or wrong API key"), origin.as_deref(), None);
         };
         visit.lock().unwrap().device = sharing.device_name(&principal);
         (visit, principal)
@@ -240,7 +241,7 @@ async fn lan_guard(State(mgr): State<Shared>, req: Request, next: Next) -> Respo
             row.result = "done";
         }
     }
-    cors(response, origin.as_deref())
+    cors(response, origin.as_deref(), None)
 }
 
 /// API key, browser-origin and CORS checks for every request.
@@ -282,14 +283,15 @@ async fn guard(State(mgr): State<Shared>, req: Request, next: Next) -> Response 
             }
         }
         if req.method() == Method::OPTIONS {
-            return cors(Response::new(Body::empty()), origin.as_deref());
+            return cors(Response::new(Body::empty()), origin.as_deref(), requested_headers(req.headers()));
         }
     }
 
     if !is_ui && !is_manage {
         if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
             if !credentials(req.headers()).any(|v| v == key) {
-                return err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
+                let denied = err(StatusCode::UNAUTHORIZED, "missing or wrong API key");
+                return if allowed_cors { cors(denied, origin.as_deref(), None) } else { denied };
             }
         }
     }
@@ -306,20 +308,30 @@ async fn guard(State(mgr): State<Shared>, req: Request, next: Next) -> Response 
             HeaderValue::from_static("frame-ancestors 'none'; base-uri 'none'; object-src 'none'"),
         );
     } else if allowed_cors {
-        return cors(resp, origin.as_deref());
+        return cors(resp, origin.as_deref(), None);
     }
     resp
 }
 
-fn cors(mut resp: Response, origin: Option<&str>) -> Response {
+/// Headers a browser preflight asked to send. Only read after the origin passed.
+fn requested_headers(h: &HeaderMap) -> Option<HeaderValue> {
+    h.get(header::ACCESS_CONTROL_REQUEST_HEADERS).cloned()
+}
+
+/// CORS headers for an origin in `cors_origins`. A preflight gets back the headers
+/// it asked for, so browser SDKs that add their own (x-stainless-*, anthropic-beta,
+/// openai-*) work; the API key still decides access.
+fn cors(mut resp: Response, origin: Option<&str>, requested: Option<HeaderValue>) -> Response {
     if let Some(o) = origin.and_then(|o| HeaderValue::from_str(o).ok()) {
         let h = resp.headers_mut();
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
         h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("authorization, content-type, x-api-key, anthropic-version"),
+            requested.unwrap_or(HeaderValue::from_static("authorization, content-type, x-api-key, anthropic-version, anthropic-beta")),
         );
+        h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        h.append(header::VARY, HeaderValue::from_static("Origin"));
     }
     resp
 }
@@ -343,7 +355,7 @@ fn capabilities(model: &ClientModel, threshold: Option<u64>, fixed_effort: bool)
     let threshold = threshold.or(model.remote_threshold);
     let input = model.context.zip(threshold).and_then(|(size, target)| crate::opencode::input_window(size, target, &Value::Null).1);
     let mut info = json!({
-        "mode":"chat", "supports_function_calling":true,
+        "mode":"chat", "supports_function_calling":model.supports_tools(),
         "supports_reasoning":!fixed_effort && model.reasoning.is_some()
     });
     info["lmm"] = json!({"name":model.name, "threshold":threshold, "input":input});
@@ -470,6 +482,16 @@ fn request_error(e: anyhow::Error, remote: bool) -> Response {
     if e.is::<ModelUnavailable>() {
         return err(StatusCode::NOT_FOUND, "model not available");
     }
+    // Same status as any failed automatic load, so existing clients behave as before,
+    // with a code they can tell apart. Shared devices get the fixed text only.
+    if let Some(short) = e.downcast_ref::<NotEnoughMemory>() {
+        let message = if remote { "not enough memory to load this model right now".to_string() } else { short.to_string() };
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":{"message":message, "type":"lmm_error", "code":"not_enough_memory"}})),
+        )
+            .into_response();
+    }
     err(StatusCode::SERVICE_UNAVAILABLE, if remote { "engine unavailable".to_string() } else { e.to_string() })
 }
 
@@ -548,10 +570,7 @@ fn inference_fields(v: &Value, chat: bool) -> bool {
         }
     }
     if let Some(options) = fields.get("options").and_then(Value::as_object) {
-        if !options
-            .keys()
-            .all(|k| matches!(k.as_str(), "temperature" | "top_p" | "top_k" | "min_p" | "seed" | "stop" | "num_predict" | "repeat_penalty"))
-        {
+        if !options.keys().all(|k| OLLAMA_SAMPLING.iter().any(|(from, _)| from == k) || OLLAMA_LOAD_OPTIONS.contains(&k.as_str())) {
             return false;
         }
     }
@@ -748,7 +767,7 @@ async fn test_chat(State(mgr): State<Shared>, Path(id): Path<String>, Json(test)
     tracker.mark_test(test_id.clone());
     tracker.estimate_prompt(&body);
     tracker.set_log_mark(inst.logs.total());
-    let mut response = relay(req, tracker, inst, false).await;
+    let mut response = relay(req, tracker, inst, false, Duration::from_secs(300)).await;
     response.headers_mut().insert("x-lmm-test-id", test_id.parse().unwrap());
     response.headers_mut().insert("x-lmm-load-ms", load_ms.to_string().parse().unwrap());
     response
@@ -777,6 +796,11 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     if remote && !inference_fields(&v, chat) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
     }
+    let anthropic = suffix.starts_with("/messages");
+    // Check before loading: in single-model mode a load would stop the model another client is using.
+    if anthropic && mgr.serves_api(&model, remote, "anthropic").await == Some(false) {
+        return no_messages_api(&mgr, &model).await;
+    }
     let mut reasoning = None;
     let lease = if chat {
         chat_instance(&mgr, &model, remote, &mut v, false).await
@@ -792,7 +816,6 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
         Ok(i) => i,
         Err(e) => return request_error(e, remote),
     };
-    let anthropic = suffix.starts_with("/messages");
     if anthropic && !inst.api.iter().any(|a| a == "anthropic") {
         return err(StatusCode::BAD_REQUEST, format!("{} runs on {}, which has no Anthropic Messages API", inst.model_id, inst.engine_id));
     }
@@ -805,7 +828,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
         }
         obj.insert("model".into(), Value::String(inst.upstream_model.read().await.clone()));
     }
-    let mut req = mgr.http.post(format!("{}{}", inst.base_url, suffix)).timeout(Duration::from_secs(3600)).json(&v);
+    let mut req = mgr.http.post(format!("{}{}", inst.base_url, suffix)).json(&v);
     for h in ["anthropic-version", "anthropic-beta"] {
         if let Some(val) = headers.get(h) {
             req = req.header(h, val);
@@ -818,7 +841,16 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     let mut tracker = inst.monitor.begin(if anthropic { "anthropic" } else { "openai" }, &format!("/v1{suffix}"), stream);
     tracker.estimate_prompt(&v);
     tracker.set_log_mark(inst.logs.total());
-    relay(req, tracker, inst, remote).await
+    let idle = mgr.stream_idle_timeout().await;
+    relay(req, tracker, inst, remote, idle).await
+}
+
+async fn no_messages_api(mgr: &Manager, model: &str) -> Response {
+    let engine = match mgr.instances.read().await.get(model) {
+        Some(i) => i.engine_id.clone(),
+        None => mgr.entry(model).await.and_then(|e| e.engines.first().cloned()).unwrap_or_else(|| "its engine".into()),
+    };
+    err(StatusCode::BAD_REQUEST, format!("{model} runs on {engine}, which has no Anthropic Messages API"))
 }
 
 // Some engines send an error event after HTTP 200. Never proxy diagnostics
@@ -864,9 +896,22 @@ fn public_event(line: &[u8], output: &mut Vec<u8>) {
     }
 }
 
+/// Sends the request, waiting at most `idle` for the engine to start answering.
+async fn send_within(req: reqwest::RequestBuilder, idle: Duration) -> Result<reqwest::Response, String> {
+    match tokio::time::timeout(idle, req.send()).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err(idle_message(idle)),
+    }
+}
+
+fn idle_message(idle: Duration) -> String {
+    format!("engine sent nothing for {} s", idle.as_secs())
+}
+
 /// Passes the engine's answer through while the tracker reads speed and token counts from it.
-async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: RequestLease, remote: bool) -> Response {
-    match req.send().await {
+/// A stream may run for hours; it only stops when the engine sends nothing for `idle`.
+async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: RequestLease, remote: bool, idle: Duration) -> Response {
+    match send_within(req, idle).await {
         Err(e) => {
             t.fail(format!("engine did not answer: {e}"));
             t.finish();
@@ -880,7 +925,7 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
             let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             t.set_status(status.as_u16());
             if remote && !status.is_success() {
-                let detail = up.json::<Value>().await.ok();
+                let detail = tokio::time::timeout(idle, up.json::<Value>()).await.ok().and_then(Result::ok);
                 t.fail("upstream rejected inference request");
                 t.finish();
                 return remote_rejection(status, detail.as_ref());
@@ -892,7 +937,7 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
                 .unwrap_or(HeaderValue::from_static("application/json"));
             let content_type = ct.to_str().unwrap_or("");
             if remote && !content_type.contains("event-stream") {
-                let Ok(value) = up.json::<Value>().await else {
+                let Ok(Ok(value)) = tokio::time::timeout(idle, up.json::<Value>()).await else {
                     t.fail("invalid engine response");
                     t.finish();
                     return err(StatusCode::SERVICE_UNAVAILABLE, "invalid engine response");
@@ -914,7 +959,15 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
                 loop {
                     let part = tokio::select! {
                         _ = tx.closed() => return,
-                        part = s.next() => part,
+                        part = tokio::time::timeout(idle, s.next()) => part,
+                    };
+                    let Ok(part) = part else {
+                        // Drop the connection, so the client doesn't take a cut-off answer for a whole one.
+                        t.fail(idle_message(idle));
+                        let _ = tx.send(Err(std::io::Error::other(idle_message(idle)))).await;
+                        tap.end(&mut t);
+                        t.finish();
+                        return;
                     };
                     let Some(part) = part else { break };
                     match part {
@@ -1064,7 +1117,10 @@ async fn ollama_show(State(mgr): State<Shared>, remote: bool, body: Bytes) -> Re
         }
         clients::local_model(&mgr, name, "", Client::OpenCode).await
     };
-    let mut capabilities = vec!["completion", "tools"];
+    let mut capabilities = vec!["completion"];
+    if model.supports_tools() {
+        capabilities.push("tools");
+    }
     if model.vision == Some(true) {
         capabilities.push("vision");
     }
@@ -1086,6 +1142,38 @@ async fn ollama_show(State(mgr): State<Shared>, remote: bool, body: Bytes) -> Re
     }
     Json(show).into_response()
 }
+
+/// Ollama `options` that map onto request fields of the OpenAI body.
+const OLLAMA_SAMPLING: [(&str, &str); 10] = [
+    ("temperature", "temperature"),
+    ("top_p", "top_p"),
+    ("top_k", "top_k"),
+    ("min_p", "min_p"),
+    ("seed", "seed"),
+    ("stop", "stop"),
+    ("num_predict", "max_tokens"),
+    ("repeat_penalty", "repeat_penalty"),
+    ("presence_penalty", "presence_penalty"),
+    ("frequency_penalty", "frequency_penalty"),
+];
+
+/// Ollama `options` that only matter when Ollama itself loads a model. Clients such
+/// as Open WebUI and Continue send them by default. The engine's own launch
+/// parameters decide these here, so they are ignored rather than rejected.
+const OLLAMA_LOAD_OPTIONS: [&str; 12] = [
+    "num_ctx",
+    "num_gpu",
+    "num_thread",
+    "num_batch",
+    "num_keep",
+    "main_gpu",
+    "low_vram",
+    "use_mmap",
+    "use_mlock",
+    "numa",
+    "f16_kv",
+    "vocab_only",
+];
 
 fn ollama_to_openai(v: &Value, generate: bool) -> Value {
     let mut messages: Vec<Value> = Vec::new();
@@ -1133,17 +1221,7 @@ fn ollama_to_openai(v: &Value, generate: bool) -> Value {
         "stream": v["stream"].as_bool().unwrap_or(true),
     });
     let o = &v["options"];
-    let map = [
-        ("temperature", "temperature"),
-        ("top_p", "top_p"),
-        ("top_k", "top_k"),
-        ("min_p", "min_p"),
-        ("seed", "seed"),
-        ("stop", "stop"),
-        ("num_predict", "max_tokens"),
-        ("repeat_penalty", "repeat_penalty"),
-    ];
-    for (from, to) in map {
+    for (from, to) in OLLAMA_SAMPLING {
         if !o[from].is_null() {
             body[to] = o[from].clone();
         }
@@ -1198,7 +1276,8 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     }
     oa["model"] = Value::String(inst.upstream_model.read().await.clone());
     let stream = oa["stream"].as_bool().unwrap_or(true);
-    let mut req = mgr.http.post(format!("{}/chat/completions", inst.base_url)).timeout(Duration::from_secs(3600)).json(&oa);
+    let mut req = mgr.http.post(format!("{}/chat/completions", inst.base_url)).json(&oa);
+    let idle = mgr.stream_idle_timeout().await;
     if let Some(k) = &inst.api_key {
         req = req.bearer_auth(k);
     }
@@ -1206,7 +1285,7 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     let mut t = inst.monitor.begin("ollama", if generate { "/api/generate" } else { "/api/chat" }, stream);
     t.estimate_prompt(&oa);
     t.set_log_mark(inst.logs.total());
-    let up = match req.send().await {
+    let up = match send_within(req, idle).await {
         Ok(r) => r,
         Err(e) => {
             t.fail(format!("engine did not answer: {e}"));
@@ -1220,7 +1299,7 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     t.set_status(up.status().as_u16());
     if !up.status().is_success() {
         let st = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let text = up.text().await.unwrap_or_default();
+        let text = tokio::time::timeout(idle, up.text()).await.ok().and_then(Result::ok).unwrap_or_default();
         let detail = serde_json::from_str(&text).ok();
         let message = monitor::error_text(detail.as_ref(), text.as_bytes());
         t.fail(message.clone());
@@ -1237,17 +1316,18 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     };
 
     if !stream {
-        let r: Value = match up.json().await {
-            Ok(r) => r,
-            Err(e) => {
-                t.fail(format!("engine answer is not JSON: {e}"));
-                t.finish();
-                if remote {
-                    return err(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable");
+        let r: Value =
+            match tokio::time::timeout(idle, up.json()).await.map_err(|_| idle_message(idle)).and_then(|r| r.map_err(|e| e.to_string())) {
+                Ok(r) => r,
+                Err(e) => {
+                    t.fail(format!("engine answer is not JSON: {e}"));
+                    t.finish();
+                    if remote {
+                        return err(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable");
+                    }
+                    return err(StatusCode::BAD_GATEWAY, e);
                 }
-                return err(StatusCode::BAD_GATEWAY, e.to_string());
-            }
-        };
+            };
         if remote && engine_error(&r) {
             t.fail("inference request failed");
             t.finish();
@@ -1291,7 +1371,13 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
         'outer: loop {
             let part = tokio::select! {
                 _ = tx.closed() => return,
-                part = s.next() => part,
+                part = tokio::time::timeout(idle, s.next()) => part,
+            };
+            let Ok(part) = part else {
+                t.fail(idle_message(idle));
+                t.finish();
+                let _ = tx.send(send(json!({"error":"inference request failed"}))).await;
+                return;
             };
             let Some(part) = part else { break };
             let part = match part {
@@ -2768,6 +2854,88 @@ async fn job_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Response 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_ollama_requests_may_carry_load_options() {
+        let body = json!({"model":"m","messages":[],"options":{"num_ctx":8192,"num_gpu":99,"use_mmap":true,"temperature":0.2,"presence_penalty":0.5}});
+        assert!(inference_fields(&body, false));
+        let oa = ollama_to_openai(&body, false);
+        assert_eq!(oa["temperature"], 0.2);
+        assert_eq!(oa["presence_penalty"], 0.5);
+        assert!(oa.get("num_ctx").is_none() && oa.get("num_gpu").is_none());
+        // Anything else is still refused.
+        assert!(!inference_fields(&json!({"model":"m","options":{"main_gpu_layers":1}}), false));
+        assert!(!inference_fields(&json!({"model":"m","options":{"num_ctx":1,"template":"x"}}), false));
+    }
+
+    #[test]
+    fn tool_support_is_reported_as_known() {
+        let mut model = ClientModel { name: "m".into(), ..Default::default() };
+        assert_eq!(capabilities(&model, None, false)["supports_function_calling"], true);
+        model.tools = Some(false);
+        assert_eq!(capabilities(&model, None, false)["supports_function_calling"], false);
+        // A receiver reads it back; a 1.1 sharer's constant true stays true.
+        let row = listed_model("m", "splash", capabilities(&model, None, false), None);
+        assert_eq!(ClientModel::remote(&row).unwrap().tools, Some(false));
+        let mut entry = crate::detect::CatalogEntry {
+            id: "m".into(),
+            display_name: "M".into(),
+            format: crate::detect::ModelFormat::Gguf,
+            path: None,
+            shard_count: 1,
+            size_bytes: 0,
+            source: "folder".into(),
+            repo: None,
+            model_ref: None,
+            gguf: Some(crate::detect::gguf::GgufInfo { template_tools: Some(false), ..Default::default() }),
+            quant: None,
+            is_draft: false,
+            mmproj: None,
+            draft_candidates: vec![],
+            engines: vec![],
+            preferred_engine: None,
+        };
+        assert_eq!(ClientModel::new(&entry, None, "splash", &[]).tools, Some(false));
+        assert_eq!(ClientModel::new(&entry, None, "llamacpp", &[]).tools, Some(true));
+        entry.gguf = None;
+        assert_eq!(ClientModel::new(&entry, None, "splash", &[]).tools, None);
+    }
+
+    #[test]
+    fn cors_echoes_the_preflight_headers_and_varies_by_origin() {
+        let asked = HeaderValue::from_static("x-stainless-os, anthropic-dangerous-direct-browser-access, content-type");
+        let resp = cors(Response::new(Body::empty()), Some("http://app.example"), Some(asked.clone()));
+        let h = resp.headers();
+        assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], "http://app.example");
+        assert_eq!(h[header::ACCESS_CONTROL_ALLOW_HEADERS], asked);
+        assert_eq!(h[header::ACCESS_CONTROL_MAX_AGE], "600");
+        assert_eq!(h[header::VARY], "Origin");
+        let plain = cors(Response::new(Body::empty()), None, None);
+        assert!(plain.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+
+    #[tokio::test]
+    async fn not_enough_memory_keeps_503_and_adds_a_code() {
+        let short = || {
+            anyhow::Error::new(NotEnoughMemory {
+                model_id: "m".into(),
+                needed_bytes: 1 << 34,
+                in_use_bytes: 0,
+                budget_bytes: 1 << 33,
+                would_unload: vec![],
+            })
+        };
+        let (status, v) = body(request_error(short(), true)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v["error"]["code"], "not_enough_memory");
+        assert!(!v["error"]["message"].as_str().unwrap().contains("GiB"));
+        let (status, v) = body(request_error(short(), false)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v["error"]["code"], "not_enough_memory");
+        assert!(v["error"]["message"].as_str().unwrap().contains("GiB"));
+        let (_, v) = body(request_error(anyhow::anyhow!("boom"), true)).await;
+        assert!(v["error"].get("code").is_none());
+    }
 
     #[test]
     fn page_loads_every_served_script_in_order() {

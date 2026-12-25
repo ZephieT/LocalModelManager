@@ -56,8 +56,8 @@ fn provider(cfg: &AppConfig, models: Map<String, Value>) -> Value {
 
 fn model_config(available: BTreeMap<String, ClientModel>) -> Result<Map<String, Value>> {
     let mut models = Map::new();
-    for (id, ClientModel { name, context, vision, explicit_variants, reasoning, .. }) in available {
-        let mut model = json!({"capabilities":{"tools":true}});
+    for (id, ClientModel { name, context, vision, tools, explicit_variants, reasoning, .. }) in available {
+        let mut model = json!({"capabilities":{"tools":tools != Some(false)}});
         if let Some(vision) = vision {
             model["capabilities"]["input"] = if vision { json!(["text", "image"]) } else { json!(["text"]) };
         }
@@ -362,6 +362,7 @@ mod tests {
             name: "Test".into(),
             context: Some(51200),
             vision: None,
+            tools: None,
             explicit_variants: true,
             remote_threshold: None,
             reasoning: crate::reasoning::Reasoning::from_template(template, None),

@@ -40,6 +40,10 @@ pub struct AppConfig {
     pub probe_ports: Vec<u16>,
     /// Seconds to wait for a backend to become ready after it starts.
     pub load_timeout_secs: u64,
+    /// A request to an engine is stopped when the engine sends nothing for this many
+    /// seconds (including the wait for the first token). A stream that keeps
+    /// producing tokens is never cut off, however long it runs.
+    pub stream_idle_timeout_secs: u64,
     /// Fraction of total memory the app plans to use for models (0.0 to 1.0).
     pub memory_budget_fraction: f64,
     /// How many models this app keeps loaded at once. 1 (the default) unloads the
@@ -65,6 +69,7 @@ impl Default for AppConfig {
             cors_origins: Vec::new(),
             probe_ports: vec![8000, 8080, 1234, 11434, 10000],
             load_timeout_secs: 600,
+            stream_idle_timeout_secs: 600,
             memory_budget_fraction: 0.85,
             max_loaded_models: 1,
             custom_models: Vec::new(),
