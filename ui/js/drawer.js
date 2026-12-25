@@ -29,7 +29,7 @@ function showTab(t) {
   tab = t;
   $("#d-body").scrollTop = 0;
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
-  $("#drawer-panel").classList.toggle("wide", t === "monitor");
+  $("#drawer-panel").classList.toggle("wide", t === "monitor" || t === "tune");
   if (t === "monitor") renderMonitor();
   if (t === "test") renderTestChat();
   if (t === "params") renderParams();

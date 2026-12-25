@@ -410,6 +410,9 @@ a.btn { display: inline-block; text-decoration: none; }
 
 /* Speed test and tuning results */
 .bad-text { color: var(--bad); }
+.tune-count { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.tune-now { flex-wrap: nowrap; }
+.tune-now .btn { flex: none; }
 .tune-headline { font-weight: 600; margin: 4px 0; }
 .tune-table { margin-top: 10px; }
 .tune-table td:first-child, .tune-record td { white-space: normal; }
