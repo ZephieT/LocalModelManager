@@ -220,6 +220,14 @@ impl Manager {
         list
     }
 
+    /// Drops the last scan, so the next look at the budget reads the processes again. A
+    /// load right after the user quit another program must not be refused for its memory.
+    pub(crate) async fn recheck_other_programs(&self) {
+        if !cfg!(test) {
+            *self.others.last.lock().await = None;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn set_other_programs(&self, list: &[(&str, u64)]) {
         let list = list.iter().map(|(n, b)| OtherProgram { name: n.to_string(), memory_bytes: *b, processes: vec![] }).collect();

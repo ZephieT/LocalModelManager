@@ -206,6 +206,12 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
         Client::OpenWebUi => {
             let old = previous.as_ref().map(|link| (link.path.clone(), link.url.clone()));
             let mut last = previous.as_ref().map(|link| link.web.clone()).unwrap_or_default();
+            // The menu lists the levels, not the default. A running model's default comes from its
+            // command line and is unknown otherwise, so comparing it would write a new version of
+            // the model into Open WebUI on every load and unload.
+            for reasoning in models.values_mut().filter_map(|m| m.reasoning.as_mut()).chain(last.reasoning.values_mut()) {
+                reasoning.forget_default();
+            }
             // Hidden models retain their last successful write until they reappear.
             last.thresholds.retain(|id, _| thresholds.contains_key(id) || models.get(id).is_none_or(|m| m.remote_threshold.is_some()));
             let unchanged = models.iter().all(|(id, model)| {
@@ -330,4 +336,48 @@ pub async fn watch(mgr: Arc<Manager>) {
 fn is_busy(err: &anyhow::Error) -> bool {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     matches!(err.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()), Some(DatabaseBusy | DatabaseLocked))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::tests::test_manager;
+
+    // A model with a default effort on its command line used to get a new version in
+    // Open WebUI each time it was loaded or unloaded.
+    #[tokio::test]
+    async fn a_known_default_effort_does_not_rewrite_the_model_in_open_webui() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 32 << 30);
+        let path = dir.path().join("webui.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE config(key TEXT PRIMARY KEY, value JSON NOT NULL, updated_at INTEGER);
+            CREATE TABLE user(id TEXT,role TEXT);
+            CREATE TABLE chat(id TEXT);
+            CREATE TABLE model(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,base_model_id TEXT,params TEXT,
+                meta TEXT,version_id TEXT,is_active INTEGER,created_at INTEGER,updated_at INTEGER);
+            CREATE TABLE model_history(id TEXT PRIMARY KEY,model_id TEXT,parent_id TEXT,snapshot JSON,user_id TEXT,
+                commit_message TEXT,created_at INTEGER);
+            INSERT INTO user VALUES('user','admin');
+            INSERT INTO config VALUES ('openai.enable','true',1),('openai.api_base_urls','[]',1),
+                ('openai.api_keys','[]',1),('openai.api_configs','{}',1);"#,
+        )
+        .unwrap();
+        mgr.config.write().await.open_webui_db = Some(path);
+        let reasoning = Reasoning::from_template("{% if reasoning_effort not in ['off', 'high'] %}", None);
+        assert!(reasoning.is_some());
+        mgr.catalog.write().await[0].gguf = Some(crate::detect::gguf::GgufInfo { reasoning, ..Default::default() });
+        let versions = || db.query_row("SELECT count(*) FROM model_history", [], |r| r.get::<_, i32>(0)).unwrap();
+
+        let enable = Action::Apply { target: None, enable: true };
+        assert_eq!(configure(&mgr, Client::OpenWebUi, enable).await.unwrap()["state"], "current");
+        assert_eq!(versions(), 1);
+        for args in [vec!["--reasoning-effort".into(), "high".into()], vec![]] {
+            mgr.profiles.write().await.entry("big".into()).or_default().load.extra_args = args;
+            configure(&mgr, Client::OpenWebUi, Action::Refresh).await.unwrap();
+            assert_eq!(configure(&mgr, Client::OpenWebUi, Action::Preview).await.unwrap()["state"], "current");
+            assert_eq!(versions(), 1);
+        }
+    }
 }

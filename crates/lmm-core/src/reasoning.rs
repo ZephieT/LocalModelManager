@@ -86,6 +86,11 @@ impl Reasoning {
         self
     }
 
+    /// For comparing only what the model offers.
+    pub fn forget_default(&mut self) {
+        self.default = None;
+    }
+
     pub fn ollama_thinking(&self) -> Option<Value> {
         let default = self.default.as_deref()?;
         let value = |id: &str| match id {

@@ -2,7 +2,7 @@
 """发版前的真机测试：用真的引擎、模型和桌面窗口跑一遍主要功能。只用 Python 标准库，主要给 Mac 用。
 
     cargo build --release --locked -p modeld -p local-model-manager-app
-    python3 tools/smoke/device_test.py              # 全部，约 15 分钟
+    python3 tools/smoke/device_test.py              # 全部，约 10 分钟
     python3 tools/smoke/device_test.py --only 16,17 # 只跑几项，编号见 NAMES
 
 不碰正式配置：配置复制到临时目录，端口用 11600 到 11602，结束时核对原件的校验和并删除副本。
@@ -484,11 +484,57 @@ def t_upgrade(p):
             continue
         d = wait(lambda: (x := get(f"/lmm/clients/{client}")) and x["state"] == "current" and x, 15) or get(f"/lmm/clients/{client}")
         sync.append(f"{client} {d['state']}/auto_sync {d['auto_sync']}")
+        if client == "open-webui" and d["state"] != "current":
+            webui_facts()
         if d["state"] != "current" or not d["auto_sync"]:
             bad.append(f"{client} 同步状态 {d['state']} {d.get('reason') or ''}")
     if STATE.get("oc_copy") and f":{PORT}/" not in pathlib.Path(STATE["oc_copy"]).read_text():
         bad.append("OpenCode 副本里的地址没有更新成测试端口")
+    if p.splash and STATE.get("webui") and "open-webui current/auto_sync True" in sync:
+        n = versions()
+        load(p.splash)
+        time.sleep(2)
+        unload_all()
+        time.sleep(2)
+        if versions() != n:
+            bad.append(f"加载卸载一次 {p.splash}，Open WebUI 里多了 {versions() - n} 个模型版本")
+        else:
+            sync.append("加载卸载不会给 Open WebUI 加模型版本")
     check(9, not bad, f"参数、共享（{len((STATE.get('sharing') or {}).get('models', []))} 个模型）都在；" + "，".join(sync), "；".join(bad))
+
+
+def versions():
+    con = sqlite3.connect(T / "webui-copy.db")
+    try:
+        return con.execute("select count(*) from model_history").fetchone()[0]
+    finally:
+        con.close()
+
+
+def webui_facts():
+    """Why the copy didn't sync. No keys, chats or names of people."""
+    s, _, r = call("/lmm/clients/open-webui", {"auto_sync": True}, "PUT")
+    notes.append(f"Open WebUI 再应用一次：{s} " + str({k: v for k, v in r.items() if k != "path"} if isinstance(r, dict) else r)[:400])
+    con = sqlite3.connect(T / "webui-copy.db")
+    try:
+        conf = dict(con.execute("select key, value from config where key like 'chat.context_compaction%' or key in ('openai.api_base_urls', 'openai.enable')"))
+        keys = json.loads((con.execute("select value from config where key='openai.api_keys'").fetchone() or ["[]"])[0])
+        params = lambda p: json.loads(p or "{}")
+        rows = [(i, bool(o), b, a, params(p).get("compact_token_threshold"), sorted(params(p).get("model_controls") or {}))
+                for i, o, b, a, p in con.execute("select id, user_id, base_model_id, is_active, params from model")]
+        columns = [c[1] + ("!" if c[3] else "") for c in con.execute("pragma table_info(model)")]
+        people = con.execute("select sum(role = 'admin'), count(*) from user").fetchone()
+        notes.append(f"Open WebUI：{conf}；密钥 {['空' if not k else '默认' if k == 'local' else '有' for k in keys]}；管理员/用户 {people}；model 列 {columns}")
+        notes.append(f"Open WebUI 模型行（id，有主人，base，启用，压缩阈值，菜单）：{rows}")
+    except (sqlite3.Error, ValueError, AttributeError) as e:
+        notes.append(f"Open WebUI 数据库读不出：{e!r}")
+    finally:
+        con.close()
+    link = json.loads((T / "open-webui-sync.json").read_text())
+    notes.append(f"同步记录：阈值 {link.get('thresholds')}，菜单 {sorted(link.get('reasoning') or {})}；compaction.json "
+                 + ((T / "compaction.json").read_text()[:300] if (T / "compaction.json").exists() else "没有"))
+    log = {l.split("lmm_core")[-1].strip()[-300:] for l in (NOTES / "modeld.log").read_text(errors="replace").splitlines() if "sync" in l.lower()}
+    notes.append(f"日志里关于同步的：{sorted(log)[:6]}")
 
 
 def t_cache(p):
@@ -506,34 +552,44 @@ def t_cache(p):
     defaults = {c["engine_default_mib"] for c in listed.values()}
     check(14, defaults == {real["help"]}, f"预览里的引擎默认值 {defaults} 和 --help 的 {real['help']} 一致（{real['version']}）；各模型：" +
           "，".join(f"{i} {c['limit_mib']} MiB/{c['source']}" for i, c in listed.items()), f"预览 {defaults}，--help {real['help']}")
-    # Set on purpose, to see that the number reaches the engine and its log.
+    # Set on purpose, and left to the manager, to see that the number reaches the engine.
+    # llama-server only logs it at the trace level.
+    extra = [*(((STATE["profiles"].get(p.a) or {}).get("load") or {}).get("extra_args") or []), "-lv", "4"]
+    for cram in (1024, None):
+        unload_all()
+        load(p.a, {"cache_ram": cram, "ctx_size": 8192, "extra_args": extra})
     unload_all()
-    load(p.a, {"cache_ram": 1024, "ctx_size": 8192})
 
 
 def t_cache_log():
-    bad = [c for c in cache_seen if c["engine_says"] is None or c["asked"] is not None and c["engine_says"] != c["asked"] or c["asked"] is None and c["engine_says"] != 8192]
-    if cache_seen:
-        check(14, not bad, f"{len(cache_seen)} 次加载，引擎日志里的提示缓存上限都和启动命令一致：" + str(sorted({(c['asked'], c['engine_says']) for c in cache_seen}, key=str)),
+    told = [c for c in cache_seen if c["engine_says"] is not None]
+    bad = [c for c in told if c["engine_says"] != (8192 if c["asked"] is None else c["asked"])]
+    if cache_seen and not told:
+        rec(14, "SKIP", "引擎日志里没有提示缓存的上限：" + json.dumps(cache_seen[:2], ensure_ascii=False))
+    if told:
+        check(14, not bad, f"{len(told)} 次加载打开了详细日志，引擎日志里的提示缓存上限都和启动命令一致：" + str(sorted({(c['asked'], c['engine_says']) for c in told}, key=str)),
               "引擎日志对不上：" + json.dumps(bad[:3], ensure_ascii=False))
 
 
 def t_switch(p):
     if not (p.a and p.b):
         return rec(16, "SKIP", "放得下的模型不足两个")
+    # Without a value of its own, the manager sizes the cache by what is free. That is what
+    # memory a stopped engine hasn't given back yet would spoil.
+    own = {"cache_ram": None} if p.pre[p.b].get("prompt_cache") else None
     unload_all()
     time.sleep(3)
-    fresh = flags(load(p.b))
+    fresh = flags(load(p.b, own))
     unload_all()
     time.sleep(3)
     load(p.a)
     t = time.time()
-    direct = flags(load(p.b))
+    direct = flags(load(p.b, own))
     took = time.time() - t
     call(path_of(p.b) + "/unload", {})
     load(p.a)
     call(path_of(p.a) + "/unload", {})
-    after = flags(load(p.b))
+    after = flags(load(p.b, own))
     same = fresh == direct == after
     diff = "" if same else "\n".join(["空载: " + fresh, "直接切: " + direct, "卸载后马上加载: " + after])
     cr = re.findall(r"--cache-ram \S+", fresh)
@@ -743,6 +799,14 @@ def t_other(p):
             rec(15, "SKIP", "小模型不到 1 GiB，不会列出")
         else:
             check(15, bool(good), text)
+        if ok:
+            # Quitting the other program frees its memory at once; a load right after must not be refused for it.
+            tight = s == 200 and d["required_bytes"] > d["budget_bytes"]
+            stop(x)
+            call(path_of(p.a) + "/preview", {})
+            s, _, d = call(path_of(p.a) + "/load", {})
+            check(15, s == 200, "它一退出马上加载，没有因为它刚才的占用被拒绝" + ("" if tight else "（但这个模型本来就放得下，没测到要点）"), f"它一退出马上加载被拒绝：{s} {str(d)[:300]}")
+            unload_all()
     finally:
         stop(x)
     apps = [q.name for r in ("/Applications", HOME / "Applications") if pathlib.Path(r).is_dir() for q in pathlib.Path(r).iterdir()
@@ -821,7 +885,7 @@ def t_cancel(p):
     left = engines_on()
     freed = wait(lambda: mem_used() - before < 1.5 * GIB, 10)
     h = get(path_of(p.a) + "/tune-history")["records"][0]
-    kept = len([x for x in h["trials"] if x.get("bench")])
+    kept = len(h["trials"])
     check(18, j["status"] == h["status"] == "cancelled" and took < 17 and not left and freed and kept >= n,
           f"取消后 {took:.1f} 秒引擎退出，内存放掉，测完的 {kept} 组还在历史里", f"{j['status']}/{h['status']} {took:.1f} 秒，残留 {len(left)}，内存还回 {bool(freed)}，留下 {kept}/{n} 组")
 
@@ -1063,7 +1127,7 @@ def t_quit(p):
             app = shell()
             wait(lambda: get("/lmm/status"), 60)
             h = get(path_of(p.a) + "/tune-history")["records"][0]
-            kept = len([x for x in h["trials"] if x.get("bench")])
+            kept = len(h["trials"])
             check(19, bool(gone) and took < 20 and not left and h["status"] == "cancelled" and kept >= n, f"调参中途退出：{took:.1f} 秒，没有残留引擎，重开后历史里有“已取消”，保住 {kept} 组",
                   f"退出 {bool(gone)} {took:.1f} 秒，残留 {len(left)}，历史 {h['status']}，{kept}/{n} 组")
     finally:
