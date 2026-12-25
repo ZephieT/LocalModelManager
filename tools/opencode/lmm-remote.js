@@ -28,7 +28,7 @@ function readModel(row) {
   const info = row?.model_info
   if (typeof id !== "string" || !/^[a-zA-Z0-9_.-]+$/.test(id) || !info?.lmm) return []
   const model = Model.Info.default(providerID, Model.ID.make(id))
-  const { name, input, reasoning } = info.lmm
+  const { name, reasoning } = info.lmm
   if (typeof name === "string" && name.trim() && !/[\x00-\x1f\x7f{]/.test(name)) model.name = name
   model.capabilities = {
     tools: info.supports_function_calling === true,
@@ -39,8 +39,8 @@ function readModel(row) {
   const context = info.max_input_tokens
   if (Number.isSafeInteger(context) && context > 0 && context <= 0xffffffff) {
     model.limit.context = context
-    model.limit.output = Math.min(context, model.limit.output)
-    if (Number.isSafeInteger(input) && input > 0 && input <= context) model.limit.input = input
+    const output = info.max_output_tokens
+    model.limit.output = Math.min(context, Number.isSafeInteger(output) && output > 0 ? output : model.limit.output)
   }
   return [model]
 }

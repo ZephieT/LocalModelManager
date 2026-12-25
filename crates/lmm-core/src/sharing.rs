@@ -13,7 +13,10 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::oneshot;
 
-use crate::{clients::ClientModel, config, server, Manager};
+use crate::{
+    clients::{self, ClientModel},
+    config, server, Manager,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SharedModel {
@@ -424,9 +427,7 @@ impl Sharing {
             if self.prefs.models.get(id) == Some(model) {
                 models.push(id);
             }
-            let cap = info.context.map(|size| crate::opencode::input_window(size, 0, &Value::Null).0);
-            capabilities
-                .insert(id, json!({"name":info.name,"context":info.context,"efforts":info.efforts(),"cap":cap,"vision":info.vision}));
+            capabilities.insert(id, json!({"name":info.name,"context":info.context,"efforts":info.efforts(),"vision":info.vision}));
         }
         let urls: Vec<_> = self.listeners.keys().map(|ip| format!("http://{ip}:{port}")).collect();
         let devices: Vec<_> = self
@@ -520,7 +521,8 @@ async fn candidate(mgr: &Manager, id: &str) -> Option<(SharedModel, ClientModel)
         Some(i) if !i.failed.load(std::sync::atomic::Ordering::Relaxed) => ClientModel::running(i)?,
         _ => ClientModel::new(&entry, spec.context, &spec.engine_id, &spec.args),
     };
-    Some((model, info))
+    drop(instances);
+    Some((model, clients::with_saved_output(mgr, id, info).await))
 }
 
 /// Model ids that shared devices know: the approved models and the devices' model lists.
@@ -552,10 +554,6 @@ pub(crate) async fn approved(mgr: &Manager, id: &str) -> Option<(SharedModel, Cl
         }
     });
     Some(result)
-}
-
-pub(crate) async fn approved_local(mgr: &Manager, id: &str) -> Option<(SharedModel, ClientModel)> {
-    checked_candidate(mgr, id, None).await
 }
 
 async fn checked_candidate(mgr: &Manager, id: &str, principal: Option<&Principal>) -> Option<(SharedModel, ClientModel)> {

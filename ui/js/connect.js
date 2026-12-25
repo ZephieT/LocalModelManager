@@ -1,5 +1,5 @@
 "use strict";
-// The connect view: sharing, devices, Open WebUI, OpenCode and compaction.
+// The connect view: sharing, devices, Open WebUI and OpenCode.
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
 function renderConnect() {
@@ -13,7 +13,6 @@ function renderConnect() {
     <div class="glass card" id="sharing"></div>
     <div class="glass card client" id="open-webui"><h3>Open WebUI</h3><p class="muted">正在检查配置…</p></div>
     <div class="glass card client" id="opencode"><h3>OpenCode</h3><p class="muted">正在检查配置…</p></div>
-    <div class="glass card" id="compaction" hidden></div>
     <div class="glass card endpoints"><h3>本机接口地址</h3>
       <dl class="kv">
         <dt>OpenAI</dt><dd><code>${esc(g.openai_base_url)}</code></dd>
@@ -204,7 +203,7 @@ function renderSharing(panel, state, choosing = false) {
           <li>把上方的 OpenCode 地址填入 <code>LiteLLM proxy URL</code>，把设备密钥或通用密钥填入 API key。如果没有地址输入框，请确认预设的 LiteLLM 地址指向同一共享端，并以 <code>/opencode</code> 或 <code>/opencode/v1</code> 结尾。</li>
           <li>在模型列表中选择 <code>litellm/模型 ID</code> 使用默认设置，或选带 <code>:off</code>、<code>:high</code> 等后缀的条目指定档位。</li>
         </ol>
-        <p class="small muted">列表约每 10 分钟刷新。设置压缩阈值后，OpenCode 显示的是换算后的输入窗口。撤销共享会立即阻止新请求；重新生成密钥后请重新连接。</p>
+        <p class="small muted">列表约每 10 分钟刷新。上下文显示的是共享端实际加载的容量，何时压缩由 OpenCode 自己决定。撤销共享会立即阻止新请求；重新生成密钥后请重新连接。</p>
       </details>` : ""}
       ${enabled ? `<div class="row"><h4>设备密钥</h4><span class="spacer"></span>
         <button class="btn small" id="device-add" ${selected.length ? "" : "disabled"}>添加设备</button></div>
@@ -275,7 +274,6 @@ function renderSharing(panel, state, choosing = false) {
     panel.snapshot = "";
     await refreshSharing();
   };
-  renderCompaction();
   if (!enabled) return;
   find("#device-add").onclick = () => editDevice(selected);
   panel.querySelectorAll("[data-manage]").forEach(button => {
@@ -326,82 +324,6 @@ function renderSharing(panel, state, choosing = false) {
 
 setInterval(refreshSharing, 5000);
 setInterval(refreshVisits, 3000);
-
-function renderCompaction() {
-  const panel = $("#compaction");
-  const code = $("#opencode")?.clientData;
-  const web = $("#open-webui")?.clientData;
-  if (!panel || !code || !web) return;
-  const local = code.config?.providers?.lmm?.models || {};
-  const sharing = $("#sharing")?.sharing;
-  const shared = new Set(sharing?.enabled ? sharing.models : []);
-  const models = new Map(Object.entries(local));
-  for (const id of shared) {
-    const info = sharing.capabilities?.[id];
-    if (info) models.set(id, { name: info.name, limit: { context: info.context } });
-  }
-  panel.hidden = !models.size;
-  if (panel.hidden) return;
-  const drafts = new Map(Array.from(panel.querySelectorAll("input")).filter(el => el.value !== el.defaultValue).map(el => [el.name, el.value]));
-  const targets = [web.auto_sync && "Open WebUI", code.auto_sync && "OpenCode"].filter(Boolean);
-  panel.innerHTML = `<h3>上下文压缩阈值</h3>
-    ${Array.from(models, ([id, model]) => {
-      const context = model.limit?.context;
-      const remote = shared.has(id);
-      const onDevice = Object.hasOwn(local, id);
-      const max = Math.min(context ? context - 1 : 0,
-        remote ? (sharing.capabilities?.[id]?.cap ?? 0) : Infinity,
-        onDevice && code.auto_sync ? (code.caps?.[id] ?? 0) : Infinity, onDevice && web.auto_sync ? (web.cap ?? Infinity) : Infinity);
-      const value = code.thresholds?.[id];
-      const inherited = code.remote_thresholds?.[id];
-      const existing = web.thresholds?.[id];
-      const note = !context ? "未知容量" : !max ? "请检查客户端的自动压缩设置" :
-        `容量 ${fmtNum(context)}，阈值上限 ${fmtNum(max)}`;
-      const hint = existing && existing !== (value ?? inherited) ? `Open WebUI 当前为 ${fmtNum(existing)}` : "";
-      return `<form class="threshold-row">
-        <label title="${esc(id)}" for="threshold-${esc(id)}">${esc(model.name || id)}
-          <span class="small muted">${note}${remote ? "，已共享" : ""}</span>
-          ${inherited ? `<span class="small muted">共享端建议 ${fmtNum(inherited)}，本机填写值优先</span>` : ""}
-          ${hint ? `<span class="small muted">${hint}</span>` : ""}</label>
-        <input class="glass-input" id="threshold-${esc(id)}" name="${esc(id)}" type="number" min="1" max="${max}" step="1"
-          placeholder="${esc(inherited || existing || "客户端默认")}" value="${esc(value ?? "")}" ${!max && !value ? "disabled" : ""}>
-        <span class="small muted">tokens</span><button class="btn small" ${!max && !value ? "disabled" : ""}>保存</button>
-      </form>`;
-    }).join("")}
-    <div class="small muted">${targets.length ? "本机同步到 " + targets.join(" 和 ") : "本机自动同步已关闭"}。${shared.size ? "远程 OpenCode 会在刷新列表时获取共享模型的压缩建议。" : ""}清空后保存可停止管理该模型的阈值。</div>`;
-  for (const form of panel.querySelectorAll("form")) {
-    const input = $("input", form);
-    if (drafts.has(input.name)) input.value = drafts.get(input.name);
-    form.onsubmit = async (event) => {
-      event.preventDefault();
-      const threshold = input.value === "" ? null : input.valueAsNumber;
-      if (threshold === null && !input.defaultValue) return toast("请填写压缩阈值");
-      const reset = code.remote_thresholds?.[input.name] ? "清除本机阈值？支持该阈值的客户端将使用共享端建议。" :
-        "停止管理这个模型的压缩阈值？已开启同步的 OpenCode 将恢复默认输入窗口，Open WebUI 保留当前阈值。";
-      if (threshold === null && !await ask(reset, [
-        { label: "停止管理", value: true, primary: true },
-      ])) return;
-      const button = $("button", form);
-      button.disabled = true;
-      try {
-        const result = await api("/lmm/clients/compaction", {
-          method: "PUT", body: { thresholds: { [input.name]: threshold } },
-        });
-        const failed = [["open-webui", "Open WebUI"], ["opencode", "OpenCode"]]
-          .filter(([key]) => !["off", "current"].includes(result[key])).map(([,name]) => name);
-        if (failed.length) toast(`阈值已保存，${failed.join(" 和 ")} 未同步，请检查连接状态。`, 5500);
-        else if (threshold === null) toast("已停止管理该模型的压缩阈值");
-        else toast(targets.length ? "阈值已同步。请刷新 Open WebUI 或重载 OpenCode 配置。" : "阈值已保存");
-        input.defaultValue = input.value;
-        await Promise.all([renderClient($("#open-webui")), renderClient($("#opencode"))]);
-      } catch {
-        toast("无法保存，请检查模型容量、阈值上限和配置权限。", 5000);
-      } finally {
-        button.disabled = false;
-      }
-    };
-  }
-}
 
 function webuiDetails(data) {
   const key = status.gateway.auth_required ? "使用管理器的 API 密钥" : "密钥可留空";
@@ -508,13 +430,12 @@ async function renderClient(card, body = null, recheck = true) {
     return;
   }
   card.clientData = data;
-  if (card.isConnected) renderCompaction();
   const { config, path, state, auto_sync: enabled } = data;
   const provider = config?.providers?.lmm;
   const entries = Object.entries(provider?.models || {});
   const labels = {
     current: "已连接", missing: "未配置", outdated: "有变更", manual: "需手动配置", empty: "暂无可用模型",
-    limited: "压缩阈值受限", unavailable: "无法读取配置", modified: "同步已暂停", not_found: "未找到本机数据库", multiple: "找到多个实例", disabled: "连接已停用",
+    unavailable: "无法读取配置", modified: "同步已暂停", not_found: "未找到本机数据库", multiple: "找到多个实例", disabled: "连接已停用",
     not_detected: "未检测到本机安装",
   };
   const reasons = {
@@ -530,7 +451,6 @@ async function renderClient(card, body = null, recheck = true) {
   };
   const reason = reasons[data.reason];
   const hint = {
-    limited: "请检查自动压缩开关、阈值上限和模型容量。",
     outdated: isCode ? "更新后请重载 OpenCode 配置。" : "更新后请刷新 Open WebUI。",
     manual: isCode ? "请手动合并配置，保留现有服务商。" : "请在 Open WebUI 中手动连接。",
     empty: "请加载模型或开启自动加载。",
@@ -544,7 +464,7 @@ async function renderClient(card, body = null, recheck = true) {
   };
   const canSave = state === "missing" || state === "outdated" || (isCode && state === "not_detected" && entries.length > 0);
   const saveId = isCode ? "oc-save" : "webui-save";
-  const scope = isCode ? "网关地址、模型列表、推理档位、上下文容量和压缩阈值" : "网关地址、推理档位和压缩阈值";
+  const scope = isCode ? "网关地址、模型列表、推理档位和上下文容量" : "网关地址和推理档位";
   card.innerHTML = `
     <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : ""}" title="${state === "current" ? "本机配置一致，尚未测试推理" : ""}">${reason?.[0] || labels[state]}</span></div>
     ${reason || hint[state] ? `<p>${esc(reason?.[1] || hint[state])}</p>` : ""}
@@ -615,7 +535,7 @@ async function renderClient(card, body = null, recheck = true) {
 }
 
 // Only the client cards depend on auto_load (which models they list), so the rest of
-// the view, with any sharing or compaction edits in progress, stays as it is.
+// the view, with any sharing edits in progress, stays as it is.
 document.addEventListener("change", async (e) => {
   if (e.target.id !== "autoload") return;
   const box = e.target;

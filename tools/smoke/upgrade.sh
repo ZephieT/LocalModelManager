@@ -82,6 +82,10 @@ chat() {
   curl -sf "$base/v1/chat/completions" -H 'Content-Type: application/json' \
     -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" | jq -e '.choices[0].message.content' >/dev/null
 }
+# Runs Python on the fake Open WebUI database.
+webui() { { echo 'import json, sqlite3, sys; db = sqlite3.connect(sys.argv[1]); model = sys.argv[2]'; cat; echo 'db.commit()'; } | python3 - "$cfg/webui.db" "$model"; }
+webui_threshold() { webui <<<'print(json.dumps(json.loads(db.execute("SELECT params FROM model WHERE id=?", [model]).fetchone()[0]).get("compact_token_threshold")))'; }
+opencode_limit() { jq ".providers.lmm.models[\"$model\"].limit$1" "$cfg/opencode/opencode.json"; }
 no_issues() { [ "$(curl -sf "$base/lmm/status" | jq '.config_issues | length')" = 0 ]; }
 
 echo "--- $old_tag writes the config"
@@ -89,7 +93,29 @@ start "$old_bin" old1
 put /lmm/settings '{"max_loaded_models":1,"auto_load":true}' >/dev/null
 put "/lmm/models/$model/profile" '{"load":{"ctx_size":2048},"sampling":{"temperature":0.3},"idle_unload_minutes":5}' >/dev/null
 check "old: load and chat" chat
+webui <<'PY'
+db.executescript("""
+CREATE TABLE config(key TEXT PRIMARY KEY, value JSON NOT NULL, updated_at INTEGER);
+CREATE TABLE user(id TEXT, role TEXT);
+CREATE TABLE chat(id TEXT);
+CREATE TABLE model(id TEXT PRIMARY KEY, user_id TEXT, name TEXT, base_model_id TEXT, params TEXT, meta TEXT,
+  version_id TEXT, is_active INTEGER, created_at INTEGER, updated_at INTEGER);
+CREATE TABLE model_history(id TEXT PRIMARY KEY, model_id TEXT, parent_id TEXT, snapshot JSON, user_id TEXT,
+  commit_message TEXT, created_at INTEGER);
+INSERT INTO user VALUES('user', 'admin');
+INSERT INTO config VALUES('openai.enable', 'true', 1), ('openai.api_base_urls', '[]', 1), ('openai.api_keys', '[]', 1),
+  ('openai.api_configs', '{}', 1), ('chat.context_compaction.enable', 'true', 1), ('chat.context_compaction.token_cap', '4096', 1);
+""")
+db.execute("INSERT INTO model(id, user_id, name, params, meta, version_id, is_active) VALUES(?, 'user', 'Test', '{\"temperature\":0.5}', '{}', 'v0', 1)", [model])
+PY
+put /lmm/clients/open-webui/database "{\"path\":\"$cfg/webui.db\"}" >/dev/null
+put /lmm/clients/open-webui '{"auto_sync":true}' >/dev/null
+put /lmm/clients/opencode '{"auto_sync":true}' >/dev/null
 put /lmm/clients/compaction "{\"thresholds\":{\"$model\":1000}}" >/dev/null
+check "old: threshold written to both clients" '[ "$(webui_threshold)" = 1000 ] && [ "$(opencode_limit .input)" != null ]'
+# A cap below the saved threshold used to stop the whole Open WebUI sync.
+webui <<<"db.execute(\"UPDATE config SET value='500' WHERE key='chat.context_compaction.token_cap'\")"
+check "old: the threshold blocks the sync" '[ "$(curl -sf "$base/lmm/clients/open-webui" | jq -r .state)" = limited ]'
 check "old: no config issues" no_issues
 stop
 check "old: settings.json has no schema version" '! jq -e .schema_version "$cfg/settings.json" >/dev/null'
@@ -101,7 +127,10 @@ check "new: no config issues" '[ "$(jq ".config_issues | length" <<<"$status")" 
 check "new: not marked newer" '[ "$(jq .config_schema.newer <<<"$status")" = false ]'
 check "new: api version reported" '[ "$(jq .api_version <<<"$status")" -ge 2 ]'
 check "new: saved parameters kept" '[ "$(curl -sf "$base/lmm/models/$model/profile" | jq .sampling.temperature)" = 0.3 ]'
-check "new: compaction threshold kept" '[ "$(curl -sf "$base/lmm/clients/compaction" | jq ".thresholds[\"$model\"]")" = 1000 ]'
+for _ in $(seq 50); do [ "$(webui_threshold)" = null ] && [ "$(opencode_limit .input)" = null ] && break; sleep 0.1; done
+check "new: threshold handed back to both clients" '[ "$(webui_threshold)" = null ] && [ "$(opencode_limit .input)" = null ]'
+check "new: real capacity synced" '[ "$(opencode_limit .context)" = 2048 ]'
+check "new: Open WebUI in sync" '[ "$(curl -sf "$base/lmm/clients/open-webui" | jq -r .state)" = current ]'
 check "new: load and chat" chat
 put /lmm/settings '{"ui":{"theme":"dark"}}' >/dev/null
 check "new: theme saved" '[ "$(curl -sf "$base/lmm/status" | jq -r .ui.theme)" = dark ]'

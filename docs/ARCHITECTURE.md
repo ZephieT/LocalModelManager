@@ -50,7 +50,7 @@
 | `tune.js` | 抽屉里的「自动调参」：测速、调参进度和取消、结果对比表、历史 |
 | `monitor.js` | 抽屉里的实时监控：统计块和图表，请求表格 `requestTable`（用量页也用） |
 | `usage.js` | 「用量」：按天、模型和设备的合计，请求明细，记录保留多久和清空 |
-| `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode、压缩阈值 |
+| `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode |
 | `engines.js` | 「推理引擎」、外部服务和添加引擎向导 |
 | `system.js` | 「本机状态」：版本和检查更新、系统信息、多模型开关、配置修复 |
 | `main.js` | 启动、按事件刷新和兜底轮询 `tick`，最后加载 |
@@ -85,7 +85,7 @@
 
 `lan_guard` 为每次请求建立独立的 `PRINCIPAL` 与 `VISIT` 作用域。`sharing::approved` 在生成候选前后检查通用密钥或当前设备授权；缺少请求身份时拒绝。流式转发只将访问记录句柄交给 `Tracker`，以便在 HTTP 响应头发出后继续更新完成、失败和停止状态。仅本机可读最近 50 条记录。设备名称来自凭据，接口类型来自路径。
 
-`server.rs` 在 `lan_router` 中将同一个路由挂到 `/variants/v1` 和 `/opencode/v1`。前者供只有模型选择器的 Chat Completions 客户端使用，后者供 OpenCode 内置 LiteLLM 直连。OpenCode 2.5.1 的[发现逻辑](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/litellm.ts)只识别一个上下文窗口和推理布尔值。`variant_catalog` 将压缩建议换算为输入窗口，把每个可选档位列为 `模型ID:档位`。`variant_chat` 将后缀还原为待校验的 `reasoning_effort`，沿用 `checked_instance_for` 的授权和参数校验。档位不进入模型注册表、实例表或普通模型目录。
+`server.rs` 在 `lan_router` 中将同一个路由挂到 `/variants/v1` 和 `/opencode/v1`。前者供只有模型选择器的 Chat Completions 客户端使用，后者供 OpenCode 内置 LiteLLM 直连。OpenCode 2.5.1 的[发现逻辑](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/litellm.ts)只识别一个上下文窗口和推理布尔值。`variant_catalog` 的 `max_input_tokens` 就是实际加载的容量，把每个可选档位列为 `模型ID:档位`。`variant_chat` 将后缀还原为待校验的 `reasoning_effort`，沿用 `checked_instance_for` 的授权和参数校验。档位不进入模型注册表、实例表或普通模型目录。
 
 可选的 `tools/opencode/lmm-remote.js` 随应用编译，由本机管理接口导出。插件只使用 OpenCode 中当前连接的地址和凭据，定时读取共享端的 `/v1/model/info`，在目录变化时重载服务商。配置文件、凭据和其他服务商都由 OpenCode 管理。
 
@@ -257,7 +257,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 
 - 读取时忽略不认识的字段，任何版本都能读别的版本写的文件。只加字段，不改已有字段的含义
 - settings.json 和 profiles.json 保存时保留不认识的字段（`extra`），所以“新版 → 旧版 → 新版”之间，只要旧版是 1.2 以后的，新版写的设置不会丢。1.1 保存时会丢掉它不认识的字段
-- profiles.json、compaction.json 这类以模型 ID 为键的文件不加顶层版本字段，否则旧版会把它当成一个模型
+- profiles.json 这类以模型 ID 为键的文件不加顶层版本字段，否则旧版会把它当成一个模型
 - 程序从不改写已有的 config.toml
 - 读到比自己新的版本时照常读取，保存时保留更高的版本号，`/lmm/status` 的 `config_schema.newer` 为 true，「本机状态」里提示一句
 
@@ -269,7 +269,6 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | --- | --- | --- |
 | `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
 | `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、驻留设置和钉住的模型（`residency`）、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
-| `compaction.json` | 按网关模型 ID 保存客户端压缩阈值，独立于引擎加载参数 | app，在连接页保存时 |
 | `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
 | `profiles.json` | 每个模型保存的参数 | app，用户点“保存”或“采用这组参数”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |

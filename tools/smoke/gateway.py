@@ -67,7 +67,6 @@ def check_discovery(base, client, key):
         if model == B:
             load["mmproj"] = str(HERE / "tiny-test-Q4_K_M.gguf")
         call(base, f"/lmm/models/{model}/profile", {"load": load}, method="PUT")
-    call(base, "/lmm/clients/compaction", {"thresholds": {A: 56000, B: 32000}}, method="PUT")
     call(client, "/v1/model/info", expected=401)
     call(client, "/lmm/clients/opencode/export-plugin", {}, key=key, expected=404)
     info = call(client, "/v1/model/info", key=key)
@@ -75,7 +74,10 @@ def check_discovery(base, client, key):
     assert set(entries) == {A, B}
     assert entries[A]["supported_reasoning_efforts"] == ["off", "low", "high", "xhigh"]
     assert entries[B]["supported_reasoning_efforts"] == ["off", "on"]
-    assert entries[A]["lmm"]["input"] == 72000 and entries[B]["lmm"]["input"] == 48000
+    # Clients get the real capacity and decide themselves when to compact.
+    assert entries[A]["max_input_tokens"] == 81920 and entries[B]["max_input_tokens"] == 51200
+    assert all(set(m["lmm"]) == {"name", "reasoning"} and "max_output_tokens" not in m for m in entries.values())
+    call(base, "/lmm/clients/compaction", expected=400)
     assert all(m["supports_function_calling"] for m in entries.values())
     variants = client + "/variants"
     call(client, f"/v1/models/{A}", expected=401)
@@ -94,9 +96,7 @@ def check_discovery(base, client, key):
         model, separator, level = name.partition(":")
         info = entries[model]
         assert call(variants, "/v1/models/" + name.replace(":", "%3A"), key=key) == row
-        assert row["context_length"] == info["max_input_tokens"]
-        assert row["lmm"]["threshold"] == info["lmm"]["threshold"]
-        assert row["max_input_tokens"] == info["lmm"]["input"]
+        assert row["context_length"] == row["max_input_tokens"] == info["max_input_tokens"]
         assert row["name"] == info["lmm"]["name"] + separator + level
     native = client + "/opencode"
     call(native, "/v1/model/info", expected=401)
@@ -109,15 +109,16 @@ def check_discovery(base, client, key):
     assert set(catalog) == {row["id"] for row in call(native, "/v1/models", key=key)["data"]} == choices
     for name, row in catalog.items():
         model = name.split(":")[0]
-        assert row["max_input_tokens"] == entries[model]["lmm"]["input"]
+        assert row["max_input_tokens"] == entries[model]["max_input_tokens"]
         assert row["supports_function_calling"] and not row["supports_reasoning"]
         assert row["supports_vision"] == (model == B)
-    # Removing a compaction suggestion must expose the full window again,
-    # including on already known choices, without changing the engine plan.
-    call(base, "/lmm/clients/compaction", {"thresholds": {B: None}}, method="PUT")
+    # A saved output limit reaches every choice of the model, and only that model.
+    endpoint = f"/lmm/models/{B}/profile"
+    profile = call(base, endpoint)
+    call(base, endpoint, {**profile, "sampling": {"max_tokens": 8192}}, method="PUT")
     updated = call(native, "/v1/model/info", key=key)["data"]
-    assert {r["model_info"]["max_input_tokens"] for r in updated if r["model_name"].split(":")[0] == B} == {51200}
-    call(base, "/lmm/clients/compaction", {"thresholds": {B: 32000}}, method="PUT")
+    assert {(r["model_name"].split(":")[0], r["model_info"].get("max_output_tokens")) for r in updated} == {(A, None), (B, 8192)}
+    call(base, endpoint, profile, method="PUT")
     call(client, CHAT, chat(A + ":high"), key=key, expected=404)
     call(native, CHAT, chat("private-test-q4_k_m:off"), key=key, expected=404)
     for name in [A + ":medium", A + ":", B + ":high", B + ":on:off"]:
@@ -182,12 +183,15 @@ def check_sync(base, root):
     original["providers"]["lmm"]["name"] = "Manual edit"
     destination.write_text(json.dumps(original))
     assert call(base, endpoint)["state"] == "modified"
-    unrelated = root / "compaction.json"
+    unrelated = root / "sharing.json"
+    healthy = unrelated.read_bytes() if unrelated.exists() else None
     unrelated.write_text("{")
     assert not call(base, endpoint, {"auto_sync": False}, method="PUT")["auto_sync"]
     assert unrelated.read_text() == "{" and not (root / "opencode-sync.json").exists()
     assert json.loads(destination.read_text()) == original
     unrelated.unlink()
+    if healthy is not None:
+        unrelated.write_bytes(healthy)
 
 
 def check_grants(base, client, key):

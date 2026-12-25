@@ -619,7 +619,6 @@ impl Manager {
         let mut ids = self.ids.lock().unwrap().clone();
         let mut published: Vec<String> = crate::sharing::published_ids(&self.config_dir);
         published.extend(self.profiles.read().await.keys().cloned());
-        published.extend(crate::clients::load_thresholds(self).unwrap_or_default().into_keys());
         published.extend(crate::tune::history::model_ids(&self.config_dir));
         if let Ok(settings) = config::load_settings(&self.config_dir) {
             published.extend(settings.launch_scripts.into_keys());
@@ -1184,6 +1183,7 @@ impl Manager {
 
         let taken: Vec<u16> = self.instances.read().await.values().filter_map(|i| i.port).collect();
         let port = process::free_port(cfg.backend_port_start, &taken)?;
+        self.recheck_other_programs().await;
         let Admission { budget, others: other_programs, other_bytes, .. } = self.admission().await;
         // Tuning trials and engine tests can't be unloaded to make room, so they always count.
         let mut used = staying.iter().map(|(_, m)| m).sum::<u64>().saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
@@ -1561,6 +1561,7 @@ impl Manager {
     /// admission budget. Call with `load_lock` held, plan and spawn under it, and keep
     /// the `reserve` guard until the engine has stopped, so loads and other trials see it.
     pub(crate) async fn unlisted_budget(&self) -> (u64, u64) {
+        self.recheck_other_programs().await;
         let budget = self.admission().await.budget;
         let used = self.memory_in_use().await.saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
         (budget.saturating_sub(used), budget)

@@ -53,6 +53,7 @@ cd app/src-tauri && cargo tauri build --bundles app,dmg   # 打包（只能在 M
 
 1. 在 PR 说明里写清改了什么、要测什么、要记录哪些数字
 2. 由 Mac 或 Windows 上的 Claude Code 会话拉对应分支、打包、按清单测，结果写在它自己的测试报告目录里（不进仓库）
+   - 大部分项目由 `tools/smoke/device_test.py` 自动测：编译后运行一次，约 10 分钟，结果是一页 `~/lmm-device-test/result.md`。它在配置副本和单独的端口上跑，测完核对原件没变并恢复已装的 app。新功能需要真机验证时，优先往里加一项
 3. 测试时**不要点“保存”、不要改用户的启动脚本**，只读取和核对
 
 macOS 的屏幕录制和辅助功能权限没开时，窗口拖动、窗口磨砂背景随主题变化这两项只能由人手动试。

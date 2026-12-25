@@ -12,7 +12,7 @@
 - 支持手动检查更新、单轮测试对话、共享访问诊断和按设备分配模型。Windows 可按专用显存预算预估 GPU 层数。
 - 同一台电脑只运行一个管理器。再次打开时显示已在运行的窗口。
 
-- [远程 OpenCode](../README.md#在另一台电脑使用-opencode) 可用内置 LiteLLM 或插件获取共享模型、推理档位、上下文、图片输入能力和压缩建议。macOS 和 Windows 已用 OpenCode 2.5.1 验证。
+- [远程 OpenCode](../README.md#在另一台电脑使用-opencode) 可用内置 LiteLLM 或插件获取共享模型、推理档位、上下文、图片输入能力。macOS 和 Windows 已用 OpenCode 2.5.1 验证。
 - [两台管理器](../README.md#接收端也运行管理器) 可通过外部服务连接。接收端可将共享模型的设置同步到本机 OpenCode 和 Open WebUI。家庭共享只接受本地授权模型，接收端不能再次转发共享目录。
 - Windows x64 提供预发布安装包和独立程序。Windows Server 2022 测试环境已验证原生核心、OpenCode 联调和安装生命周期。独立 Windows 11 桌面连接 Mac 并使用真实模型的验证仍待完成。
 
