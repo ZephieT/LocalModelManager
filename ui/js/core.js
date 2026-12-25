@@ -73,11 +73,37 @@ function applyTheme(t) {
   // The native window's frosted background follows the window theme; null means system.
   tauriWin()?.setTheme?.(t === "light" || t === "dark" ? t : null).catch(() => {});
 }
-const savedTheme = (() => { try { return localStorage.getItem("theme") || "system"; } catch { return "system"; } })();
-applyTheme(savedTheme);
+// The theme is kept in settings.json; localStorage is only a cache so the first paint
+// doesn't flash the wrong colors before the status arrives.
+const cachedPref = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
+const cacheTheme = (t) => { try { localStorage.setItem("theme", t); } catch {} };
+let shownTheme = cachedPref("theme") || "system";
+applyTheme(shownTheme);
+function saveUiPrefs(ui) {
+  return api("/lmm/settings", { method: "PUT", body: { ui } }).catch(() => {});
+}
+// Called with each status. A saved theme wins; one only this page knew is saved once.
+// While a click is being saved, a status read before it doesn't switch the theme back.
+let uiPrefsSynced = false;
+let themeSaving = null;
+function syncUiPrefs(ui) {
+  const saved = ui?.theme;
+  if (themeSaving) return;
+  if (saved && saved !== shownTheme) {
+    shownTheme = saved;
+    cacheTheme(saved);
+    applyTheme(saved);
+  } else if (!saved && !uiPrefsSynced && cachedPref("theme")) {
+    saveUiPrefs({ theme: shownTheme });
+  }
+  uiPrefsSynced = true;
+}
 document.querySelectorAll("#theme button").forEach((b) => b.addEventListener("click", () => {
-  try { localStorage.setItem("theme", b.dataset.theme); } catch {}
-  applyTheme(b.dataset.theme);
+  shownTheme = b.dataset.theme;
+  cacheTheme(shownTheme);
+  applyTheme(shownTheme);
+  const saving = (themeSaving = saveUiPrefs({ theme: shownTheme }));
+  saving.finally(() => { if (themeSaving === saving) themeSaving = null; });
 }));
 
 async function api(path, opts = {}) {

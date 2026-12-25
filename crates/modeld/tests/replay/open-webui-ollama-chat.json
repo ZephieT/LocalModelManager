@@ -1,0 +1,47 @@
+{
+  "client": "Open WebUI 0.13",
+  "source": "reconstructed from Open WebUI's Ollama connection: /api/chat with its default options",
+  "request": {
+    "method": "POST",
+    "path": "/api/chat",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "{model}",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "stream": true,
+      "options": {
+        "num_ctx": 2048,
+        "temperature": 0.6,
+        "num_gpu": 99
+      },
+      "keep_alive": "5m"
+    }
+  },
+  "expect": {
+    "status": 200,
+    "content_type": "application/x-ndjson",
+    "body_contains": [
+      "\"done\":true"
+    ],
+    "engine": {
+      "path": "/v1/chat/completions",
+      "json": {
+        "/temperature": 0.6,
+        "/stream": true
+      },
+      "absent": [
+        "/num_ctx",
+        "/options",
+        "/keep_alive",
+        "/messages/0/tool_calls"
+      ]
+    }
+  }
+}

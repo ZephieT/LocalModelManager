@@ -15,6 +15,7 @@ async function openDrawer(id, want) {
   if (id !== current) return;
   detail = loaded;
   $("#d-title").textContent = detail.display_name || id;
+  $("#d-title").title = detail.aliases?.length ? `以前的 ID：${detail.aliases.join("、")}。客户端里还在用旧 ID 也能找到它。` : "";
   // External models (servers this app didn't start) have nothing to tune.
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("hidden", !!detail.external && !["monitor", "test"].includes(b.dataset.tab)));
   showTab(detail.external ? (want === "test" ? "test" : "monitor") : want || (detail.instance ? "monitor" : tab === "monitor" ? "params" : tab));

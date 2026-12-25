@@ -64,6 +64,9 @@ pub struct ClientModel {
     pub name: String,
     pub context: Option<u64>,
     pub vision: Option<bool>,
+    /// False only when the model's chat template has no tool support and the
+    /// engine has no fallback for that. None when unknown (reported as supported).
+    pub tools: Option<bool>,
     pub explicit_variants: bool,
     pub reasoning: Option<Reasoning>,
     pub remote_threshold: Option<u64>,
@@ -80,7 +83,14 @@ impl ClientModel {
             entry.gguf.as_ref().filter(|_| explicit_variants).and_then(|info| info.reasoning.clone()).map(|r| r.with_default(args));
         let vision =
             matches!(engine, "llamacpp" | "splash").then(|| args.iter().any(|arg| arg == "--mmproj" || arg.starts_with("--mmproj=")));
-        Self { name: entry.display_name.clone(), context, vision, explicit_variants, reasoning, remote_threshold: None }
+        // llama.cpp falls back to a generic tool-call format for templates without tools.
+        let tools = entry.gguf.as_ref().and_then(|info| info.template_tools).map(|t| t || engine == "llamacpp");
+        Self { name: entry.display_name.clone(), context, vision, tools, explicit_variants, reasoning, remote_threshold: None }
+    }
+
+    /// What clients are told about tool calling: supported unless known otherwise.
+    pub fn supports_tools(&self) -> bool {
+        self.tools != Some(false)
     }
 
     pub fn remote(row: &Value) -> Option<Self> {
@@ -101,7 +111,9 @@ impl ClientModel {
         let remote_threshold = row["lmm"]["threshold"].as_u64().filter(|&target| context.is_some_and(|n| target > 0 && target < n));
         let reasoning = Reasoning::from_remote(&row["lmm"]["reasoning"]);
         let vision = row["supports_vision"].as_bool();
-        Some(Self { name, context, vision, explicit_variants: true, reasoning, remote_threshold })
+        // A 1.1 sharer always says true.
+        let tools = row["supports_function_calling"].as_bool();
+        Some(Self { name, context, vision, tools, explicit_variants: true, reasoning, remote_threshold })
     }
 
     pub fn running(instance: &Instance) -> Option<Self> {

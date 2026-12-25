@@ -6,6 +6,7 @@ pub mod config;
 pub mod detect;
 pub mod engine;
 pub mod events;
+mod ids;
 pub mod manager;
 pub mod monitor;
 mod open_webui;
@@ -25,6 +26,13 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 pub use manager::Manager;
+
+/// Version of the contract clients and other Managers rely on: the gateway's
+/// requests and answers, the shared catalog and the management API. Separate
+/// from the app version and from the config files' schema version. Within one
+/// version, changes are additive and readers ignore fields they don't know.
+/// 1 is what 1.1.x served without saying so.
+pub const API_VERSION: u32 = 2;
 
 /// Starts the manager, scans the machine and serves the gateway until `shutdown`
 /// resolves. Unloads every managed model before returning.

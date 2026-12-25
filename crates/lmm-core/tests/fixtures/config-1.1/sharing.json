@@ -1,0 +1,53 @@
+{
+  "enabled": true,
+  "models": {
+    "tiny-test-q4_k_m": {
+      "file": "/Users/example/Models/tiny-test-Q4_K_M.gguf",
+      "engine": "llamacpp",
+      "program": "/opt/example/bin/llama-server",
+      "prefix": []
+    }
+  },
+  "devices": {
+    "d1": {
+      "name": "书房",
+      "models": [
+        "tiny-test-q4_k_m"
+      ],
+      "digest": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  }
+}

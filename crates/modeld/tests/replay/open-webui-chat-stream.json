@@ -1,0 +1,46 @@
+{
+  "client": "Open WebUI 0.13",
+  "source": "reconstructed from Open WebUI's OpenAI chat request (backend, streaming, usage on)",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "stream": true,
+      "model": "{model}",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful assistant."
+        },
+        {
+          "role": "user",
+          "content": "你好"
+        }
+      ],
+      "stream_options": {
+        "include_usage": true
+      },
+      "temperature": 0.7,
+      "max_tokens": 512
+    }
+  },
+  "expect": {
+    "status": 200,
+    "content_type": "text/event-stream",
+    "body_contains": [
+      "data: [DONE]",
+      "\"usage\""
+    ],
+    "engine": {
+      "path": "/v1/chat/completions",
+      "json": {
+        "/stream": true,
+        "/temperature": 0.7,
+        "/messages/1/content": "你好"
+      }
+    }
+  }
+}

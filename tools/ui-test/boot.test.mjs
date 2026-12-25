@@ -93,27 +93,44 @@ test("search filters the model list", async () => {
   }
 });
 
-test("the theme switch applies and remembers the choice", async () => {
+test("the theme is kept by the manager, not only by the page", async () => {
+  const savedTheme = async () => (await (await fetch(lmm.base + "/lmm/status")).json()).ui?.theme;
+  const waitTheme = async (want) => {
+    for (let i = 0; i < 100 && (await savedTheme()) !== want; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(await savedTheme(), want);
+  };
+  // A page from before 1.2 only had the theme in localStorage: it is saved once.
+  assert.equal(await savedTheme(), undefined);
+  const old = await openPage(lmm.base, { storage: { theme: "light" } });
+  try {
+    assert.equal(old.document.documentElement.dataset.theme, "light", "the cache paints first");
+    await waitTheme("light");
+  } finally {
+    old.close();
+  }
   const page = await openPage(lmm.base);
   try {
     const html = page.document.documentElement;
-    assert.equal(html.dataset.theme, undefined, "follows the system by default");
-    assert.equal(page.$('#theme [data-theme="system"]').getAttribute("aria-checked"), "true");
+    await page.waitFor(() => html.dataset.theme === "light", { message: "saved theme applied on a fresh page" });
     page.click('#theme [data-theme="dark"]');
     assert.equal(html.dataset.theme, "dark");
-    assert.equal(page.window.localStorage.getItem("theme"), "dark");
     assert.equal(page.$('#theme [data-theme="dark"]').getAttribute("aria-checked"), "true");
-    page.click('#theme [data-theme="system"]');
-    assert.equal(html.dataset.theme, undefined);
+    await waitTheme("dark");
     assertNoErrors(assert, page);
   } finally {
     page.close();
   }
-  const again = await openPage(lmm.base, { storage: { theme: "light" } });
+  // A stale cache gives way to the saved choice.
+  const stale = await openPage(lmm.base, { storage: { theme: "light" } });
   try {
-    assert.equal(again.document.documentElement.dataset.theme, "light");
-    assert.ok(again.$('#theme [data-theme="light"]').classList.contains("on"));
+    await stale.waitFor(() => stale.document.documentElement.dataset.theme === "dark", { message: "saved theme wins" });
+    assert.ok(stale.$('#theme [data-theme="dark"]').classList.contains("on"));
+    assert.equal(stale.window.localStorage.getItem("theme"), "dark");
+    stale.click('#theme [data-theme="system"]');
+    assert.equal(stale.document.documentElement.dataset.theme, undefined, "follows the system");
+    await waitTheme("system");
+    assertNoErrors(assert, stale);
   } finally {
-    again.close();
+    stale.close();
   }
 });

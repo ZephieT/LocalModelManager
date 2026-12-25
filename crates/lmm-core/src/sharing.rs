@@ -491,6 +491,14 @@ async fn candidate(mgr: &Manager, id: &str) -> Option<(SharedModel, ClientModel)
     Some((model, info))
 }
 
+/// Model ids that shared devices know: the approved models and the devices' model lists.
+pub(crate) fn published_ids(dir: &Path) -> Vec<String> {
+    let Ok(Some(prefs)) = config::read_json::<Preferences>(&dir.join("sharing.json")) else { return vec![] };
+    let mut ids: Vec<String> = prefs.models.into_keys().collect();
+    ids.extend(prefs.devices.into_values().flat_map(|d| d.models));
+    ids
+}
+
 pub(crate) async fn candidates(mgr: &Manager) -> Candidates {
     let mut result = BTreeMap::new();
     let entries = mgr.catalog.read().await.clone();

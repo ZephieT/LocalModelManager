@@ -7,14 +7,36 @@
 
 在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接，须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
 
-共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400，不可见的模型和未提供的接口返回 404。切换会打断在途请求时返回 409 和 `error.type = "model_busy"`。引擎启动或连接失败返回 503。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
+共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时返回 409 和 `error.type = "model_busy"`。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
+
+## 接口版本
+
+`GET /lmm/status` 的 `api_version`、事件流 `connected` 的 `data.api_version` 和共享入口 `/v1/models` 顶层的 `lmm_api` 是同一个整数，表示客户端和其他管理器依赖的接口约定，和程序版本、配置文件的 schema 版本分开编号。1.1 及以前没有这个字段，按 1 算；1.2 为 2。
+
+同一个版本内只做增量修改：新增字段、新增接口、放宽限制。读取方忽略不认识的字段。需要删字段或改含义时才会出新的大版本，同时保留旧行为一段时间。接收端管理器读取共享端的 `lmm_api`，在 `GET /lmm/remotes` 的 `servers[].api_version` 和 `compatibility` 中报告：`same`、`older`（共享端较旧，照常使用，它没有的新字段按缺省处理）或 `newer`（共享端较新，只用认识的字段，界面提示两边都更新）。
 
 本机 `GET /lmm/status` 返回 `legacy_bind` 迁移标志和 `config_issues` 列表。每项包含文件名 `name`、原因 `reason`（invalid 或 unreadable）及是否有可恢复的 `backup`。
 
 ## 客户端接口
 
 按请求里的 `model` 字段转给对应的引擎进程。模型 id 就是界面上显示的 id（仅本机可以用引擎报告的上游名字）。
+
+### 模型 ID 保持不变
+
+模型 ID 由文件名或文件夹名生成。一个 ID 被共享给家庭设备、写进 OpenCode 或 Open WebUI 的同步配置、或者保存过参数、压缩阈值、启动脚本之后，就固定在这个文件上（记录在配置目录的 `model-ids.json`）：
+
+- 增减模型目录、扫描顺序变化时，已固定的文件保留原 ID，重名的其他文件改用别的后缀
+- 文件改名或挪到别的目录后，新名字成为 ID，旧 ID 作为别名继续可用。识别同一个文件靠文件大小加上文件名，或 GGUF 里的模型名和量化方式。同时有两份一样的文件时不猜。找不到原文件时（例如外接硬盘拔掉了），它的 ID 保留 30 天，期间别的文件不会占用，原文件回来后照常使用
+- `config.toml` 里的自定义模型按配置里的 `id` 固定，后来出现的同名文件改用别的后缀
+- 推理接口、`/v1/models/{id}`、`/api/show` 接受别名，模型列表只列当前 ID。别名和当前 ID 重名时当前 ID 优先
+- 用旧 ID 保存的参数、启动脚本和压缩阈值对新 ID 继续生效，旧记录保留，降级到旧版本时不受影响
+- 家庭共享仍然按文件核对授权：挪动过的共享模型需要在「连接客户端」里重新勾选，之后设备用旧 ID 也能访问
+- `GET /lmm/models` 的每一行带 `aliases`，列出还指向它的旧 ID。产生别名时发出事件 `model_id_aliased`
 本机 `auto_load = true` 时，请求没加载的模型会先加载再回答。推理接口的请求体上限为 64 MiB，超过时返回 413。
+
+- 自动加载时内存预算放不下，返回 503，`error.type` 为 `lmm_error`，`error.code` 为 `not_enough_memory`（Ollama 风格接口只返回字符串说明）。状态码和以前一样，旧客户端不受影响。手动加载接口 `/lmm/models/{id}/load` 仍返回 409
+- 请求转给引擎后不再有总时长上限。引擎开始回答前（读长提示，或不流式请求的整段回答）最多等 3600 秒，和以前的总时长一样；开始回答后，连续 `stream_idle_timeout_secs` 秒（默认 600）没有新输出时，网关断开连接，监控里记为失败。流式回答不会被当成完整的回答结束
+- 浏览器跨源访问：来源在 `cors_origins` 里时，预检请求原样允许它在 `Access-Control-Request-Headers` 里列出的请求头（OpenAI、Anthropic 浏览器 SDK 会带 `x-stainless-*`、`anthropic-beta` 等），并返回 `Access-Control-Max-Age: 600` 和 `Vary: Origin`。密钥错误的 401 也带 CORS 头，网页能看到真正的原因。管理接口 `/lmm` 不提供 CORS
 
 ### OpenAI 兼容
 
@@ -43,7 +65,7 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 | OpenCode 直连插件 | `GET /v1/model/info` | `data[].model_name` | `data[].model_info` |
 | OpenAI 兼容客户端、接收端管理器 | `GET /v1/models` | `data[].id` | `data[]` 本身 |
 
-共享端在 `/v1/models` 顶层返回整数 `lmm_catalog: 1`，便于接收端识别支持自动刷新的目录。接收端本机管理接口中的同名字段是布尔值。下面是 `/v1/model/info` 的一条 `data[]` 记录。
+共享端在 `/v1/models` 顶层返回整数 `lmm_catalog: 1`，便于接收端识别支持自动刷新的目录，以及接口版本 `lmm_api`。接收端本机管理接口中的同名字段是布尔值。下面是 `/v1/model/info` 的一条 `data[]` 记录。
 
 ```json
 {
@@ -66,6 +88,7 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 }
 ```
 
+- `supports_function_calling` 只有确认不支持时才是 `false`：GGUF 的聊天模板里没有工具相关内容，且引擎没有通用的工具调用格式（llama.cpp 有，所以它总是 `true`）。没有模板、外部服务和 MLX 模型无法判断，报告 `true`，和以前一样。`/api/show` 的 `capabilities` 按同样规则决定是否包含 `tools`。接收端读到 1.1 版共享端的 `true` 时照常使用
 - `max_input_tokens` 为当前实例上下文或启动计划容量，未知时省略。`supports_vision` 表示内置引擎的启动命令启用了视觉投影。`lmm.threshold` 为建议开始压缩的 token 数，`lmm.input` 为按 OpenCode 2.5 默认预留规则推算的输入窗口。未设置或无法换算的值为 `null`。
 - 模板只提供开关时，`reasoning` 包含 `toggle: true` 和空的 `levels`，可选 ID 为 `off`、`on`。无可调选项时 `reasoning` 为 `null`，可选 ID 为空。只有能从启动参数确定时才提供 `default`。
 - 共享入口的 `/v1/chat/completions` 接受模型列出的 `reasoning_effort`，支持开关的模型也接受 `chat_template_kwargs` 中唯一的布尔字段 `enable_thinking`。例如关闭思考可传 `{"chat_template_kwargs":{"enable_thinking":false}}`。不传时保持引擎默认设置。档位无效、两个选项矛盾或包含额外模板参数时，网关在加载前返回 400。
@@ -106,6 +129,10 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 | POST | `/v1/messages` | 引擎描述文件的 `api` 里有 `anthropic` 时转发（llama-server 和 splash 都有）。`thinking` 和 `output_config.effort` 先换成模板参数，见下文 |
 | POST | `/v1/messages/count_tokens` | 同上 |
 
+模型对应的引擎（已加载的看实例，没加载的看会选用的引擎描述文件，共享设备看授权时的引擎）没有 `anthropic` 时，两个接口都在加载前返回 400，不会为此卸载别的模型。共享设备请求未授权的模型仍返回 404。
+
+Claude Code 发送的 `context_management`（让服务端清理旧的思考内容）引擎不支持，网关直接去掉，不转发也不拒绝。
+
 Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabled` 为关）和 `output_config.effort` 选择推理。管理器按模型的 `lmm.reasoning` 检查后写入 `chat_template_kwargs`（`enable_thinking` 和 `reasoning_effort`），和 OpenAI 接口一样作用于聊天模板。llama.cpp 的 Anthropic 接口只转发 `chat_template_kwargs`，不按 `thinking.type` 开关思考，所以转给 llama-server 时去掉 `output_config.effort`；其他引擎保留该字段，值为模板档位。关闭思考（`off`、`none`）时所有引擎都去掉该字段，只靠模板参数，因为 splash 不接受这两个值。
 
 - 有档位列表的模型：`effort` 必须是列表里的值，`off`、`none` 关闭思考。
@@ -123,7 +150,7 @@ Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabl
 | GET | `/api/version`、`/api/tags`、`/api/ps` |
 | POST | `/api/show`、`/api/chat`、`/api/generate` |
 
-支持流式（NDJSON）、`options` 里的常用采样参数、`images`、`tools`、`format`。不支持 `/api/pull`、`/api/create` 等管理模型文件的接口。出错时按 Ollama 的格式返回字符串 `{"error":"…"}`。流式回答中途断开时，最后一行是 `{"error":"inference request failed"}`，不会以 `done: true` 结束。
+支持流式（NDJSON）、`options` 里的常用采样参数（`temperature`、`top_p`、`top_k`、`min_p`、`seed`、`stop`、`num_predict`、`repeat_penalty`、`presence_penalty`、`frequency_penalty`；`num_ctx` 等加载参数被忽略，上下文由模型的加载参数决定）、`images`、`tools`、`format`。不支持 `/api/pull`、`/api/create` 等管理模型文件的接口。出错时按 Ollama 的格式返回字符串 `{"error":"…"}`。流式回答中途断开时，最后一行是 `{"error":"inference request failed"}`，不会以 `done: true` 结束。
 
 `/api/tags` 返回可供缓存的元数据摘要。`/api/show` 返回相同的 `details`、有效的 `model_info.general.context_length` 和 `capabilities`。可调思考的模型包含 `thinking` 能力。默认值可确定时返回 `thinking.values` 和 `thinking.default`。[聊天](https://docs.ollama.com/api/chat)和[生成](https://docs.ollama.com/api/generate)均可传 `think` 选择布尔开关或模型支持的强度字符串。`null` 和省略该字段都会使用引擎默认值。引擎返回的思考内容分别放在 `message.thinking` 和 `thinking`。
 
@@ -156,7 +183,7 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | GET | `/lmm/memory` | 整机当前已用物理内存 `used_bytes` 和物理内存总量 `total_bytes`，单位为字节。读数不可用时 `used_bytes` 为 `null`。模型占用和预算见 `/lmm/status` |
 | GET | `/lmm/status` | 硬件、网关地址、内存使用（`memory.measured_bytes` 是引擎进程实测占用，`measured_mapped_bytes` 是其中映射进内存的模型文件，`in_use_bytes` 是估算）、`max_loaded_models`、`auto_load`、`warnings`（`system_memory_low`；`stray_engine`：没人管的引擎进程，带 `pid`、`model_id`（引擎名）、`bytes`（占的内存）、`detail`（模型文件名）；`stale_engines_stopped`：启动时停掉了上次运行留下的引擎，`detail` 是模型名，显示 10 分钟；`model_paged_out`：模型文件驻留量大幅下降，或生成停顿且引擎持续大量读盘，`bytes` 是还在内存里的，`limit_bytes` 是最多时）、引擎检测结果、已在运行的外部服务 |
 | GET | `/lmm/events` | 事件流（SSE），见[事件流](#事件流)。`/lmm/events/recent` 返回最近保留的事件 |
-| PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true}`；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。保存到 settings.json，返回新的 status |
+| PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true}`；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。`{"ui":{"theme":"dark","lan_migrated":true}}` 保存界面偏好，`theme` 为 `system`、`light` 或 `dark`。保存到 settings.json，返回新的 status。status 的 `ui` 是当前偏好，`config_schema` 是配置格式版本 `version` 和 `newer`（配置被更新版本的管理器写过） |
 | GET | `/lmm/clients/compaction` | 仅限本机。返回管理器保存的 `thresholds`，以网关模型 ID 为键，单位为 token |
 | PUT | `/lmm/clients/compaction` | 仅限本机。用 `{"thresholds":{"model-a":32000,"model-b":56000}}` 更新指定模型，未列出的保持原值。`null` 停止管理该模型。目标必须为正整数、低于容量且不超过启用同步的客户端上限，越界返回 422。返回保存值和 `opencode`、`open-webui` 各自的写入状态，`off` 表示关闭同步。保存成功后若某一端写入失败，保留目标值，修复后可重新保存 |
 | POST | `/lmm/clients/opencode/export-plugin` | `{}` 将内置的 `lmm-remote.js` 导出到下载目录下的版本文件夹，返回 `path`。同内容可重复导出。已存在不同内容的同名文件或写入失败时返回 409 |
@@ -250,6 +277,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 | `model_failed` | 加载失败或运行中出错 | `load`（加载失败）、`fatal_log`（日志里出现致命错误）、`exited`（引擎退出） |
 | `model_unloading` | 开始停止引擎（最多约 15 秒），之后是 `model_unloaded` | 同 `model_unloaded` |
 | `model_unloaded` | 模型卸载 | `user`（手动或点“清除”）、`cleared`（重新加载前清掉了失败的实例）、`replaced`（达到 `max_loaded_models`，给别的模型让位）、`make_room`（为别的模型腾内存）、`idle`（超过闲置时间）、`quit`（程序退出） |
+| `model_id_aliased` | 改名或挪动的模型换了 ID，旧 ID 成为别名 | `model_id` 是新 ID，`data.alias` 是旧 ID |
 | `models_changed` | 模型列表可能变了 | `rescan`（重新检测）、`folders`（模型目录变更）、`remote`（已连接服务的模型列表变了） |
 | `profile_changed` | 保存了某个模型的设置 | |
 | `settings_changed` | `PUT /lmm/settings` 之后 | `data.auto_load`、`data.max_loaded_models` |

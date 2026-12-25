@@ -1,0 +1,16 @@
+{
+  "client": "LM Studio Bionic",
+  "source": "reconstructed from a generic OpenAI-compatible client; Bionic's exact request was not available",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "expect": {
+    "status": 200,
+    "json_contains": {
+      "/data": {
+        "id": "{model}"
+      }
+    }
+  }
+}

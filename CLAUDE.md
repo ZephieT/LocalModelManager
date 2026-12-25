@@ -14,7 +14,7 @@
 ## 常用命令
 
 ```bash
-cargo test --workspace                       # 工作区单元测试
+cargo test --workspace                       # 工作区单元测试，含客户端请求回放（crates/modeld/tests/replay，要 python3）
 cargo clippy --all-targets -- -D warnings    # CI 要求零警告
 cargo fmt                                    # 格式见 rustfmt.toml（行宽 140）
 for f in ui/js/*.js; do node --check $f; done # 界面脚本语法检查
@@ -23,6 +23,8 @@ cargo check -p local-model-manager-app       # 桌面外壳；Linux 上要 webki
 cargo run -p modeld                          # 无界面运行，浏览器开 http://127.0.0.1:11500/
 cd app/src-tauri && cargo tauri build --bundles app,dmg   # 打包（只能在 Mac 上）
 ```
+
+改了配置文件格式就跑 `tools/smoke/upgrade.sh`：它用真的 v1.1.1 modeld 检查升级再降级后配置还能用（第一次会构建旧版本，之后有缓存）。
 
 不用真模型也能测加载流程：`tools/smoke/run.sh` 用一个假引擎（Python 写的，模拟 OpenAI 和 Anthropic 接口）和一个 4 KB 的小 GGUF，在临时配置目录里启动 modeld（端口 11599），脚本开头有 `curl` 示例。不要用开发机上的真实配置目录做实验。
 

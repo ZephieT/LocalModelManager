@@ -1,0 +1,16 @@
+{
+  "client": "Open WebUI 0.13",
+  "source": "reconstructed from Open WebUI's Ollama connection: model list from /api/tags",
+  "request": {
+    "method": "GET",
+    "path": "/api/tags"
+  },
+  "expect": {
+    "status": 200,
+    "json_contains": {
+      "/models": {
+        "name": "{model}"
+      }
+    }
+  }
+}

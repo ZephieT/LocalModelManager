@@ -51,6 +51,12 @@
 
 `tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
 
+## 客户端请求回放
+
+`crates/modeld/tests/replay.rs` 在临时配置目录里起一个 modeld，用 `tools/smoke` 的假引擎（Python）和小 GGUF，把 `crates/modeld/tests/replay/*.json` 里的请求逐个发给网关。每个文件是一个客户端的一次请求：`client`、`source`（`captured` 开头的是在沙盒里从客户端程序实际录下来、去掉标识后的；其余写明按哪个客户端的代码或文档重建）、`request`（方法、路径、请求头、请求体，`{model}` 换成测试模型）和 `expect`（状态码、内容类型、响应里必须有的文字、JSON 指针对应的值、`engine` 里引擎实际收到的字段和不该收到的字段）。假引擎在环境变量 `LMM_REPLAY_RECORD` 指定的文件里记下收到的每个请求。
+
+改网关时这些用例要一直能过。新客户端或新版本的请求，加一个 JSON 文件即可，不用改测试代码。只在 Unix 上运行（`cargo test -p modeld --test replay`）。
+
 ## 事件流
 
 `events.rs` 的 `Events` 在 `Manager.events` 上：`emit` 给事件编号、存进最近 512 条的环形缓冲并广播，`subscribe` 给进程内的订阅者（以后托盘直接用它，不走 HTTP），`resume` 在同一把锁里订阅并算出重连客户端漏掉的事件，所以补发和实时事件之间不漏也不重。事件 id 带启动标识，重启后旧 id 一律回 `resync`。`server.rs` 的 `events` 把它转成 SSE。`axum` 的平滑退出会等所有连接结束，而事件流不会自己结束，所以退出时 `lib.rs` 先调 `Events::close`。
@@ -61,7 +67,7 @@
 
 ## 模型目录
 
-`detect/models.rs` 在一次遍历中生成目录报告和模型列表。按扫描顺序对文件去重，主模型和草稿分开计数。界面新增的目录排在已有扫描来源之后。管理器缓存最近一次结果，打开“模型目录”时直接读取。
+`detect/models.rs` 在一次遍历中生成目录报告和模型列表。按扫描顺序对文件去重，主模型和草稿分开计数。扫描结果再交给 `ids.rs` 的 `ModelIds::apply`：已固定的文件拿回自己的 ID，其他重名文件绕开它们改后缀，改名或挪动的文件换成新 ID 并把旧 ID 记为别名。`Manager::settle_ids` 同时固定新公开的 ID（共享、保存过设置、开着客户端同步），`commit_ids` 在目录真正替换后才保存。客户端传来的 ID 由 `Manager::resolve_id` 换成当前 ID，`checked_instance_for`、`serves_api`、`/v1/models/{id}` 和 `/api/show` 都先解析。界面新增的目录排在已有扫描来源之后。管理器缓存最近一次结果，打开“模型目录”时直接读取。
 
 界面的目录增删和暂停设置分别保存在 `settings.json` 的 `folders.added` 和 `folders.paused` 中，保留原始 `config.toml`。变更与其他设置写入共用 `settings_lock`。先在阻塞线程扫描候选目录，再持有 `load_lock` 检查已加载模型的 ID 和路径。保存成功后才替换列表、重新关联外部服务，通知已开启同步的本机客户端。内置引擎单独设置程序路径只更新 `engine_paths`，不会生成覆盖内置引擎的用户描述文件。
 
@@ -190,16 +196,29 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 
 下表列出管理器的本机文件。各平台的默认路径见[配置文件](../README.md#配置文件)，可用 `LMM_CONFIG_DIR` 指定其他目录。
 
+配置格式有自己的版本号 `config::CONFIG_SCHEMA_VERSION`（和接口版本 `API_VERSION`、程序版本分开）。新生成的 config.toml 和每次保存的 settings.json 写入 `schema_version`，没有这个字段的是 1.1 及以前写的（版本 1）。规则：
+
+- 读取时忽略不认识的字段，任何版本都能读别的版本写的文件。只加字段，不改已有字段的含义
+- settings.json 和 profiles.json 保存时保留不认识的字段（`extra`），所以“新版 → 旧版 → 新版”之间，只要旧版是 1.2 以后的，新版写的设置不会丢。1.1 保存时会丢掉它不认识的字段
+- profiles.json、compaction.json 这类以模型 ID 为键的文件不加顶层版本字段，否则旧版会把它当成一个模型
+- 程序从不改写已有的 config.toml
+- 读到比自己新的版本时照常读取，保存时保留更高的版本号，`/lmm/status` 的 `config_schema.newer` 为 true，「本机状态」里提示一句
+
+`tools/smoke/upgrade.sh` 用真的旧版 modeld（默认自动构建 v1.1.1）走一遍“旧版写配置 → 当前版本读写 → 旧版再启动 → 模拟更新版本的文件”。`crates/lmm-core/tests/fixtures/config-1.1/` 是 1.1.1 写出的配置目录（路径和密钥换成了占位符），单元测试检查当前版本能读并原样保存。
+
+界面偏好（主题、局域网迁移提示是否已显示）保存在 settings.json 的 `ui` 里，不再只放在网页的 localStorage：WebView 的存储跟着安装身份（bundle id）走，换 id 或重装会丢。页面仍把主题缓存在 localStorage，首屏不闪；状态返回后以管理器保存的为准，旧页面只在 localStorage 里的主题会保存一次。
+
 | 文件 | 内容 | 谁写 |
 | --- | --- | --- |
 | `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
-| `settings.json` | 界面里改的设置：允许多模型、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
+| `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
 | `compaction.json` | 按网关模型 ID 保存客户端压缩阈值，独立于引擎加载参数 | app，在连接页保存时 |
 | `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
 | `profiles.json` | 每个模型保存的参数和调参结果 | app，用户点“保存”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
 | `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |
 | `sharing.key` | 共享端的独立 256 位密钥。Unix 文件权限为 0600，Windows 使用当前用户的 DPAPI 保护 | 首次启用或重新生成 |
+| `model-ids.json` | 已公开的模型 ID 固定在哪个文件上，以及改名、挪动后的旧 ID 别名（`ids.rs`）。旧版本不读它 | 管理器自己，扫描后 |
 | `running.json` | 当前运行的引擎，用来在意外退出后清理（见上文） | 管理器自己，正常退出时删除 |
 | `logs/app.log` | app 的日志 | app |
 

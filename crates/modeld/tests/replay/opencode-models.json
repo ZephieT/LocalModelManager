@@ -1,0 +1,17 @@
+{
+  "client": "OpenCode 2.5 (@ai-sdk/openai-compatible)",
+  "source": "reconstructed from OpenCode's provider model list",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "expect": {
+    "status": 200,
+    "json_contains": {
+      "/data": {
+        "id": "{model}",
+        "object": "model"
+      }
+    }
+  }
+}
