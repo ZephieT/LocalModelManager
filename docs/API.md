@@ -168,7 +168,7 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`。`capabilities` 按可选 ID 返回 `name`、`context`、`vision`、`efforts` 和远程压缩阈值上限 `cap` |
+| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`。`firewall` 是 Windows 防火墙的状态：`allowed`、`not_allowed`（没有放行本程序，或当前网络是公用网络）、`unknown`（查不到），收到过其他设备的请求时为 `allowed`，其他系统为 null。`capabilities` 按可选 ID 返回 `name`、`context`、`vision`、`efforts` 和远程压缩阈值上限 `cap` |
 | GET | `/lmm/sharing/recent` | 本机内存中最新 50 次共享访问，倒序返回 `started_ms`、`address`、`api`、`inference`、已核对的 `model` 和 `effort`、HTTP `status`、`result`（pending/running/done/stopped/failed）。关闭共享时清空 |
 | POST | `/lmm/sharing/devices` | `{"name":"书房","models":["model-a"]}`，开启共享后创建。名称唯一、最多 48 字符，最多 64 台。返回 `id` 和仅此一次可见的 `key`。`GET /lmm/sharing` 的 `devices` 只含 `id`、`name`、`models`；最近访问的 `device` 为请求时的设备名称 |
 | PUT | `/lmm/sharing/devices/{id}` | 同创建时的请求体，替换名称和允许的模型，保留原凭据。至少选择一个有效的共享模型。名称或范围冲突返回 409 |
@@ -208,7 +208,7 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/models/{id}/autotune` | `{"goal": "speed" 或 "context", "max_trials": 10}`，模型要先卸载，返回任务 id |
 | GET | `/lmm/jobs/{id}` | 任务进度和结果 |
 | GET | `/lmm/strays` | 没人管的引擎进程（父进程已经不在了）：`pid`、`engine_id`、`engine_name`、`memory_bytes`、`command_line`、`model_file` |
-| POST | `/lmm/strays/{pid}/stop` | `{}`；先重新确认它还是没人管的引擎，再停止（Ctrl+C，3 秒后 SIGTERM，10 秒后强制结束）。不是的话返回 409 |
+| POST | `/lmm/strays/{pid}/stop` | `{}`；先重新确认它还是没人管的引擎，再停止（Ctrl+C，3 秒后 SIGTERM，10 秒后强制结束；Windows 上直接结束它和它启动的进程）。不是的话返回 409 |
 | GET | `/lmm/engines` | `status` 和 `installed` 保留已配置引擎的状态和完整描述。与 `/lmm/status` 一样，`discovered` 单独列出启动或重新检测时发现的其他程序，每项包含 `id`、`name`、`path`、向导预设 `preset`、建议地址 `base_url`（本机预设为 null）。`cli_only` 表示仅找到配套命令行工具。`service_status` 是默认地址的自动探测结果，取值为 `unchecked`、`unreachable`、`auth_required`、`invalid_response` 或 `online`，本机预设为 null。有效的空列表也算在线。服务类型不再按端口推断 |
 | POST | `/lmm/engines/validate` | `{"toml": "..."}` 检查描述文件 |
 | POST | `/lmm/engines` | `{"toml": "..."}` 或 `{"manifest": {...}}`，可带 `program_path`（填路径设置程序，空字符串清除，不带则不变）和 `replaces`（修改时原来的 id）。保存到配置目录并重新检测 |

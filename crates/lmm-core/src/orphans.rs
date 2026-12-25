@@ -3,8 +3,9 @@
 //! Three layers:
 //! 1. While running, each engine is tied to the manager: on macOS and Linux a small
 //!    watcher process stops the engine's process group as soon as the manager is gone
-//!    (even after a crash or `kill -9`); on Windows every engine is in a job object
-//!    that the system closes, killing the engine, when the manager exits.
+//!    (even after a crash or `kill -9`); on Windows every engine is in a job object of
+//!    its own (`job.rs`) that the system closes, ending everything in it, when the
+//!    manager exits.
 //! 2. `running.json` in the config folder lists the engines this manager started.
 //!    When a manager starts and finds engines left by one that is no longer running,
 //!    it stops them before doing anything else.
@@ -192,16 +193,26 @@ pub fn stop_pid(pid: u32, grace: Duration) {
         }
         send(libc::SIGKILL);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = grace;
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true, ProcessRefreshKind::nothing());
-        if let Some(p) = sys.process(Pid::from_u32(pid)) {
-            p.kill();
-        }
+    // No Ctrl+C reaches a process without a console, so stop it and what it started.
+    #[cfg(windows)]
+    crate::job::kill(&process_tree(&all_processes(), pid), grace);
+    #[cfg(not(any(unix, windows)))]
+    let _ = (pid, grace);
+}
+
+/// A process and everything it started, parents first. Windows keeps the parent's number
+/// after the parent is gone and may reuse it, so a child must not be older than its parent.
+#[cfg(any(windows, test))]
+fn process_tree(procs: &[ProcInfo], root: u32) -> Vec<u32> {
+    let mut tree: Vec<&ProcInfo> = procs.iter().filter(|p| p.pid == root).collect();
+    let mut next = 0;
+    while let Some(&parent) = tree.get(next) {
+        let children = procs.iter().filter(|p| p.parent == Some(parent.pid) && p.start >= parent.start);
+        let new: Vec<_> = children.filter(|p| !tree.iter().any(|t| t.pid == p.pid)).collect();
+        tree.extend(new);
+        next += 1;
     }
+    tree.into_iter().map(|p| p.pid).collect()
 }
 
 /// Engines a previous manager started and left running (it crashed, was killed, or
@@ -328,19 +339,6 @@ pub fn find_strays(engines: &[EngineProgram], ours: &[u32], our_files: &[PathBuf
     out
 }
 
-/// Ties an engine to this manager so it stops when the manager does, however the
-/// manager ends.
-pub fn tie_to_manager(child: &tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        spawn_watcher(pid);
-    }
-    #[cfg(windows)]
-    windows_job::assign(child);
-    #[cfg(not(any(unix, windows)))]
-    let _ = child;
-}
-
 /// The watcher: a shell loop in its own process group that ignores Ctrl+C and hangups.
 /// While the engine runs, it checks once a second that the manager is still there;
 /// when the manager is gone it stops the engine's group (Ctrl+C, then a hard kill after
@@ -361,7 +359,7 @@ done
 "#;
 
 #[cfg(unix)]
-fn spawn_watcher(engine_pid: u32) {
+pub fn spawn_watcher(engine_pid: u32) {
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(WATCHER_SCRIPT)
@@ -381,53 +379,6 @@ fn spawn_watcher(engine_pid: u32) {
             });
         }
         Err(e) => tracing::warn!("can't start the watcher for engine pid {engine_pid}: {e}"),
-    }
-}
-
-#[cfg(windows)]
-mod windows_job {
-    use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-
-    struct Job(HANDLE);
-    unsafe impl Send for Job {}
-    unsafe impl Sync for Job {}
-
-    /// One job for every engine. The handle is never closed while the manager runs;
-    /// when the manager exits, Windows closes it and kills every process in the job.
-    fn job() -> Option<&'static Job> {
-        static JOB: OnceLock<Option<Job>> = OnceLock::new();
-        JOB.get_or_init(|| unsafe {
-            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if h.is_null() {
-                return None;
-            }
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok = SetInformationJobObject(
-                h,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            if ok == 0 {
-                windows_sys::Win32::Foundation::CloseHandle(h);
-                return None;
-            }
-            Some(Job(h))
-        })
-        .as_ref()
-    }
-
-    pub fn assign(child: &tokio::process::Child) {
-        let (Some(job), Some(h)) = (job(), child.raw_handle()) else { return };
-        if unsafe { AssignProcessToJobObject(job.0, h as HANDLE) } == 0 {
-            tracing::warn!("can't tie the engine to the manager (job object)");
-        }
     }
 }
 
@@ -509,6 +460,19 @@ mod tests {
         assert!(orphaned(&a, &map));
         assert!(!orphaned(&b, &map));
         assert!(orphaned(&c, &map));
+    }
+
+    #[test]
+    fn a_process_tree_follows_children_but_not_reused_numbers() {
+        let at = |pid, parent, start| ProcInfo { parent: Some(parent), ..info(pid, "/a/x", start) };
+        // 40 started 41 and 42, and 42 started 43. 44 names 40 as its parent but is older:
+        // its real parent had that number before.
+        let all = [at(43, 42, 103), at(41, 40, 100), at(40, 7, 100), at(42, 40, 102), at(44, 40, 50), at(45, 9, 200)];
+        assert_eq!(process_tree(&all, 40), vec![40, 41, 42, 43]);
+        assert_eq!(process_tree(&all, 43), vec![43]);
+        assert!(process_tree(&all, 999).is_empty());
+        // Two processes that name each other don't loop.
+        assert_eq!(process_tree(&[at(1, 2, 5), at(2, 1, 5)], 1), vec![1, 2]);
     }
 
     /// The watcher stops the engine's group once the "manager" is gone.

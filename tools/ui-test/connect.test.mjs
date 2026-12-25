@@ -60,6 +60,44 @@ test("the sharing card starts off and choosing models opens nothing on the netwo
   }
 });
 
+test("on Windows the sharing card says what the firewall needs, until other devices get through", async () => {
+  const page = await openPage(lmm.base, { hash: "#connect" });
+  try {
+    await page.waitFor(() => page.$("#sharing #lan-toggle"), { message: "sharing card" });
+    // This test runs on any system, so the page gets a Windows manager's answers.
+    let answer = { ...(await (await fetch(lmm.base + "/lmm/sharing")).json()), firewall: "not_allowed" };
+    const real = page.window.fetch;
+    page.window.fetch = (url, init) => (String(url) === "/lmm/sharing" ? Promise.resolve(Response.json(answer)) : real(url, init));
+    const shows = async (change) => {
+      answer = { ...answer, ...change };
+      await page.window.eval("refreshSharing()");
+      return page.$("#firewall-note");
+    };
+
+    // Off: nothing. Turning it on: what Windows is about to ask.
+    assert.equal(await shows({}), null);
+    const toggle = page.$("#lan-toggle");
+    toggle.checked = true;
+    toggle.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+    assert.match(page.text("#firewall-note"), /第一次开启时.*专用网络.*允许/);
+    page.click("#share-cancel");
+
+    // On, but not allowed yet: how to fix it.
+    const note = await shows({ enabled: true, key_ready: true, addresses: ["http://192.168.1.2:11500"] });
+    assert.match(note.textContent, /防火墙还没有允许本程序/);
+    assert.ok(note.querySelector(".warn-line"));
+    assert.equal(note.querySelectorAll("li").length, 3);
+    // Windows didn't say: the same steps, without claiming there is a problem.
+    assert.ok(!(await shows({ firewall: "unknown" })).querySelector(".warn-line"));
+    assert.equal(await shows({ firewall: "allowed" }), null);
+    // Other systems have no such firewall.
+    assert.equal(await shows({ firewall: null }), null);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
 test("client cards finish checking and show the state of a machine without the clients", async () => {
   const page = await openPage(lmm.base, { hash: "#connect" });
   try {

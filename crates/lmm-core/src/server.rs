@@ -1577,9 +1577,10 @@ async fn system_memory(State(mgr): State<Shared>) -> impl IntoResponse {
 async fn sharing_get(State(mgr): State<Shared>) -> Response {
     let choices = sharing::candidates(&mgr).await;
     let port = mgr.config.read().await.gateway_port;
+    let firewall = crate::firewall::state(port).await;
     let mut state = mgr.sharing.lock().await;
     state.ready(&mgr.config_dir);
-    Json(state.status(&choices, port)).into_response()
+    Json(state.status(&choices, port, firewall)).into_response()
 }
 
 async fn sharing_put(State(mgr): State<Shared>, Json(update): Json<sharing::Update>) -> Response {
@@ -1591,7 +1592,7 @@ async fn sharing_put(State(mgr): State<Shared>, Json(update): Json<sharing::Upda
         return err(StatusCode::CONFLICT, "cannot update sharing; check selected models, key and configuration");
     }
     state.refresh(&mgr).await;
-    Json(state.status(&choices, port)).into_response()
+    Json(state.status(&choices, port, crate::firewall::state(port).await)).into_response()
 }
 
 async fn device_edit(State(mgr): State<Shared>, id: Option<String>, edit: Option<sharing::DeviceEdit>) -> Response {

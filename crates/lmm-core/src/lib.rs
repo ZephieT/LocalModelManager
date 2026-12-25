@@ -6,7 +6,10 @@ pub mod config;
 pub mod detect;
 pub mod engine;
 pub mod events;
+mod firewall;
 mod ids;
+#[cfg(windows)]
+mod job;
 pub mod manager;
 pub mod monitor;
 mod open_webui;

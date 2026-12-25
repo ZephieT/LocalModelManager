@@ -15,6 +15,13 @@ import_ignore = ["--model", "--host", "--port"]
 maps_model_file = true
 no_mmap_flags = ["--nommap"]
 
+# Windows only: Ctrl+C can't reach an engine without a console, so ask it to exit first.
+# KoboldCpp accepts this request from the same computer, and only with --singleinstance.
+[http_stop]
+path = "/api/extra/shutdown"
+args = ["--singleinstance"]
+requires = "--singleinstance"
+
 [[params]]
 key = "contextsize"
 label = "上下文长度"
