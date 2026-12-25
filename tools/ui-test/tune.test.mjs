@@ -126,7 +126,41 @@ test("the job and its events say where tuning stands, and the record says what r
   assert.equal(saved.goal, "balanced");
 });
 
+test("adopting an old result keeps settings changed since", async () => {
+  await save({ tps: 150, ctx_size: 1024 });
+  const page = await openPage(lmm.base);
+  try {
+    await openTune(page);
+    page.click(await page.waitFor(() => page.$("#tune-history [data-rec]")));
+    page.click(await page.waitFor(() => page.$(".tune-record [data-adopt]")));
+    await page.waitFor(() => page.text("#toast") === "已采用，下次加载时生效", { message: "adopted toast" });
+    const { load } = await json(`/lmm/models/${MODEL}/profile`);
+    assert.deepEqual([load.tps, load.ctx_size], [300, 1024]);
+    await page.waitFor(() => page.window.eval("detail.effective.values.tps") === 300, { message: "the parameters tab shows it" });
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
+test("cancelling before anything was measured leaves no result and no record", async () => {
+  const known = (await history()).length;
+  const page = await openPage(lmm.base);
+  try {
+    await openTune(page);
+    page.click("#tune");
+    page.click(await page.waitFor(() => page.$("#tune-cancel")));
+    await page.waitFor(() => /已取消，还没有测完任何一组/.test(page.text("#job") || ""), { timeout: 25000, message: "cancelled" });
+    assert.ok(!page.$("#tune").disabled);
+    assert.equal((await history()).length, known);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
 test("cancelling stops the engine and keeps what was measured", async () => {
+  await save({ tps: 60 });
   const page = await openPage(lmm.base);
   try {
     await openTune(page);
@@ -138,7 +172,7 @@ test("cancelling stops the engine and keeps what was measured", async () => {
     page.click('.tabs [data-tab="tune"]');
     const cancel = await page.waitFor(() => page.$("#tune-cancel"), { message: "progress after reopening" });
     page.click(cancel);
-    await page.waitFor(() => /已取消，只比较了测完的几组/.test(page.text("#job") || ""), { timeout: 25000, message: "cancelled result" });
+    await page.waitFor(() => /已取消，只测完了现在的参数/.test(page.text("#job") || ""), { timeout: 25000, message: "cancelled result" });
     assert.equal(page.$$("#job .tune-table tbody tr").length, 1);
     assert.ok(!page.$("#tune").disabled);
     await page.waitFor(() => /已取消/.test(page.text("#tune-history tbody tr") || ""), { message: "history says cancelled" });
@@ -152,6 +186,8 @@ test("cancelling stops the engine and keeps what was measured", async () => {
 });
 
 test("only one measurement runs at a time, whichever model it is for", async () => {
+  // Slow enough to still run when the page is open; the job is cancelled below.
+  await save({ tps: 20 });
   const { job } = await (await post(`/lmm/models/${MODEL}/autotune`)).json();
   const refused = await post(`/lmm/models/${OTHER}/autotune`);
   assert.equal(refused.status, 409);
@@ -183,7 +219,7 @@ test("the longest context is found, and bad requests are refused", async () => {
   const { job } = await (await post(`/lmm/models/${MODEL}/autotune`, { goal: "context" })).json();
   const { result, status } = await finished(job);
   assert.equal(status, "done");
-  assert.deepEqual(result.trials.map((t) => t.context), [1024, 2048, 4096]);
+  assert.deepEqual(result.trials.map((t) => t.context), [2048, 4096], "starts from the current length");
   assert.equal(result.best.ctx_size, 4096);
   assert.equal(result.base_context, 2048);
   assert.ok(result.trials.every((t) => t.bench.runs.length === 1), "one run is enough to see that it loads");
@@ -208,15 +244,38 @@ test("starting parameters that don't load end the job with the reason", async ()
     page.click("#tune");
     await page.waitFor(() => /现在的参数加载不了/.test(page.text("#job") || ""), { timeout: 20000, message: "failure" });
     assert.ok(!page.$("#tune").disabled);
+    // Still there when the tab is opened again: a failure isn't in the history.
+    page.click('.tabs [data-tab="params"]');
+    page.click('.tabs [data-tab="tune"]');
+    await page.waitFor(() => /现在的参数加载不了/.test(page.text("#job") || ""), { message: "failure after reopening" });
     assertNoErrors(assert, page);
   } finally {
     page.close();
   }
 });
 
+test("a client that loads the model ends tuning early", async () => {
+  await save({ tps: 150 });
+  const { job } = await (await post(`/lmm/models/${MODEL}/autotune`, { repeats: 2 })).json();
+  const measured = async () => (await json(`/lmm/jobs/${job}`)).detail?.trial === 2;
+  for (let i = 0; !(await measured()); i++) {
+    assert.ok(i < 400, "second combination reached");
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  // The tiny model fits beside the running trial.
+  assert.equal((await post(`/lmm/models/${MODEL}/load`)).status, 200);
+  const { status, result } = await finished(job);
+  await post(`/lmm/models/${MODEL}/unload`);
+  assert.deepEqual([status, result.status, result.complete], ["done", "interrupted", false]);
+  assert.ok(result.trials.every((t) => t.ok), "only combinations that ran");
+});
+
 test("speed tests are kept, compared with the last one, and follow a moved model", async () => {
   assert.equal((await post(`/lmm/models/${MODEL}/load`, { params: { tps: 600 } })).status, 200);
-  await (async () => { while ((await json(`/lmm/models/${MODEL}`)).instance?.state !== "ready") await new Promise((r) => setTimeout(r, 100)); })();
+  for (let i = 0; (await json(`/lmm/models/${MODEL}`)).instance?.state !== "ready"; i++) {
+    assert.ok(i < 200, "model ready");
+    await new Promise((r) => setTimeout(r, 100));
+  }
   const page = await openPage(lmm.base);
   try {
     await openTune(page);

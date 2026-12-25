@@ -38,7 +38,7 @@ pub struct Record {
     pub model_id: String,
     /// When it ended (Unix seconds).
     pub at: u64,
-    /// "done" or "cancelled".
+    /// "done", "cancelled" by the user, or "interrupted" because the model was loaded meanwhile.
     pub status: String,
     pub engine: EngineInfo,
     pub app_version: String,
@@ -64,19 +64,17 @@ pub struct Record {
     /// Context goal: the context length the starting parameters give.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_context: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trials: Vec<Trial>,
     /// False when the trial limit or a cancel left some values untried.
     pub complete: bool,
-    /// Fields a newer version wrote, kept when this one saves.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Store {
-    models: BTreeMap<String, Vec<Record>>,
+    /// Records stay as they are in the file: one this version can't read is left out
+    /// of the list but kept, with every field a newer version wrote.
+    models: BTreeMap<String, Vec<Value>>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -84,44 +82,50 @@ struct Store {
 /// Covers the whole read, change and write of the file.
 static LOCK: Mutex<()> = Mutex::new(());
 
-fn load(dir: &Path) -> Result<Store> {
-    Ok(config::read_json(&dir.join(FILE))?.unwrap_or_default())
+/// `Ok(None)` means the file is there but damaged.
+fn load(dir: &Path) -> Result<Option<Store>> {
+    match std::fs::read(dir.join(FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(Store::default())),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub(crate) fn append(dir: &Path, record: Record) -> Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = dir.join(FILE);
-    let mut store = match load(dir) {
-        Ok(s) => s,
+    let mut store = match load(dir)? {
+        Some(s) => s,
         // Old results aren't worth stopping new ones for: put the damaged file aside.
-        Err(e) if path.is_file() => {
-            tracing::warn!("Cannot read {FILE}, starting a new one: {e}");
+        None => {
+            tracing::warn!("{FILE} is damaged, starting a new one");
             std::fs::rename(&path, path.with_extension(format!("json.damaged-{}", uuid::Uuid::new_v4())))?;
             Store::default()
         }
-        Err(e) => return Err(e),
     };
     let list = store.models.entry(record.model_id.clone()).or_default();
-    list.push(record);
+    list.push(serde_json::to_value(record)?);
     let extra = list.len().saturating_sub(KEEP);
     list.drain(..extra);
     // Compact: a tuning run has dozens of measurements.
     config::atomic_write(&path, &serde_json::to_vec(&store)?)
 }
 
-/// Records saved under any of these ids, newest first.
+/// Records saved under any of these ids, newest first, as many as are kept for one model.
 pub(crate) fn list(dir: &Path, ids: &[String]) -> Vec<Record> {
-    let mut store = load(dir).unwrap_or_default();
-    let mut out: Vec<Record> = ids.iter().filter_map(|id| store.models.remove(id)).flatten().collect();
+    let mut store = load(dir).ok().flatten().unwrap_or_default();
+    let saved = ids.iter().filter_map(|id| store.models.remove(id)).flatten();
+    let mut out: Vec<Record> = saved.filter_map(|v| serde_json::from_value(v).ok()).collect();
     // Same second: the one saved later first.
     out.reverse();
     out.sort_by_key(|r| std::cmp::Reverse(r.at));
+    out.truncate(KEEP);
     out
 }
 
 /// Models with records. Their ids stay with their files, so the records stay reachable.
 pub(crate) fn model_ids(dir: &Path) -> Vec<String> {
-    load(dir).unwrap_or_default().models.into_keys().collect()
+    load(dir).ok().flatten().unwrap_or_default().models.into_keys().collect()
 }
 
 #[cfg(test)]
@@ -146,9 +150,9 @@ mod tests {
         append(dir.path(), record("old-a", 3)).unwrap();
         append(dir.path(), record("old-a", 1000)).unwrap();
         let got = list(dir.path(), &["a".into(), "old-a".into()]);
-        assert_eq!(got.len(), KEEP + 2);
+        assert_eq!(got.len(), KEEP);
         assert_eq!(ids(&got)[..2], ["old-a-1000", "a-35"]);
-        assert_eq!(got.last().unwrap().id, "old-a-3");
+        assert!(!ids(&got).contains(&"old-a-3"), "too old by now");
         assert_eq!(model_ids(dir.path()), ["a", "old-a"]);
     }
 
@@ -164,13 +168,16 @@ mod tests {
     }
 
     #[test]
-    fn fields_of_a_newer_version_survive_a_save() {
+    fn records_of_a_newer_version_survive_a_save() {
         let dir = tempfile::tempdir().unwrap();
-        let text = r#"{"future":1,"models":{"a":[{"id":"x","model_id":"a","at":5,"tokens_per_watt":2}]}}"#;
+        let text = r#"{"future":1,"models":{"a":[{"id":"x","at":5,"tokens_per_watt":2},{"id":"y","at":5,"goal":"greenest"}]}}"#;
         std::fs::write(dir.path().join(FILE), text).unwrap();
         append(dir.path(), record("a", 6)).unwrap();
+        // The goal this version doesn't know hides one record, not the others.
+        assert_eq!(ids(&list(dir.path(), &["a".into()])), ["a-6", "x"]);
         let v: Value = serde_json::from_slice(&std::fs::read(dir.path().join(FILE)).unwrap()).unwrap();
         assert_eq!(v["future"], 1);
         assert_eq!(v["models"]["a"][0]["tokens_per_watt"], 2);
+        assert_eq!(v["models"]["a"][1]["goal"], "greenest");
     }
 }

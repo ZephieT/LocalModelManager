@@ -268,7 +268,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 | `repeats` | 每组最多测几次，1 到 5，默认 3。前两次的生成速度相差不超过 3%、首个 token 不超过 5% 时不测第三次。`context` 只测一次 |
 | `base` | 起始参数，默认是下次加载会用的参数 |
 
-每组先发一个不计入结果的短请求预热，再用固定的提示词测速，取各次的中位数。提示词开头每次不同，避免命中引擎的提示缓存。一组参数要比目前最好的一组好 2% 以上，并且超过测量本身的波动，才会被选中。启动命令和已测过的完全相同的组合会跳过。调参只给建议，不改保存的参数；要采用时由客户端把 `best` 写进 `PUT /lmm/models/{id}/profile` 的 `load`。
+每组先发一个不计入结果的短请求预热，再用固定的提示词测速，取各次的中位数。提示词开头每次不同，避免命中引擎的提示缓存。一组参数要比目前最好的一组好 2% 以上，并且超过测量本身的波动，才会被选中。启动命令和已测过的完全相同的组合会跳过。调参只给建议，不改保存的参数；要采用时由客户端把最好那组的 `changed` 合并进 `PUT /lmm/models/{id}/profile` 的 `load`。起始参数没有固定上下文时，后面各组都用第一组自动得到的长度，保证可比。`context` 从现在的长度开始往上试，现在的长度加载不了才往下试。
 
 运行时 `GET /lmm/jobs/{id}` 的 `detail` 是当前状态：`phase`（`loading`、`warmup`、`measuring`、`stopping`）、`trial`（第几组，测速为 0）、`planned`（最多几组）、`run`（第几次）、`repeats`、`changed`（这一组改了什么）、`trials`（已测完的各组）、`best_index`。
 
@@ -276,10 +276,10 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 | 字段 | 说明 |
 | --- | --- |
-| `id`、`kind`、`model_id`、`at`、`status`、`app_version` | 记录 ID、`bench` 或 `autotune`、测量时的模型 ID、结束时间（秒）、`done` 或 `cancelled`、管理器版本 |
+| `id`、`kind`、`model_id`、`at`、`status`、`app_version` | 记录 ID、`bench` 或 `autotune`、测量时的模型 ID、结束时间（秒）、`done`、`cancelled` 或 `interrupted`（中途有客户端加载了这个模型，任务本身的状态仍是 `done`）、管理器版本 |
 | `engine` | `id`、`name`、`version`（引擎没报告版本时为 null） |
 | `goal`、`base`、`best`、`best_index`、`gain` | 目标、起始参数、最好的一组参数、它在 `trials` 里的位置、按目标算比起始参数好多少（1.12 是好 12%） |
-| `complete` | 还有没试的值时为 false（到了 `max_trials` 或被取消） |
+| `complete` | 还有没试的值时为 false（到了 `max_trials`、被取消或被打断） |
 | `base_context` | 目标是 `context` 时，起始参数的上下文长度 |
 | `trials` | 每组的 `changed`、`values`、`draft_model`、`context`、`ok`、`error`、`est_memory_bytes`、`load_secs`、`gain` 和 `bench`。第一组是起始参数（`context` 除外） |
 | `params`、`bench` | 只有测速记录有：模型当时的加载参数和测量结果 |

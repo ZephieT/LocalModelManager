@@ -198,6 +198,14 @@ impl Reporter {
     }
 }
 
+/// Why tuning ended before it was through.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stop {
+    Cancelled,
+    /// A client loaded the model meanwhile, so no further copy can be started.
+    Loaded,
+}
+
 struct Tuner {
     mgr: Arc<Manager>,
     id: String,
@@ -210,6 +218,10 @@ struct Tuner {
     trials: Vec<Trial>,
     /// Command lines already tried: a value equal to the engine's default changes nothing.
     seen: HashSet<Vec<String>>,
+    /// The context parameter and the length the first trial got. An automatic context
+    /// depends on the other parameters and on free memory; the trials after the first
+    /// use its length, or they would be compared at different ones.
+    context: Option<(String, u64)>,
 }
 
 impl Tuner {
@@ -229,8 +241,8 @@ impl Tuner {
         }
     }
 
-    /// Tries `params` and adds the result to the list. `None` when the user cancelled.
-    async fn run(&mut self, params: &LoadParams, max_tokens: u32) -> Option<usize> {
+    /// Tries `params` and adds the result to the list. Returns its position.
+    async fn run(&mut self, params: &LoadParams, max_tokens: u32) -> std::result::Result<usize, Stop> {
         let changed: BTreeMap<String, Value> =
             params.values.iter().filter(|(k, v)| self.base.values.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
         let n = self.trials.len() + 1;
@@ -244,7 +256,11 @@ impl Tuner {
             })
             .await;
         let mut trial = Trial { values: params.values.clone(), changed, draft_model: params.draft_model.clone(), ..Default::default() };
-        if let Err(e) = self.start_and_measure(params, max_tokens, &mut trial).await? {
+        let mut launch = params.clone();
+        if let Some((key, length)) = &self.context {
+            launch.values.insert(key.clone(), (*length).into());
+        }
+        if let Err(e) = self.start_and_measure(&launch, max_tokens, &mut trial).await? {
             trial.error = Some(e.to_string());
         }
         trial.ok = trial.bench.is_some();
@@ -254,12 +270,12 @@ impl Tuner {
         }
         self.progress.line(describe(&trial)).await;
         self.trials.push(trial);
-        Some(n - 1)
+        Ok(n - 1)
     }
 
-    /// Starts the model on a spare port, measures it and stops it. The outer `None`
-    /// means the user cancelled; the engine has stopped by then.
-    async fn start_and_measure(&self, params: &LoadParams, max_tokens: u32, trial: &mut Trial) -> Option<Result<()>> {
+    /// Starts the model on a spare port, measures it and stops it. The inner result is
+    /// this combination's own; `Stop` ends the whole tuning, with the engine stopped.
+    async fn start_and_measure(&self, params: &LoadParams, max_tokens: u32, trial: &mut Trial) -> std::result::Result<Result<()>, Stop> {
         let mgr = &self.mgr;
         let cfg = mgr.config.read().await.clone();
         // Same admission as a load, under the same lock, so a load can't start beside a
@@ -268,7 +284,7 @@ impl Tuner {
             let _guard = mgr.load_lock.lock().await;
             // Checked under the lock: a client may have loaded the model since the last trial.
             if mgr.instances.read().await.contains_key(&self.id) {
-                bail!("{} was loaded by someone else while tuning", self.id);
+                return Ok(None);
             }
             let taken: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
             let port = process::free_port(cfg.backend_port_start + 200, &taken)?;
@@ -282,15 +298,16 @@ impl Tuner {
             }
             // Nothing waits from here on, so a cancel can't drop an engine that just started.
             let proc_ = process::spawn(&spec)?;
-            Ok((spec, proc_, mgr.reserve(est), Instant::now()))
+            Ok(Some((spec, proc_, mgr.reserve(est), Instant::now())))
         };
         let admitted = tokio::select! {
             a = admitted => a,
-            _ = self.cancel.cancelled() => return None,
+            _ = self.cancel.cancelled() => return Err(Stop::Cancelled),
         };
         let (spec, proc_, _reserved, started) = match admitted {
-            Ok(x) => x,
-            Err(e) => return Some(Err(e)),
+            Ok(Some(x)) => x,
+            Ok(None) => return Err(Stop::Loaded),
+            Err(e) => return Ok(Err(e)),
         };
         let peak = proc_.pid.map(|pid| bench::PeakMemory::watch(pid, spec.mapped_files.clone()));
         let measured = async {
@@ -308,7 +325,7 @@ impl Tuner {
             self.progress.phase("stopping").await;
         }
         proc_.stop(Duration::from_secs(15)).await;
-        Some(measured?.map(|mut m| {
+        Ok(measured.ok_or(Stop::Cancelled)?.map(|mut m| {
             if let Some(p) = &peak {
                 p.write_to(&mut m);
             }
@@ -388,6 +405,7 @@ pub async fn autotune(mgr: Arc<Manager>, job: String, id: String, req: TuneReque
         cancel,
         trials: vec![],
         seen: HashSet::new(),
+        context: None,
     };
     let mut record = new_record("autotune", &id, engine);
     record.goal = Some(req.goal);
@@ -405,15 +423,18 @@ pub async fn autotune(mgr: Arc<Manager>, job: String, id: String, req: TuneReque
     record.best_index = found.best_index;
     record.gain = found.best_index.and_then(|i| t.trials[i].gain);
     record.trials = t.trials;
-    if found.cancelled {
-        record.status = "cancelled".into();
+    match found.stopped {
+        Some(Stop::Cancelled) => record.status = "cancelled".into(),
+        Some(Stop::Loaded) if found.best_index.is_none() => bail!("{id} was loaded by a client while tuning"),
+        Some(Stop::Loaded) => record.status = "interrupted".into(),
+        None => {}
     }
     if !record.trials.is_empty() {
         save(&mgr, &record).await;
     }
     let mut result = serde_json::to_value(&record)?;
     result["best_trial"] = found.best_index.and_then(|i| result["trials"].get(i).cloned()).unwrap_or(Value::Null);
-    Ok(if found.cancelled { Ended::Cancelled(result) } else { Ended::Done(result) })
+    Ok(if found.stopped == Some(Stop::Cancelled) { Ended::Cancelled(result) } else { Ended::Done(result) })
 }
 
 struct Found {
@@ -421,11 +442,11 @@ struct Found {
     best_index: Option<usize>,
     /// Every value was tried.
     complete: bool,
-    cancelled: bool,
+    stopped: Option<Stop>,
 }
 
 /// Context lengths to try, shortest first: the engine's steps up to the model's own
-/// maximum, that maximum, and the length in use now, so the answer is never below it.
+/// maximum, that maximum, and the length in use now.
 fn context_steps(steps: &[Value], model_max: Option<u64>, now: Option<u64>) -> Vec<u64> {
     let max = model_max.unwrap_or(u64::MAX);
     let mut values: Vec<u64> = steps.iter().filter_map(Value::as_u64).collect();
@@ -438,7 +459,9 @@ fn context_steps(steps: &[Value], model_max: Option<u64>, now: Option<u64>) -> V
     values
 }
 
-/// Raises the context step by step until it no longer loads.
+/// Starts from the current context and raises it step by step until it no longer loads.
+/// Only when the current one doesn't load are shorter ones tried, so a run that ends
+/// early never suggests less than what works now.
 async fn longest_context(
     t: &mut Tuner,
     manifest: &crate::engine::EngineManifest,
@@ -451,25 +474,36 @@ async fn longest_context(
         .find(|p| p.tune_role.as_deref() == Some("context"))
         .ok_or_else(|| anyhow!("{} has no context-length parameter to tune", manifest.name))?;
     let values = context_steps(&p.tune, model_max, now);
-    let mut found = Found { best: t.base.clone(), best_index: None, complete: values.len() <= t.max_trials, cancelled: false };
-    let planned = values.len().min(t.max_trials);
+    let (shorter, up): (Vec<u64>, Vec<u64>) = values.into_iter().partition(|v| now.is_some_and(|n| *v < n));
+    let planned = up.len().min(t.max_trials);
     t.progress.update(|s| s.planned = planned).await;
-    for v in values.into_iter().take(planned) {
-        let mut cand = t.base.clone();
-        cand.values.insert(p.key.clone(), v.into());
-        let Some(i) = t.run(&cand, 32).await else {
-            found.cancelled = true;
-            found.complete = false;
-            break;
-        };
-        if !t.trials[i].ok {
-            // Longer ones need even more memory.
-            found.complete = true;
+    let mut found = Found { best: t.base.clone(), best_index: None, complete: true, stopped: None };
+    for (values, rising) in [(up, true), (shorter.into_iter().rev().collect(), false)] {
+        for v in values {
+            if t.trials.len() >= t.max_trials {
+                found.complete = false;
+                return Ok(found);
+            }
+            let mut cand = t.base.clone();
+            cand.values.insert(p.key.clone(), v.into());
+            let i = match t.run(&cand, 32).await {
+                Ok(i) => i,
+                Err(stop) => return Ok(Found { complete: false, stopped: Some(stop), ..found }),
+            };
+            let loads = t.trials[i].ok;
+            if loads {
+                found.best = cand;
+                found.best_index = Some(i);
+            }
+            publish_trials(t, found.best_index).await;
+            // Going up, longer ones need even more memory; going down, the first that loads wins.
+            if loads != rising {
+                break;
+            }
+        }
+        if found.best_index.is_some() {
             break;
         }
-        found.best = cand;
-        found.best_index = Some(i);
-        publish_trials(t, found.best_index).await;
     }
     Ok(found)
 }
@@ -504,15 +538,17 @@ async fn fastest(t: &mut Tuner, manifest: &crate::engine::EngineManifest, has_dr
     let planned = planned.min(t.max_trials);
     t.progress.update(|s| s.planned = planned).await;
 
-    let mut found = Found { best: t.base.clone(), best_index: None, complete: true, cancelled: false };
+    let mut found = Found { best: t.base.clone(), best_index: None, complete: true, stopped: None };
     let base = t.base.clone();
     t.is_new(&base).await;
-    if t.run(&base, 256).await.is_none() {
-        return Ok(Found { complete: false, cancelled: true, ..found });
+    if let Err(stop) = t.run(&base, 256).await {
+        return Ok(Found { complete: false, stopped: Some(stop), ..found });
     }
     if !t.trials[0].ok {
         bail!("the starting parameters don't load: {}", t.trials[0].error.clone().unwrap_or_default());
     }
+    let context_key = manifest.params.iter().find(|p| p.tune_role.as_deref() == Some("context")).map(|p| p.key.clone());
+    t.context = context_key.zip(t.trials[0].context);
     let mut best = 0;
     publish_trials(t, Some(best)).await;
     'dims: for p in dims {
@@ -526,10 +562,13 @@ async fn fastest(t: &mut Tuner, manifest: &crate::engine::EngineManifest, has_dr
                 found.complete = false;
                 break 'dims;
             }
-            let Some(i) = t.run(&cand, 256).await else {
-                found.complete = false;
-                found.cancelled = true;
-                break 'dims;
+            let i = match t.run(&cand, 256).await {
+                Ok(i) => i,
+                Err(stop) => {
+                    found.complete = false;
+                    found.stopped = Some(stop);
+                    break 'dims;
+                }
             };
             if let (Some(new), Some(old)) = (&t.trials[i].bench, &t.trials[best].bench) {
                 if t.goal.better(new, old) {

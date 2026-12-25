@@ -414,3 +414,4 @@ a.btn { display: inline-block; text-decoration: none; }
 .tune-table td:first-child, .tune-record td { white-space: normal; }
 .tune-table .tune-error { white-space: normal; }
 .tune-engine { max-width: 140px; overflow: hidden; text-overflow: ellipsis; }
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

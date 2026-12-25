@@ -75,11 +75,7 @@ impl Manager {
             if let Some(j) = running {
                 return Err(Box::new(j));
             }
-            let job = self.new_job(kind, model_id).await;
-            if let Some(j) = self.jobs.write().await.get_mut(&job) {
-                j.cancel = Some(flag.clone());
-            }
-            job
+            self.add_job(kind, model_id, Some(flag.clone())).await
         };
         let work = tokio::spawn(work(self.clone(), job.clone(), flag));
         let (mgr, id) = (self.clone(), job.clone());

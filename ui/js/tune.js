@@ -11,6 +11,7 @@ let tuneRecords = [];
 
 function renderTune() {
   tuneJob = null;
+  tuneRecords = [];
   $("#d-body").innerHTML = `
     <div class="row">
       <button class="btn" id="bench">开始测速</button>
@@ -28,13 +29,15 @@ function renderTune() {
     <p class="muted" id="tune-hint">调参前请卸载模型</p>
     <p class="muted" id="tune-other" hidden></p>
     <div id="job" style="margin-top:14px"></div>
+    <p class="sr-only" id="tune-said" role="status"></p>
     <div id="tune-history"></div>`;
   tuneButtons();
   const url = (action) => `/lmm/models/${encodeURIComponent(current)}/${action}`;
-  const repeats = () => parseInt($("#repeats").value, 10) || 3;
+  const count = (id, min, max, fallback) => Math.min(max, Math.max(min, parseInt($(id).value, 10) || fallback));
+  const repeats = () => count("#repeats", 1, 5, 3);
   $("#bench").addEventListener("click", () => startJob(url("bench"), { repeats: repeats() }));
   $("#tune").addEventListener("click", () =>
-    startJob(url("autotune"), { goal: $("#goal").value, max_trials: parseInt($("#trials").value, 10) || 10, repeats: repeats() }));
+    startJob(url("autotune"), { goal: $("#goal").value, max_trials: count("#trials", 2, 40, 10), repeats: repeats() }));
   const run = ++tuneRun;
   resumeJob(run);
   loadTuneHistory();
@@ -62,7 +65,7 @@ function jobError(message) {
   const text = logText(message);
   if (/^unload .* first/.test(text)) return "调参前请先卸载模型。";
   if (/^model not available/.test(text)) return "模型没有加载，加载后再测速。";
-  if (/was loaded by someone else/.test(text)) return "调参期间有客户端加载了这个模型，这一组没有测。";
+  if (/was loaded by a client while tuning/.test(text)) return "刚开始调参就有客户端加载了这个模型，没有测成。请卸载后再试。";
   if (/more than the memory budget/.test(text)) return "预计占用超过内存预算，没有加载。";
   const start = text.match(/^the starting parameters don't load: ([\s\S]*)/);
   if (start) return "现在的参数加载不了：" + jobError(start[1]);
@@ -92,7 +95,12 @@ async function resumeJob(run) {
   try {
     const { jobs } = await api("/lmm/jobs");
     const j = jobs.find((x) => x.status === "running" && ["bench", "autotune"].includes(x.kind));
-    if (j && tuneShown(run)) await followJob(j.id, j.model_id, run);
+    if (j && tuneShown(run)) { await followJob(j.id, j.model_id, run); return; }
+    // A failed run leaves no history, so say so when it happened while this tab was closed.
+    const last = jobs.find((x) => x.model_id === current && ["bench", "autotune"].includes(x.kind));
+    if (last?.status !== "failed") return;
+    const failed = await api(`/lmm/jobs/${last.id}`);
+    if (tuneShown(run)) showJobResult(failed);
   } catch { /* The status poll tells the user when the manager is unreachable. */ }
 }
 
@@ -103,7 +111,7 @@ async function followJob(id, model, run) {
   const mine = model === current;
   if (mine) {
     $("#job").innerHTML = `<div class="glass-inset panel" id="tune-progress">
-        <div class="row between"><span id="tune-step" role="status">开始…</span><button class="btn small" id="tune-cancel">取消</button></div>
+        <div class="row between"><span id="tune-step">开始…</span><button class="btn small" id="tune-cancel">取消</button></div>
         <div class="bar" style="margin-top:10px"><div id="tune-bar"></div></div>
       </div><div id="tune-trials"></div>`;
     $("#tune-cancel").addEventListener("click", async (e) => {
@@ -154,6 +162,8 @@ function showJobProgress(j) {
   const phase = { loading: "正在加载", warmup: "正在预热", measuring: "正在测速" + run, stopping: "正在停止引擎" }[d.phase] || "";
   const what = paramText(d.engine?.id, d.changed) || "现在的参数";
   $("#tune-step").textContent = d.trial ? `第 ${d.trial} 组，最多 ${d.planned} 组：${what}，${phase}` : phase;
+  // Screen readers hear each combination, not every run.
+  if (d.trial) tuneSay(`第 ${d.trial} 组，最多 ${d.planned} 组：${what}`);
   // Loading counts as one step of a combination, each run as another.
   const step = d.phase === "loading" ? 0 : d.phase === "warmup" ? 1 : d.run + 0.5;
   const part = Math.min(step / (d.repeats + 1.5), 1);
@@ -161,7 +171,17 @@ function showJobProgress(j) {
   if (d.trials?.length) $("#tune-trials").innerHTML = trialTable(d, "现在的参数");
 }
 
+function tuneSay(text) {
+  const said = $("#tune-said");
+  if (said && said.textContent !== text) said.textContent = text;
+}
+
 function showJobResult(j) {
+  drawJobResult(j);
+  tuneSay($("#job .tune-headline, #job > p, #job dl")?.textContent || "");
+}
+
+function drawJobResult(j) {
   const box = $("#job");
   if (j.status === "failed") {
     const lines = logText(j.error).split("\n").filter((l) => l.trim());
@@ -176,6 +196,8 @@ function showJobResult(j) {
 }
 
 const pct = (x) => `${Math.abs(x * 100).toFixed(Math.abs(x) < 0.0995 ? 1 : 0).replace(/\.0$/, "")}%`;
+// 1 (no difference) when either figure is missing, as the manager counts it.
+const times = (a, b) => (a > 0 && b > 0 ? a / b : 1);
 // 1.12 → "快 12%". Under half a percent reads as no difference.
 const faster = (ratio) => (!ratio || Math.abs(ratio - 1) < 0.005 ? "一样快" : ratio > 1 ? `快 ${pct(ratio - 1)}` : `慢 ${pct(1 - ratio)}`);
 // A shorter time: 0.8 → "短 20%".
@@ -184,7 +206,7 @@ const shorter = (ratio) => (!ratio || Math.abs(ratio - 1) < 0.005 ? "一样" : r
 function benchHtml(r) {
   // The newest saved test of the same engine before this one.
   const last = tuneRecords.find((x) => x.kind === "bench" && x.id !== r.record_id && x.bench && x.engine?.id === r.engine?.id);
-  const compare = last ? `，比上次${faster(r.decode_tps / last.bench.decode_tps)}` : "";
+  const compare = last ? `，比上次${faster(times(r.decode_tps, last.bench.decode_tps))}` : "";
   return `<dl class="kv"><dt>生成速度</dt><dd>${fmtTps(r.decode_tps)} token/秒${compare}</dd><dt>首个 token</dt><dd>${fmtMs(r.ttft_ms)}</dd>
     <dt>预填充速度</dt><dd>${r.prefill_tps != null ? r.prefill_tps.toFixed(0) : "–"} token/秒</dd>
     <dt>草稿接受率</dt><dd>${r.draft_acceptance != null ? (r.draft_acceptance * 100).toFixed(0) + "%" : "–"}</dd>
@@ -199,12 +221,16 @@ function trialTable(r, baseName) {
   const rows = r.trials.map((t, i) => {
     const name = esc(paramText(r.engine?.id, t.changed) || baseName) + (i === r.best_index ? ` <span class="pill ok">最好</span>` : "");
     const b = t.bench;
-    if (!b) return `<tr><td>${name}</td><td colspan="${vram ? 4 : 3}" class="muted tune-error" title="${esc(logText(t.error))}">${esc(jobError(t.error || "没有结果").split("\n")[0])}</td></tr>`;
+    if (!b) {
+      const why = esc(jobError(t.error || "没有结果").split("\n")[0]);
+      const more = String(t.error || "").includes("\n") ? `<details class="small"><summary>${why}</summary><pre class="fail-log">${esc(logText(t.error))}</pre></details>` : why;
+      return `<tr><td>${name}</td><td colspan="${vram ? 4 : 3}" class="muted tune-error">${more}</td></tr>`;
+    }
     const diff = (text) => (base && i > 0 ? ` <span class="muted">${text}</span>` : "");
     const runs = (b.runs || []).map((x) => fmtTps(x.decode_tps)).join("、");
     return `<tr${i === r.best_index ? ' class="live"' : ""}><td>${name}</td>
-      <td title="各次：${runs} token/秒">${fmtTps(b.decode_tps)}${diff(faster(b.decode_tps / base?.decode_tps))}</td>
-      <td>${fmtMs(b.ttft_ms)}${diff(shorter(b.ttft_ms / base?.ttft_ms))}</td>
+      <td title="各次：${runs} token/秒">${fmtTps(b.decode_tps)}${diff(faster(times(b.decode_tps, base?.decode_tps)))}</td>
+      <td>${fmtMs(b.ttft_ms)}${diff(shorter(times(b.ttft_ms, base?.ttft_ms)))}</td>
       <td>${gb(b.peak_memory_bytes)}</td>${vram ? `<td>${gb(b.peak_vram_bytes)}</td>` : ""}</tr>`;
   }).join("");
   return `<div class="mon-table tune-table"><table><thead><tr><th>参数</th><th>生成速度（token/秒）</th><th>首个 token</th><th>峰值内存</th>${vram ? "<th>峰值显存</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div>`;
@@ -213,39 +239,54 @@ function trialTable(r, baseName) {
 // The outcome in one sentence. `now` is "现在" for a fresh result, "当时" for an old one.
 function tuneHeadline(r, now) {
   const best = r.trials[r.best_index];
-  const rest = r.complete ? "" : r.status === "cancelled" ? "已取消，只比较了测完的几组。" : "到了最多尝试的组数，还有没试的值。";
+  const only = r.trials.length === 1 && r.goal !== "context" ? `只测完了${now}的参数，还没有和别的比较。` : "只比较了测完的几组。";
+  const rest = { cancelled: "已取消，" + only, interrupted: "有客户端加载了这个模型，提前结束，" + only }[r.status]
+    || (r.complete ? "" : "到了最多尝试的组数，还有没试的值。");
   if (!best) return (r.status === "cancelled" ? "已取消，还没有测完任何一组。" : "没有一档能加载，请看下面的原因。");
   if (r.goal === "context") {
     if (best.context && best.context === r.base_context) return `${now}的上下文 ${fmtNum(best.context)} 已经是能加载的最长一档。${rest}`;
     const was = r.base_context ? `，${now}是 ${fmtNum(r.base_context)}` : "";
     return `能加载的最长上下文是 ${fmtNum(best.context ?? Object.values(best.changed)[0])}${was}。${rest}`;
   }
+  if (!r.best_index && r.trials.length === 1) return r.complete ? "这个模型用的引擎没有别的值可以试。" : rest;
   if (!r.best_index) return `${now}的参数已经是${r.complete ? "" : "试过的里面"}最好的，没有更好的组合。${rest}`;
   const base = r.trials[0].bench;
-  const speed = `生成速度比${now}${faster(best.bench.decode_tps / base.decode_tps)}`;
-  const ttft = `首个 token 的等待时间比${now}${shorter(best.bench.ttft_ms / base.ttft_ms)}`;
+  const speed = `生成速度比${now}${faster(times(best.bench.decode_tps, base.decode_tps))}`;
+  const ttft = `首个 token 的等待时间比${now}${shorter(times(best.bench.ttft_ms, base.ttft_ms))}`;
   const text = { speed, ttft, balanced: `综合比${now}快 ${pct(r.gain - 1)}：${speed}，${ttft}` }[r.goal];
   return `${text}。${rest}`;
 }
 
-const canAdopt = (r) => r.best && r.trials[r.best_index] && (r.goal === "context" ? r.trials[r.best_index].context !== r.base_context : r.best_index > 0);
+// The values were found on the record's engine; another one may not have these parameters.
+const sameEngine = (r) => !detail || engineFor(detail) === r.engine?.id;
+const canAdopt = (r) => r.trials[r.best_index] && (r.goal === "context" ? r.trials[r.best_index].context !== r.base_context : r.best_index > 0);
 
 function recordHtml(r, now) {
-  const adopt = canAdopt(r)
+  r = { ...r, trials: r.trials || [] };
+  const adopt = canAdopt(r) && !sameEngine(r)
+    ? `<p class="muted">这个结果是用 ${esc(r.engine?.name || r.engine?.id)} 测的，换回这个引擎后才能采用。</p>`
+    : canAdopt(r)
     ? `<div class="row" style="margin:8px 0"><span>${esc(paramText(r.engine?.id, r.trials[r.best_index].changed))}</span><button class="btn primary" data-adopt>采用这组参数</button></div>`
     : "";
   return `<p class="tune-headline">${esc(tuneHeadline(r, now))}</p>${adopt}${r.trials.length ? trialTable(r, `${now}的参数`) : ""}`;
 }
 
+// Saves only what the button's row lists, on top of the settings saved now: other edits
+// made since the run stay, and so does an import the user hasn't saved yet.
 function bindAdopt(box, r) {
   $("[data-adopt]", box)?.addEventListener("click", async (e) => {
     const button = e.currentTarget;
     const id = detail.id;
+    const url = `/lmm/models/${encodeURIComponent(id)}/profile`;
+    const { changed } = r.trials[r.best_index];
     button.disabled = true;
     try {
-      const profile = { ...detail.profile, load: { ...detail.profile?.load, ...r.best } };
-      const saved = await api(`/lmm/models/${encodeURIComponent(id)}/profile`, { method: "PUT", body: profile });
-      if (detail?.id === id) detail.profile = saved;
+      const now = await api(url);
+      const saved = await api(url, { method: "PUT", body: { ...now, load: { ...now.load, ...changed } } });
+      if (detail?.id === id) {
+        detail.profile = detail._imported ? { ...detail.profile, load: { ...detail.profile.load, ...changed } } : saved;
+        refreshCurrentCard(id);
+      }
       toast("已采用，下次加载时生效");
     } catch (err) {
       toast(err.message, 5000);
@@ -287,9 +328,10 @@ function toggleRecord(button, r) {
   if (open) { tr.nextElementSibling.remove(); return; }
   const cell = document.createElement("tr");
   cell.className = "tune-record";
-  const loaded = r.kind === "bench" ? paramText(r.engine?.id, Object.fromEntries(Object.entries(r.params || {}).filter(([k, v]) => v !== null && !["engine", "draft_model", "extra_args"].includes(k)))) : "";
+  const { engine, draft_model: draft, extra_args: extra, ...values } = r.params || {};
+  const loaded = [paramText(r.engine?.id, values), draft && `草稿模型 ${draft}`, extra?.length && `额外参数 ${extra.join(" ")}`].filter(Boolean).join("，");
   const body = r.kind === "bench"
-    ? `<p class="muted">${esc(loaded ? "当时的参数：" + loaded : "当时用的是默认参数。")}</p>`
+    ? `<p class="muted">${esc(loaded ? "当时的参数：" + loaded : "当时没有自己设的参数，都用默认值。")}</p>`
     : recordHtml(r, "当时");
   cell.innerHTML = `<td colspan="7">${body}</td>`;
   tr.after(cell);

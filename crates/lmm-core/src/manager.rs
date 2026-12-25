@@ -1474,6 +1474,12 @@ impl Manager {
     }
 
     pub async fn new_job(&self, kind: &str, model_id: &str) -> String {
+        self.add_job(kind, model_id, None).await
+    }
+
+    /// Nothing waits after the job is in the list, so a dropped caller can't leave one
+    /// there that nobody works on.
+    pub(crate) async fn add_job(&self, kind: &str, model_id: &str, cancel: Option<crate::jobs::CancelFlag>) -> String {
         let id = format!("job{}", self.job_seq.fetch_add(1, Ordering::Relaxed));
         self.jobs.write().await.insert(
             id.clone(),
@@ -1487,7 +1493,7 @@ impl Manager {
                 error: None,
                 started_at: now(),
                 detail: None,
-                cancel: None,
+                cancel,
             },
         );
         self.events
