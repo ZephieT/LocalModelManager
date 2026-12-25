@@ -95,6 +95,22 @@ tokio::task_local! {
     pub(crate) static VISIT: Visit;
 }
 
+/// Who the request being handled comes from. The shared listener sets the scopes this
+/// reads, so without them it is this computer.
+pub(crate) fn caller() -> crate::requests::Caller {
+    match PRINCIPAL.try_with(Clone::clone) {
+        Err(_) => crate::requests::Caller::local(),
+        Ok(principal) => crate::requests::Caller {
+            origin: "lan",
+            device_id: match principal {
+                Principal::Device(id) => Some(id),
+                Principal::Shared(_) => None,
+            },
+            device: VISIT.try_with(|visit| visit.lock().unwrap().device.clone()).ok().flatten(),
+        },
+    }
+}
+
 // Only copy catalog identifiers and validated options, never arbitrary request fields.
 pub(crate) fn record_model(id: &str, effort: Option<&str>) {
     let _ = VISIT.try_with(|visit| {

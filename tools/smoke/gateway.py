@@ -207,6 +207,10 @@ def check_grants(base, client, key):
     assert not call(base, "/api/ps")["models"]
     call(base, endpoint, {"name": "desktop", "models": [B]}, method="PUT")
     assert [m["id"] for m in call(client, "/v1/models", key=limited)["data"]] == [B]
+    assert call(client, CHAT, chat(B), key=limited)["choices"]
+    row = call(base, "/lmm/requests")["requests"][0]
+    assert (row["origin"], row["device_id"], row["device"], row["model_id"]) == ("lan", device["id"], "desktop", B)
+    call(base, f"/lmm/models/{B}/unload", {})
     assert len(call(client, "/v1/models", key=key)["data"]) == 2
     for ids in [[A], [A, B]]:
         call(base, "/lmm/sharing", {"enabled": True, "models": ids}, method="PUT")
@@ -310,6 +314,17 @@ def exercise(base, lan, pair=None):
         else:
             raise AssertionError("stream ended without [DONE]")
         assert parts == 70
+
+    # The stream may still be closing. The refused request is in the log too.
+    for _ in range(50):
+        rows = call(base, "/lmm/requests")["requests"]
+        if rows[0]["completion_tokens"] == 70:
+            break
+        time.sleep(0.1)
+    origin = "lan" if lan else "local"
+    assert [(r["model_id"], r["status"], r["result"], r["origin"], r["device"]) for r in rows[:2]] == [
+        (A, 200, "done", origin, None), (B, 409, "failed", origin, None)], rows[:2]
+    assert rows[0]["gen_tps"] > 0 and "private-test" not in json.dumps(rows)
 
     check_client_errors(base, client, key, lan)
 

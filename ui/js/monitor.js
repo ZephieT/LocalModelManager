@@ -35,6 +35,48 @@ function axLabel(text, x, y, anchor = "start") {
   return `<span class="ax ${anchor}" style="left:${x.toFixed(2)}%;top:${y.toFixed(0)}px">${esc(text)}</span>`;
 }
 
+// Replaces the content only when it changed, so a repeated refresh doesn't flicker or drop a text selection.
+function setHtml(el, html) {
+  if (el.lastHtml === html) return;
+  el.lastHtml = html;
+  el.innerHTML = html;
+}
+
+// A request's time, with the date when it wasn't today.
+function whenText(ms) {
+  const d = new Date(ms), now = new Date();
+  if (d.toDateString() === now.toDateString()) return clock(ms);
+  const day = `${d.getMonth() + 1}/${d.getDate()}`;
+  return `${d.getFullYear() === now.getFullYear() ? day : `${d.getFullYear()}/${day}`} ${clock(ms)}`;
+}
+
+// The generation speed of a finished request. A reply sent in one piece often carries no
+// timing, so its "–" explains why and gives the average over the whole request.
+function speedCell(r) {
+  if (r.gen_tps != null || r.stream || !r.completion_tokens || !r.duration_ms) return fmtTps(r.gen_tps);
+  const average = fmtTps(r.completion_tokens / (r.duration_ms / 1000));
+  return `<span class="hint" title="引擎没报生成时间，无法单独算出生成速度。整个请求平均 ${average} tok/s，含读提示。">–</span>`;
+}
+
+const RUN_TAG = { test: "测试", bench: "测速", tune: "调参" };
+function resultPill(r) {
+  if (r.result === "failed" || r.error) {
+    const http = r.status === 0 ? "引擎没有响应" : r.status ? `HTTP ${r.status}` : "";
+    return `<span class="pill bad" title="${esc([logText(r.error), http].filter(Boolean).join("\n"))}">出错</span>`;
+  }
+  return r.result === "stopped" || r.aborted ? `<span class="pill">已停止</span>` : `<span class="pill ok">完成</span>`;
+}
+
+// Rows of finished requests, for the monitor and the usage page.
+// `extra(r)` adds cells after the time, `live` holds rows to put first.
+function requestTable(rows, { live = "", extraHead = "", extra = () => "", apiHead = "来源" } = {}) {
+  return `<table><tr><th>时间</th>${extraHead}<th>${apiHead}</th><th>输入</th><th>输出</th><th>首字</th><th>速度</th><th>耗时</th><th>结果</th></tr>${live}${rows.map((r) => `<tr>
+        <td>${whenText(r.started_ms)}${RUN_TAG[r.kind] ? ` <span class="tag">${RUN_TAG[r.kind]}</span>` : ""}</td>${extra(r)}<td>${esc(API_NAME[r.api] || r.api)}${r.stream ? "" : " <span class='muted'>整段</span>"}</td>
+        <td${r.cached_tokens ? ` title="其中缓存命中 ${fmtNum(r.cached_tokens)}"` : ""}>${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}</td><td>${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
+        <td>${fmtMs(r.ttft_ms)}</td><td><b>${speedCell(r)}</b></td><td>${fmtMs(r.duration_ms)}</td>
+        <td>${resultPill(r)}</td></tr>`).join("")}</table>`;
+}
+
 // Bars for the generation speed of recent requests (oldest left).
 function speedChart(recent) {
   const rs = recent.slice().reverse();
@@ -51,7 +93,7 @@ function speedChart(recent) {
     const h = Math.max(2, ((r.gen_tps || 0) / max) * (H - 30));
     const x = pad + i * slot + (slot - bw) / 2;
     const cls = r.error ? "bad" : r.aborted ? "stopped" : r.gen_tps == null ? "none" : "ok";
-    const tip = `${clock(r.started_ms)} ${API_NAME[r.api] || r.api}\n${r.error ? "出错：" + r.error : r.aborted ? "已停止" : "完成"}\n生成 ${fmtTps(r.gen_tps)} tok/s\n输出 ${fmtNum(r.completion_tokens)} token`;
+    const tip = `${whenText(r.started_ms)} ${API_NAME[r.api] || r.api}\n${r.error ? "出错：" + r.error : r.aborted ? "已停止" : "完成"}\n生成 ${fmtTps(r.gen_tps)} tok/s\n输出 ${fmtNum(r.completion_tokens)} token`;
     return `<rect class="bar ${cls}" x="${x.toFixed(1)}" y="${(H - 16 - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(5, bw / 2)}"><title>${esc(tip)}</title></rect>`;
   }).join("");
   return `<div class="chart-wrap yaxis"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${ticks}${bars}</svg>
@@ -164,15 +206,41 @@ function monitorEmpty(e) {
   const box = $("#mon");
   if (!box) return;
   const notLoaded = /not loaded/.test(e.message);
-  box.innerHTML = `<div class="mon-empty glass-inset">
+  // Called every 2 seconds: the button and the table keep their elements while nothing changes.
+  if (!$("#mon-idle", box)) {
+    box.innerHTML = `<div id="mon-idle"></div><div class="glass-inset panel hidden" id="mon-past"><div class="panel-title">最近请求</div><div class="mon-table"></div></div>`;
+    $("#mon-idle").addEventListener("click", async (ev) => {
+      if (ev.target.id !== "mon-load") return;
+      ev.target.disabled = true;
+      try { await loadModel(mon.id); await tick(); } catch (err) { toast(err.message, 6000); }
+      ev.target.disabled = false;
+    });
+    mon.pastAt = 0;
+  }
+  setHtml($("#mon-idle"), `<div class="mon-empty glass-inset">
     <b>${notLoaded ? "模型未加载" : "无法读取运行状态"}</b>
     ${notLoaded ? "" : `<p class="muted">${esc(e.message)}</p>`}
-    ${notLoaded && detail && !detail.external ? `<button class="btn primary" id="mon-load">加载</button>` : ""}</div>`;
-  $("#mon-load")?.addEventListener("click", async (ev) => {
-    ev.target.disabled = true;
-    try { await loadModel(mon.id); await tick(); } catch (err) { toast(err.message, 6000); ev.target.disabled = false; }
-  });
+    ${notLoaded && detail && !detail.external ? `<button class="btn primary" id="mon-load">加载</button>` : ""}</div>`);
+  if (notLoaded) {
+    showPastRequests(mon);
+  } else {
+    $("#mon-past").classList.add("hidden");
+    mon.pastAt = 0;
+  }
   mon.logNext = 0; mon.logs = [];
+}
+
+// The model's last requests, under the load button. Nothing new comes in while it isn't
+// loaded, so reading them again every now and then is enough.
+async function showPastRequests(run) {
+  if (Date.now() - run.pastAt < 15000) return;
+  run.pastAt = Date.now();
+  let rows;
+  try { rows = (await api(`/lmm/requests?model=${encodeURIComponent(run.id)}&limit=20`)).requests; } catch { return; }
+  const past = $("#mon-past");
+  if (run !== mon || !past) return;
+  past.classList.toggle("hidden", !rows.length);
+  if (rows.length) setHtml($(".mon-table", past), requestTable(rows));
 }
 
 const CTX_SOURCE = { set: "手动", script: "启动脚本", fit: "按内存分配", auto: "自动", engine: "引擎默认" };
@@ -230,7 +298,7 @@ function drawMonitor(d) {
   const waiting = (l) => !l.stream && (!l.prompt_total || l.prompt_done >= l.prompt_total);
   const genTile = cur && cur.phase === "generating"
     ? statTile("生成速度", fmtTps(cur.current_tps ?? cur.gen_tps), " tok/s", `输出 ${fmtNum(cur.tokens)}，平均 ${fmtTps(cur.gen_tps)}`, sparkline(gen, "var(--ok)"))
-    : statTile("生成速度", fmtTps(last?.gen_tps), " tok/s", cur ? `${waiting(cur) ? "等待完整响应" : "读取提示"} ${fmtMs(cur.elapsed_ms)}` : last ? `上次输出 ${last.approx_tokens ? "约 " : ""}${fmtNum(last.completion_tokens)} token` : "暂无请求", sparkline(gen, "var(--ok)"));
+    : statTile("生成速度", last ? speedCell(last) : "–", " tok/s", cur ? `${waiting(cur) ? "等待完整响应" : "读取提示"} ${fmtMs(cur.elapsed_ms)}` : last ? `上次输出 ${last.approx_tokens ? "约 " : ""}${fmtNum(last.completion_tokens)} token` : "暂无请求", sparkline(gen, "var(--ok)"));
   const promptTile = cur && cur.phase === "prompt" && !waiting(cur)
     ? statTile("读提示", cur.prompt_total ? Math.round((cur.prompt_done / cur.prompt_total) * 100) : "…", cur.prompt_total ? " %" : "", promptLine(cur), "")
     : cur?.ttft_ms
@@ -271,11 +339,7 @@ function drawMonitor(d) {
         <td>${fmtMs(l.ttft_ms)}</td><td><b>${fmtTps(l.current_tps ?? l.gen_tps)}</b></td><td>${fmtMs(l.elapsed_ms)}</td>
         <td><span class="pill live">${liveLabel(l)}</span></td></tr>`).join("");
   $("#mon-recent").innerHTML = recent.length || live.length
-    ? `<table><tr><th>时间</th><th>来源</th><th>输入</th><th>输出</th><th>首字</th><th>速度</th><th>耗时</th><th>结果</th></tr>${liveRows}${recent.slice(0, 20).map((r) => `<tr>
-        <td>${clock(r.started_ms)}</td><td>${esc(API_NAME[r.api] || r.api)}${r.stream ? "" : " <span class='muted'>整段</span>"}</td>
-        <td>${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}</td><td>${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
-        <td>${fmtMs(r.ttft_ms)}</td><td><b>${fmtTps(r.gen_tps)}</b></td><td>${fmtMs(r.duration_ms)}</td>
-        <td>${r.error ? `<span class="pill bad" title="${esc(logText(r.error))}">出错</span>` : r.aborted ? `<span class="pill">已停止</span>` : `<span class="pill ok">完成</span>`}</td></tr>`).join("")}</table>`
+    ? requestTable(recent.slice(0, 20), { live: liveRows })
     : `<div class="chart-empty">暂无请求</div>`;
 
   if (d.logs) {

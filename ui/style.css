@@ -406,3 +406,32 @@ a.btn { display: inline-block; text-decoration: none; }
 .folder-row:last-child { padding-bottom: 0; }
 .folder-row .btn { flex: none; }
 .folder-info { display: grid; gap: 4px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+/* Usage page */
+#usage { display: flex; flex-direction: column; gap: 14px; }
+#usage > .card { margin: 0; }
+#usage .card h3 { margin: 0; font-size: 16px; }
+#usage .stat { min-height: 0; padding-bottom: 12px; }
+@media (max-width: 960px) { #usage .mon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+#usage .empty { padding: 12px 0; }
+#usage .chart-empty { height: auto; padding: 18px; }
+#usage select.glass-input { padding: 5px 10px; font-size: 13px; }
+.usage-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); gap: 14px; }
+.usage-tables > .card, #usage-list { margin: 0; min-width: 0; }
+.usage-tables .mon-table, #usage-rows { margin-top: 8px; }
+.usage-name { display: inline-block; max-width: 150px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+button.usage-name { border: 0; background: none; padding: 0; font: inherit; color: var(--accent); cursor: pointer; }
+button.usage-name:hover { text-decoration: underline; }
+#usage-more { display: block; margin: 12px auto 0; }
+#usage-settings p { margin: 8px 0 0; }
+.day-chart { position: relative; height: 150px; margin-top: 12px; padding-left: 44px; }
+.day-chart .ax { position: absolute; font-size: 10px; line-height: 12px; color: var(--muted); white-space: nowrap; pointer-events: none; font-variant-numeric: tabular-nums; }
+.day-chart .ax.y { left: 0; width: 38px; text-align: right; transform: translateY(50%); }
+.day-chart .line-x { position: absolute; left: 44px; right: 0; height: 1px; background: rgba(127,127,127,.18); }
+.day-bars { position: absolute; left: 44px; right: 0; top: 6px; bottom: 18px; display: flex; }
+.day-bars > div { flex: 1; position: relative; display: flex; align-items: flex-end; justify-content: center; }
+.day-bars i { width: 62%; max-width: 26px; border-radius: 4px 4px 0 0; background: var(--accent); opacity: .85; }
+.day-bars > div:hover { background: rgba(127,127,127,.08); }
+.day-bars > div:hover i { opacity: 1; }
+.day-bars .ax { bottom: -16px; left: 50%; transform: translateX(-50%); }
+.hint { cursor: help; }

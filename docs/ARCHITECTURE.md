@@ -12,6 +12,7 @@
  │ server.rs   网关 + /lmm 管理接口 + 内置界面  │
  │ manager.rs  模型目录、运行实例、加载/卸载    │
  │ events.rs   事件流：做了什么、为什么         │
+ │ requests.rs 请求记录表：用量、监控、调参历史 │
  │ sharing.rs  家庭共享授权和局域网监听         │
  │ remote.rs   接收端外部服务目录和自动刷新     │
  │ clients.rs  模型能力和本机客户端同步         │
@@ -41,7 +42,8 @@
 | `models.js` | 路由 `route`、侧栏内存、`refreshStatus` 和顶部警告、模型卡片、加载和卸载、搜索、重新检测 |
 | `folders.js` | 「模型目录」 |
 | `drawer.js` | 模型抽屉：测试对话、调参表单和启动命令预览、测速和自动调参、日志 |
-| `monitor.js` | 抽屉里的实时监控：统计块和图表 |
+| `monitor.js` | 抽屉里的实时监控：统计块和图表，请求表格 `requestTable`（用量页也用） |
+| `usage.js` | 「用量」：按天、模型和设备的合计，请求明细，记录保留多久和清空 |
 | `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode、压缩阈值 |
 | `engines.js` | 「推理引擎」、外部服务和添加引擎向导 |
 | `system.js` | 「本机状态」：版本和检查更新、系统信息、多模型开关、配置修复 |
@@ -49,7 +51,7 @@
 
 只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
 
-`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
 
 ## 客户端请求回放
 
@@ -108,6 +110,30 @@
 
 `engine::params_from_args` 是 `build_launch` 的反函数，靠引擎描述文件里的 `args`、`aliases`、`import_ignore` 识别参数。`split_shell` 是一个够用的 shell 解析器：变量、`${N:-默认}`、`$(dirname "$0")`、`. 配置文件`、续行。读不出的变量进 `unresolved`，不会当成值。
 
+## 请求记录
+
+`requests.rs` 的 `RequestLog`（`Manager.requests`）是用量、监控和调参历史共用的一张表，存在配置目录的 `requests.db`（SQLite，用已有的 `rusqlite`）。一行是一次请求：时间、来源（`origin` 为 `local` 或 `lan`，设备 ID 和当时的名称）、模型 ID、引擎、接口、路径、是否流式、状态码、结果、token 数、首字时间、耗时、读提示和生成速度。**不存提示词、回答、引擎的报错原文和 IP 地址**：报错原文可能引用对话内容，只在内存里留最近 200 条给监控显示。
+
+- **写入**：`Monitor::recording` 创建的监控在请求结束时（`Tracker::close`）写一行。网关自己拒绝的请求（409 忙、503 内存不够或加载失败）由 `requests::refused` 写，状态码就是返回给客户端的那个；404 和模型对不上的不记。`/v1/messages/count_tokens` 只是数 token，不记，也不进监控的合计
+- **线程**：连接只由一个专门的线程持有，写和读都排进同一个队列。所以 `add` 不等硬盘，读取总能看到之前写入的行，同时结束的请求合并成一次写盘。退出时 `finish` 等队列写完，最多 3 秒
+- **模型 ID**：按请求时的稳定 ID 存。有过记录的模型和共享过的一样会固定 ID（`Manager::settle_ids`），文件改名后，查询用 `aliases_of` 把旧 ID 的行一起算上
+- **保留**：请求默认保留 90 天，最多 100,000 行（约 20 MB），先删最旧的。可在「用量」页改（`PUT /lmm/requests`），0 表示退出时清空。这个设置和记录存在同一个文件里，不放 settings.json：否则 settings.json 损坏、或旧版本保存时丢掉它不认识的字段，都会退回默认值并删掉更早的记录。启动、改设置、每写 1,000 行或每 6 小时清理一次
+- **删除**：开着 `secure_delete`，删掉的行会被覆盖；清空时还会压缩文件，并删除以前改名留下的损坏文件
+- **出错时**：文件损坏就改名为 `requests.db.damaged-…` 再建新的；打不开就只存在内存里，`retention.saved` 为 false。两种情况都不影响推理
+
+### 接入调参历史
+
+测速和每次试跑也写进这张表，不用另建存储：
+
+```rust
+let record = RequestRecord { started_ms, duration_ms, status: 200, prompt_tokens, completion_tokens, ttft_ms, prompt_tps, gen_tps, stream: true, ..Default::default() };
+mgr.requests.add(Entry::new(Kind::Tune, Some(run_id), &model_id, &engine_id, record));
+// 读回来，新的在前；接口上是 GET /lmm/requests?kind=tune&run_id=…
+let rows = mgr.requests.list(Filter { run_id: Some(run_id), ..Default::default() }, 100).await?;
+```
+
+`kind` 为 `bench`（测速）或 `tune`（试跑）的行不进用量和监控，不按天数清理，只保留最新 5,000 行，用户清空请求记录时也会留下。用 `run_id` 把同一次调参的行归到一起。参数、引擎版本、峰值内存这类属于“一次试跑”而不是“一次请求”的内容，在 `MIGRATIONS` 末尾加一项建自己的表，用 `run_id` 关联；已经发布过的迁移不要改，只加表和带默认值的列，旧版本才能继续用这个文件。
+
 ## 实时监控
 
 `monitor.rs`：每个实例有一个 `Monitor`。网关转发时（`server.rs` 的 `forward`、`ollama_chat`）用 `Tracker` 记一次请求：
@@ -127,9 +153,13 @@ Windows 加载预览由 `detect/gpu.rs` 单独通过 DXGI 读取本地显存预�
 窗口可见时，侧栏每秒从 `/lmm/memory` 读取整机已用物理内存和总量。macOS 通过 `host_statistics64` 统计匿名页减去可清除页，
 再加上固定页和压缩器实际占用的页。其他平台读取 `sysinfo` 的 `used_memory()`。模型文件缓存不额外叠加到整机读数上。
 
+「最近请求」从请求记录里读，所以包含上次加载时的请求，模型没加载时也能看。合计（`totals`）和 `last` 只算这次加载。
+
+不流式的回答是一整段到达的，从外面分不出读提示和生成各花了多久，所以生成速度只用引擎自己报的：先看响应里的 `timings`，没有时（llama.cpp 的 Anthropic 和 Responses 接口）从引擎日志里找 token 数对得上的 `eval time = … tokens per second` 行（`logged_speed`），日志晚到时最多等半秒。都没有就是 null，不拿整段耗时去除，否则短回答会低很多；界面上用悬停提示给出含读提示的整段平均。
+
 请求统计认得 OpenAI Chat Completions、Responses API（Open WebUI 用的 `/v1/responses`：`response.*.delta` 事件和
 `response.completed` 里的 `usage`）、Anthropic Messages、Ollama 和 llama.cpp 的 `timings`。引擎回报的 `usage` 优先于
-`timings`（`prompt_n` 不含缓存命中的部分）。
+`timings`（`prompt_n` 不含缓存命中的部分）。输入 token 一律含缓存命中的部分（Anthropic 的 `cache_read_input_tokens` 会加进来），命中数单独记在 `cached_tokens`，算读提示速度时扣掉。
 
 引擎报告的上下文长度先问 llama.cpp 的 `/props`，没有再从 `/v1/models` 里找（`server.rs` 的 `context_from_model_list`，
 不认 `n_ctx_train` 这类模型上限字段）。
@@ -188,6 +218,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
 | 内存估算 | `engine::kv_cache_bytes`、`engine::estimate_bytes`、引擎 TOML 的 `memory_limit` |
 | 自动调参 | `tune.rs` |
+| 用量统计、请求记录的字段和保留规则 | `requests.rs`、`ui/js/usage.js` |
 | 界面 | `ui/index.html`、`ui/js/*.js`、`ui/style.css`；回归测试在 `tools/ui-test/` |
 | 窗口、托盘、毛玻璃、权限 | `app/src-tauri/src/lib.rs`、`tauri.conf.json`、`capabilities/main.json` |
 | 图标 | `app/src-tauri/icons/make_icon.py` 生成全部尺寸；`ui/logo.png` 是侧栏用的小图 |
@@ -219,6 +250,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |
 | `sharing.key` | 共享端的独立 256 位密钥。Unix 文件权限为 0600，Windows 使用当前用户的 DPAPI 保护 | 首次启用或重新生成 |
 | `model-ids.json` | 已公开的模型 ID 固定在哪个文件上，以及改名、挪动后的旧 ID 别名（`ids.rs`）。旧版本不读它 | 管理器自己，扫描后 |
+| `requests.db` | 请求记录（见上文），权限 0600。旧版本不读它 | 管理器自己，每次请求结束后 |
 | `running.json` | 当前运行的引擎，用来在意外退出后清理（见上文） | 管理器自己，正常退出时删除 |
 | `logs/app.log` | app 的日志 | app |
 

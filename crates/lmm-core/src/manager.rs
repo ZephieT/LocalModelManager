@@ -17,6 +17,7 @@ use crate::detect::running::probe_ports;
 use crate::detect::{self, CatalogEntry, Hardware, ModelFormat, RunningServer};
 use crate::engine::{self, EngineStatus, InstalledEngine, LaunchSpec};
 use crate::events::Draft;
+use crate::monitor::Monitor;
 use crate::process::{self, LogBuffer, ProcHandle};
 use crate::remote::Catalog;
 use crate::sharing::{SharedModel, Sharing};
@@ -327,6 +328,8 @@ pub struct Manager {
     pub http: reqwest::Client,
     /// What the manager did and why; read by `GET /lmm/events`.
     pub events: crate::events::Events,
+    /// Who used which model, how much and how fast; read by `/lmm/usage` and the monitor.
+    pub requests: crate::requests::RequestLog,
     job_seq: AtomicU64,
     /// When this manager process started, as the OS reports it (written to running.json).
     own_start: u64,
@@ -373,6 +376,7 @@ impl Manager {
         });
         let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
         let config_dir_for_ids = config_dir.clone();
+        let requests = crate::requests::RequestLog::open(&config_dir);
         let m = Arc::new(Self {
             settings_lock: Mutex::new(()),
             sharing: Mutex::new(Sharing::read(&config_dir)),
@@ -394,6 +398,7 @@ impl Manager {
             clients_changed: tokio::sync::Notify::new(),
             http,
             events: crate::events::Events::new(),
+            requests,
             job_seq: AtomicU64::new(1),
             own_start: tokio::task::spawn_blocking(crate::orphans::own_start).await.unwrap_or(0),
             strays: Default::default(),
@@ -522,6 +527,7 @@ impl Manager {
                 inst.insert(
                     id.clone(),
                     Arc::new(Instance {
+                        monitor: Arc::new(Monitor::recording(self.requests.clone(), &id, &engine_id, LogBuffer::default())),
                         model_id: id,
                         engine_id,
                         port: None,
@@ -549,7 +555,6 @@ impl Manager {
                         context_source: "engine",
                         slots: None,
                         mapped_files: vec![],
-                        monitor: Default::default(),
                     }),
                 );
             }
@@ -568,6 +573,8 @@ impl Manager {
         if let Ok(settings) = config::load_settings(&self.config_dir) {
             published.extend(settings.launch_scripts.into_keys());
         }
+        // Clients know the ids they have used, and the usage history follows a renamed file.
+        published.extend(self.requests.models().await.unwrap_or_default());
         let syncing = ["opencode-sync.json", "open-webui-sync.json"].iter().any(|f| self.config_dir.join(f).exists());
         let before = self.catalog.read().await.clone();
         if syncing {
@@ -1162,7 +1169,7 @@ impl Manager {
             context_source,
             slots,
             mapped_files: spec.mapped_files.clone(),
-            monitor: Default::default(),
+            monitor: Arc::new(Monitor::recording(self.requests.clone(), id, &spec.engine_id, proc_.logs.clone())),
         });
         self.instances.write().await.insert(id.to_string(), inst.clone());
         if !remote {
@@ -1743,6 +1750,7 @@ mod tests {
             clients_changed: tokio::sync::Notify::new(),
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             events: crate::events::Events::new(),
+            requests: crate::requests::RequestLog::in_memory(),
             job_seq: AtomicU64::new(1),
             own_start: 0,
             strays: Default::default(),
@@ -1888,6 +1896,29 @@ mod tests {
         assert_eq!(mgr.serves_api("big", true, "openai").await, None);
         // Nothing was started to find out.
         assert!(mgr.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_follows_a_renamed_model() {
+        use crate::requests::{Entry, Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        let gguf = Some(crate::detect::gguf::GgufInfo { name: Some("Big".into()), ..Default::default() });
+        mgr.catalog.write().await[0].gguf.clone_from(&gguf);
+        // A model that only ever served requests: nothing saved, shared or synced.
+        mgr.requests.add(Entry::new(Kind::Request, None, "big", "llamacpp", Default::default()));
+        let mut catalog = mgr.catalog.read().await.clone();
+        let settled = mgr.settle_ids(&mut catalog).await;
+        mgr.commit_ids(settled).await;
+        let mut next = catalog.clone();
+        next[0].id = "big-renamed".into();
+        next[0].path = Some(dir.path().join("big-renamed.gguf"));
+        let settled = mgr.settle_ids(&mut next).await;
+        *mgr.catalog.write().await = next;
+        mgr.commit_ids(settled).await;
+        mgr.requests.add(Entry::new(Kind::Request, None, "big-renamed", "llamacpp", Default::default()));
+        let rows = crate::requests::recent(&mgr, "big-renamed", 10).await;
+        assert_eq!(rows.iter().map(|r| r.model_id.as_str()).collect::<Vec<_>>(), ["big-renamed", "big"]);
     }
 
     #[tokio::test]
