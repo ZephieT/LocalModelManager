@@ -44,6 +44,7 @@ const MAX_RUN_ROWS: u64 = 5_000;
 /// Error texts kept in memory.
 const ERRORS: usize = 200;
 const DAY_MS: u64 = 86_400_000;
+const PRUNE_MS: u64 = DAY_MS / 4;
 
 /// Each entry upgrades the file by one version (SQLite's `user_version`). Only add
 /// entries, and only add tables or columns with a default: an older version of the app
@@ -337,6 +338,12 @@ fn open_file(path: &Path) -> Result<Connection> {
     }
     let mut db = Connection::open(path)?;
     configure(&mut db)?;
+    // The query above only reads the first page. Damage further in would make every later
+    // read and clean-up fail, so find it while the file can still be set aside.
+    let health: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if health != "ok" {
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT), Some(health)).into());
+    }
     Ok(db)
 }
 
@@ -419,16 +426,12 @@ impl Store {
 
     fn add_all(&mut self, entries: Vec<Entry>) {
         let _ = self.db.execute_batch("BEGIN");
+        let mut texts = Vec::new();
         for e in entries {
             match self.add(&e) {
                 Ok(id) => {
                     self.added += 1;
-                    if let Some(text) = e.record.error {
-                        if self.errors.len() >= ERRORS {
-                            self.errors.pop_front();
-                        }
-                        self.errors.push_back((id, text));
-                    }
+                    texts.extend(e.record.error.map(|text| (id, text)));
                 }
                 Err(e) => tracing::warn!("Cannot record a request: {e}"),
             }
@@ -436,8 +439,12 @@ impl Store {
         if let Err(e) = self.db.execute_batch("COMMIT") {
             tracing::warn!("Cannot save recorded requests: {e}");
             let _ = self.db.execute_batch("ROLLBACK");
+            // The next rows get these ids again.
+            texts.clear();
         }
-        if self.added >= 1000 || now_ms().saturating_sub(self.pruned_ms) > DAY_MS / 4 {
+        self.errors.extend(texts);
+        self.errors.drain(..self.errors.len().saturating_sub(ERRORS));
+        if self.added >= 1000 || now_ms().saturating_sub(self.pruned_ms) > PRUNE_MS {
             self.prune();
         }
     }
@@ -645,7 +652,16 @@ impl RequestLog {
         let (tx, rx) = mpsc::channel::<Job>();
         let spawned = std::thread::Builder::new().name("request-log".into()).spawn(move || {
             let mut store = Store::open(path);
-            while let Ok(first) = rx.recv() {
+            loop {
+                let first = match rx.recv_timeout(Duration::from_millis(PRUNE_MS)) {
+                    Ok(first) => first,
+                    // Nothing was asked of any model, but the kept period goes on.
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        store.prune();
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 let mut next = Some(first);
                 while let Some(job) = next.take() {
                     match job {
@@ -1089,6 +1105,23 @@ mod tests {
         assert!(dir.path().read_dir().unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("requests.db.damaged-")));
         log.clear().await.unwrap();
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+
+        // Damage behind a readable first page counts too.
+        let part = tempfile::tempdir().unwrap();
+        let file = part.path().join(FILE);
+        let log = RequestLog::open(part.path());
+        for i in 0..900 {
+            log.add(entry("m", now_ms() - i));
+        }
+        assert_eq!(all(&log).await.len(), 900);
+        drop(log);
+        let mut bytes = std::fs::read(&file).unwrap();
+        let middle = bytes.len() / 2 / 4096 * 4096;
+        bytes[middle..middle + 8 * 4096].fill(0x5a);
+        std::fs::write(&file, bytes).unwrap();
+        let log = RequestLog::open(part.path());
+        log.add(entry("m", now_ms()));
+        assert_eq!(log.usage(None, None, 0).await.unwrap().totals.requests, 1);
 
         let blocked = tempfile::tempdir().unwrap();
         std::fs::create_dir(blocked.path().join(FILE)).unwrap();

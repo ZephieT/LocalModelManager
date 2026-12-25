@@ -1,7 +1,8 @@
 //! Past speed tests and tuning runs, kept per model in `tune-history.json`.
 //!
 //! The speeds also go into the request log (see `log_rows`); a record holds what belongs
-//! to a whole run: parameters, engine version, peak memory. Records are keyed by the stable model id; a renamed model finds its old ones through its aliases.
+//! to a whole run: parameters, engine version, peak memory. Records are keyed by the
+//! stable model id; a renamed model finds its old ones through its aliases.
 
 use std::collections::BTreeMap;
 use std::path::Path;
