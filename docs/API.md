@@ -14,6 +14,17 @@
 ## 客户端接口
 
 按请求里的 `model` 字段转给对应的引擎进程。模型 id 就是界面上显示的 id（仅本机可以用引擎报告的上游名字）。
+
+### 模型 ID 保持不变
+
+模型 ID 由文件名或文件夹名生成。一个 ID 被共享给家庭设备、写进 OpenCode 或 Open WebUI 的同步配置、或者保存过参数、压缩阈值、启动脚本之后，就固定在这个文件上（记录在配置目录的 `model-ids.json`）：
+
+- 增减模型目录、扫描顺序变化时，已固定的文件保留原 ID，重名的其他文件改用别的后缀
+- 文件改名或挪到别的目录后，新名字成为 ID，旧 ID 作为别名继续可用。识别同一个文件靠文件大小加上文件名，或 GGUF 里的模型名和量化方式。同时有两份一样的文件时不猜，旧 ID 保留，等原文件回来（例如外接硬盘重新插上）
+- 推理接口、`/v1/models/{id}`、`/api/show` 接受别名，模型列表只列当前 ID。别名和当前 ID 重名时当前 ID 优先
+- 用旧 ID 保存的参数、启动脚本和压缩阈值对新 ID 继续生效，旧记录保留，降级到旧版本时不受影响
+- 家庭共享仍然按文件核对授权：挪动过的共享模型需要在「连接客户端」里重新勾选，之后设备用旧 ID 也能访问
+- `GET /lmm/models` 的每一行带 `aliases`，列出还指向它的旧 ID。产生别名时发出事件 `model_id_aliased`
 本机 `auto_load = true` 时，请求没加载的模型会先加载再回答。推理接口的请求体上限为 64 MiB，超过时返回 413。
 
 - 自动加载时内存预算放不下，返回 503，`error.type` 为 `lmm_error`，`error.code` 为 `not_enough_memory`（Ollama 风格接口只返回字符串说明）。状态码和以前一样，旧客户端不受影响。手动加载接口 `/lmm/models/{id}/load` 仍返回 409
@@ -257,6 +268,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 | `model_failed` | 加载失败或运行中出错 | `load`（加载失败）、`fatal_log`（日志里出现致命错误）、`exited`（引擎退出） |
 | `model_unloading` | 开始停止引擎（最多约 15 秒），之后是 `model_unloaded` | 同 `model_unloaded` |
 | `model_unloaded` | 模型卸载 | `user`（手动或点“清除”）、`cleared`（重新加载前清掉了失败的实例）、`replaced`（达到 `max_loaded_models`，给别的模型让位）、`make_room`（为别的模型腾内存）、`idle`（超过闲置时间）、`quit`（程序退出） |
+| `model_id_aliased` | 改名或挪动的模型换了 ID，旧 ID 成为别名 | `model_id` 是新 ID，`data.alias` 是旧 ID |
 | `models_changed` | 模型列表可能变了 | `rescan`（重新检测）、`folders`（模型目录变更）、`remote`（已连接服务的模型列表变了） |
 | `profile_changed` | 保存了某个模型的设置 | |
 | `settings_changed` | `PUT /lmm/settings` 之后 | `data.auto_load`、`data.max_loaded_models` |

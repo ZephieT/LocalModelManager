@@ -331,7 +331,8 @@ pub(crate) fn save_json<T: Serialize + serde::de::DeserializeOwned>(path: &Path,
     atomic_write(path, &new)
 }
 
-const FILES: &[&str] = &["settings.json", "profiles.json", "compaction.json", "open-webui-sync.json", "opencode-sync.json", "sharing.json"];
+const FILES: &[&str] =
+    &["settings.json", "profiles.json", "compaction.json", "open-webui-sync.json", "opencode-sync.json", "sharing.json", "model-ids.json"];
 
 fn validate(name: &str, bytes: &[u8]) -> Result<()> {
     match name {
@@ -349,6 +350,9 @@ fn validate(name: &str, bytes: &[u8]) -> Result<()> {
         }
         "sharing.json" => {
             parse_config::<crate::sharing::Preferences>(bytes)?;
+        }
+        "model-ids.json" => {
+            parse_config::<crate::ids::ModelIds>(bytes)?;
         }
         _ => anyhow::bail!("unknown configuration file"),
     }

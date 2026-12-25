@@ -390,6 +390,7 @@ async fn model_detail(State(mgr): State<Shared>, Path(name): Path<String>, remot
         Some((id, level)) if variants => (id, Some(level)),
         _ => (name.as_str(), None),
     };
+    let id = &mgr.resolve_id(id).await;
     let missing = || err(StatusCode::NOT_FOUND, "model not available");
     let (engine, model) = if remote {
         let Some((approved, model)) = sharing::approved(&mgr, id).await else { return missing() };
@@ -1105,7 +1106,7 @@ async fn ollama_show(State(mgr): State<Shared>, remote: bool, body: Bytes) -> Re
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
     };
-    let name = v["model"].as_str().or(v["name"].as_str()).unwrap_or_default();
+    let name = &mgr.resolve_id(v["model"].as_str().or(v["name"].as_str()).unwrap_or_default()).await;
     let model = if remote {
         let Some((_, model)) = sharing::approved(&mgr, name).await else {
             return err(StatusCode::NOT_FOUND, "model not available");
@@ -1849,9 +1850,10 @@ async fn edit_model_dir(State(mgr): State<Shared>, Json(edit): Json<FolderEdit>)
     // Scan before committing. A large folder must not block existing inference.
     cfg.folders.clone_from(folders);
     let engines = mgr.engines.read().await.clone();
-    let Ok((catalog, reports)) = Manager::scan_catalog(&cfg, &engines).await else {
+    let Ok((mut catalog, reports)) = Manager::scan_catalog(&cfg, &engines).await else {
         return folder_error("unreadable");
     };
+    let ids = mgr.settle_ids(&mut catalog).await;
     {
         let _load = mgr.load_lock.lock().await;
         let active: Vec<_> = mgr.instances.read().await.values().filter(|i| i.managed).cloned().collect();
@@ -1868,6 +1870,7 @@ async fn edit_model_dir(State(mgr): State<Shared>, Json(edit): Json<FolderEdit>)
         }
         *current = catalog;
         drop(current);
+        mgr.commit_ids(ids).await;
         *mgr.folders.write().await = reports;
         mgr.config.write().await.folders.clone_from(&cfg.folders);
     }
@@ -2257,6 +2260,7 @@ async fn model_rows(mgr: &Shared) -> Vec<Value> {
         };
         let mut row = serde_json::to_value(e).unwrap_or(Value::Null);
         row["instance"] = serde_json::to_value(inst).unwrap_or(Value::Null);
+        row["aliases"] = json!(mgr.aliases_of(&e.id));
         rows.push(row);
     }
     for (id, i) in &instances {

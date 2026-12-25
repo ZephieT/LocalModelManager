@@ -336,6 +336,8 @@ pub struct Manager {
     cleaned: std::sync::Mutex<(Vec<crate::orphans::RunningRecord>, u64)>,
     /// Memory of engines started outside the model list (auto-tuning trials, engine tests).
     reserved: Arc<AtomicU64>,
+    /// Published model ids and the aliases of renamed or moved models (model-ids.json).
+    pub(crate) ids: std::sync::Mutex<crate::ids::ModelIds>,
 }
 
 /// Memory an engine outside the model list holds against the budget until this drops.
@@ -368,6 +370,7 @@ impl Manager {
             Profiles::default()
         });
         let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
+        let config_dir_for_ids = config_dir.clone();
         let m = Arc::new(Self {
             settings_lock: Mutex::new(()),
             sharing: Mutex::new(Sharing::read(&config_dir)),
@@ -394,6 +397,7 @@ impl Manager {
             strays: Default::default(),
             cleaned: std::sync::Mutex::new((cleaned, now())),
             reserved: Arc::default(),
+            ids: std::sync::Mutex::new(crate::ids::ModelIds::load(&config_dir_for_ids)),
         });
         m.rescan().await;
         m.scan_strays().await;
@@ -434,10 +438,11 @@ impl Manager {
         let cfg = self.config.read().await.clone();
         let (installed, status) = engine::detect_engines(&cfg, &self.config_dir).await;
         let discovery = tokio::task::spawn_blocking(detect::programs::discover);
-        let Ok((catalog, folders)) = Self::scan_catalog(&cfg, &installed).await else {
+        let Ok((mut catalog, folders)) = Self::scan_catalog(&cfg, &installed).await else {
             tracing::warn!("Model directory scan failed; keeping the previous catalog");
             return;
         };
+        let ids = self.settle_ids(&mut catalog).await;
         let mut skip: Vec<u16> = vec![cfg.gateway_port];
         skip.extend(self.instances.read().await.values().filter_map(|i| i.port));
         let (found, probes) = probe_ports(&cfg.probe_ports, &skip).await;
@@ -456,6 +461,7 @@ impl Manager {
         *self.engine_status.write().await = status;
         *self.catalog.write().await = catalog;
         *self.folders.write().await = folders;
+        self.commit_ids(ids).await;
         self.attach_external(&cfg, &found).await;
         *self.running_found.write().await = found;
         self.clients_changed.notify_one();
@@ -546,12 +552,76 @@ impl Manager {
         inst.retain(|id, i| i.managed || external.contains(id));
     }
 
+    /// Gives published models their ids back after a scan and pins newly published ids:
+    /// shared models, models with saved settings, and every model while a client sync
+    /// is on. Returns the new id map; `commit_ids` saves it once the catalog is used.
+    pub(crate) async fn settle_ids(&self, catalog: &mut [CatalogEntry]) -> (crate::ids::ModelIds, Vec<crate::ids::Aliased>) {
+        let mut ids = self.ids.lock().unwrap().clone();
+        let aliased = ids.apply(catalog);
+        let mut published: Vec<String> = crate::sharing::published_ids(&self.config_dir);
+        published.extend(self.profiles.read().await.keys().cloned());
+        published.extend(crate::clients::load_thresholds(self).unwrap_or_default().into_keys());
+        if let Ok(settings) = config::load_settings(&self.config_dir) {
+            published.extend(settings.launch_scripts.into_keys());
+        }
+        let syncing = ["opencode-sync.json", "open-webui-sync.json"].iter().any(|f| self.config_dir.join(f).exists());
+        if syncing {
+            published.extend(catalog.iter().filter(|e| !e.is_draft).map(|e| e.id.clone()));
+        }
+        ids.pin(catalog, published.iter().map(String::as_str));
+        catalog.sort_by(|a, b| a.is_draft.cmp(&b.is_draft).then(a.id.cmp(&b.id)));
+        (ids, aliased)
+    }
+
+    pub(crate) async fn commit_ids(&self, (ids, aliased): (crate::ids::ModelIds, Vec<crate::ids::Aliased>)) {
+        {
+            let mut current = self.ids.lock().unwrap();
+            if *current == ids {
+                return;
+            }
+            if let Err(e) = ids.save(&self.config_dir) {
+                tracing::warn!("Cannot save {}: {e}", crate::ids::FILE);
+                return;
+            }
+            *current = ids;
+        }
+        for a in aliased {
+            self.events.emit(
+                Draft::new("model_id_aliased", format!("{} is now {}; the old id still works", a.old, a.new))
+                    .model(&a.new)
+                    .data(serde_json::json!({"alias": a.old})),
+            );
+        }
+    }
+
+    /// The current id for an id a client sent: itself, or what a renamed or moved
+    /// model is called now. Unknown ids come back unchanged.
+    pub async fn resolve_id(&self, id: &str) -> String {
+        let catalog = self.catalog.read().await;
+        let instances = self.instances.read().await;
+        let current = |x: &str| catalog.iter().any(|e| e.id == x) || instances.contains_key(x);
+        if current(id) {
+            return id.to_owned();
+        }
+        self.ids.lock().unwrap().resolve(id, current).unwrap_or_else(|| id.to_owned())
+    }
+
+    /// Old ids that still lead to `id`.
+    pub fn aliases_of(&self, id: &str) -> Vec<String> {
+        self.ids.lock().unwrap().aliases_of(id)
+    }
+
     pub async fn entry(&self, id: &str) -> Option<CatalogEntry> {
         self.catalog.read().await.iter().find(|e| e.id == id).cloned()
     }
 
+    /// Saved settings, also those saved under an old id of a renamed or moved model.
     pub async fn profile(&self, id: &str) -> ModelProfile {
-        self.profiles.read().await.get(id).cloned().unwrap_or_default()
+        let profiles = self.profiles.read().await;
+        if let Some(p) = profiles.get(id) {
+            return p.clone();
+        }
+        self.aliases_of(id).iter().find_map(|old| profiles.get(old).cloned()).unwrap_or_default()
     }
 
     pub async fn set_profile(&self, id: &str, p: ModelProfile) -> Result<()> {
@@ -762,7 +832,8 @@ impl Manager {
     /// Parameter values in the start script this model was imported from, if one is
     /// remembered and still readable: (engine id, script path, values).
     pub async fn script_values(&self, id: &str) -> Option<(String, std::path::PathBuf, engine::ParsedArgs)> {
-        let path = config::load_settings(&self.config_dir).ok()?.launch_scripts.get(id).cloned()?;
+        let scripts = config::load_settings(&self.config_dir).ok()?.launch_scripts;
+        let path = scripts.get(id).or_else(|| self.aliases_of(id).iter().find_map(|old| scripts.get(old))).cloned()?;
         let small = std::fs::metadata(&path).map(|m| m.is_file() && m.len() < 1024 * 1024).unwrap_or(false);
         if !small {
             return None;
@@ -1488,6 +1559,8 @@ impl Manager {
     /// Whether the engine that serves (or would serve) `model` offers `api`, without
     /// loading anything. None when the model is unknown; the request path reports that.
     pub async fn serves_api(&self, model: &str, remote: bool, api: &str) -> Option<bool> {
+        let model = self.resolve_id(model).await;
+        let model = model.as_str();
         let instances = self.instances.read().await;
         let mut found = instances.get(model).cloned();
         if !remote && found.is_none() {
@@ -1522,6 +1595,8 @@ impl Manager {
         remote: bool,
         check: impl FnOnce(&ClientModel) -> Result<()>,
     ) -> Result<RequestLease> {
+        let model = self.resolve_id(model).await;
+        let model = model.as_str();
         let lease = {
             let _guard = self.load_lock.lock().await;
             let shared = if remote {
@@ -1654,6 +1729,7 @@ mod tests {
             strays: Default::default(),
             cleaned: std::sync::Mutex::new((vec![], 0)),
             reserved: Arc::default(),
+            ids: Default::default(),
         })
     }
 
@@ -1791,5 +1867,44 @@ mod tests {
         assert_eq!(mgr.serves_api("big", true, "openai").await, Some(true));
         // Nothing was started to find out.
         assert!(mgr.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_moved_model_answers_to_its_old_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        mgr.set_profile("big", ModelProfile { idle_unload_minutes: Some(7), ..Default::default() }).await.unwrap();
+        // The scan after the profile was saved pins the id.
+        let mut catalog = mgr.catalog.read().await.clone();
+        let settled = mgr.settle_ids(&mut catalog).await;
+        mgr.commit_ids(settled).await;
+        assert!(dir.path().join("model-ids.json").exists());
+        // The file moves and gets a new name; its GGUF name and size stay.
+        let mut moved = catalog[0].clone();
+        moved.id = "big-renamed".into();
+        moved.path = Some(dir.path().join("elsewhere/big-renamed.gguf"));
+        let mut next = vec![moved];
+        next[0].gguf = None;
+        // Without a GGUF name, a renamed file isn't recognized.
+        let settled = mgr.settle_ids(&mut next.clone()).await;
+        assert!(settled.1.is_empty());
+        let mut pinned = mgr.ids.lock().unwrap().clone();
+        pinned.pinned.get_mut("big").unwrap().name = Some("Big".into());
+        *mgr.ids.lock().unwrap() = pinned;
+        next[0].gguf = Some(crate::detect::gguf::GgufInfo { name: Some("Big".into()), ..Default::default() });
+        let settled = mgr.settle_ids(&mut next).await;
+        assert_eq!(settled.1.len(), 1);
+        *mgr.catalog.write().await = next;
+        mgr.commit_ids(settled).await;
+        assert_eq!(mgr.resolve_id("big").await, "big-renamed");
+        assert_eq!(mgr.resolve_id("nothing").await, "nothing");
+        assert_eq!(mgr.aliases_of("big-renamed"), ["big"]);
+        // Saved settings follow; the old key stays for older versions.
+        assert_eq!(mgr.profile("big-renamed").await.idle_unload_minutes, Some(7));
+        assert!(mgr.events.recent().iter().any(|e| e.code == "model_id_aliased"));
+        // A request with the old id finds the model under its new id.
+        assert_eq!(mgr.serves_api("big", false, "anthropic").await, Some(true));
+        let saved = crate::ids::ModelIds::load(dir.path());
+        assert_eq!(saved.aliases.get("big").map(String::as_str), Some("big-renamed"));
     }
 }
