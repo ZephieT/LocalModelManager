@@ -1007,6 +1007,13 @@ impl Manager {
         self.plan_replacing(id, params, port, free_budget_bytes, &[]).await
     }
 
+    /// The plan as if the whole budget were free and nothing else ran. The same parameters
+    /// always give the same command, whatever the machine's memory looks like right now.
+    pub(crate) async fn plan_alone(&self, id: &str, params: &LoadParams) -> Result<LaunchSpec> {
+        let budget = self.memory_budget().await;
+        Ok(self.plan_in_room(id, params, 1, budget, None).await?.0)
+    }
+
     /// `leaving` are loaded models that stop before this launch.
     async fn plan_replacing(
         &self,
@@ -1015,6 +1022,18 @@ impl Manager {
         port: u16,
         free_budget_bytes: u64,
         leaving: &[String],
+    ) -> Result<(LaunchSpec, u64, Vec<String>)> {
+        let cache_room = self.cache_room(id, leaving).await;
+        self.plan_in_room(id, params, port, free_budget_bytes, Some(cache_room)).await
+    }
+
+    async fn plan_in_room(
+        &self,
+        id: &str,
+        params: &LoadParams,
+        port: u16,
+        free_budget_bytes: u64,
+        cache_room_bytes: Option<u64>,
     ) -> Result<(LaunchSpec, u64, Vec<String>)> {
         let entry = self.entry(id).await.ok_or_else(|| anyhow!("unknown model {id}"))?;
         if entry.is_draft {
@@ -1028,7 +1047,6 @@ impl Manager {
         if let Some(path) = draft.as_deref().map(std::path::Path::new).filter(|p| p.is_absolute()) {
             anyhow::ensure!(path.exists(), "draft model is missing");
         }
-        let cache_room_bytes = Some(self.cache_room(id, leaving).await);
         let mem = engine::MemInfo { total_bytes: self.hardware.total_memory_bytes, free_budget_bytes, cache_room_bytes };
         let spec = engine::build_launch(&eng, &entry, params, draft.as_deref(), port, mem)?;
         let est = spec.memory_limit.unwrap_or(spec.uncapped_bytes);
@@ -1501,7 +1519,14 @@ impl Manager {
         (budget.saturating_sub(used), budget)
     }
 
-    pub(crate) fn reserve(&self, bytes: u64) -> Reservation {
+    /// Holds an unlisted engine's memory. Its prompt cache at the default size isn't
+    /// counted: a few test prompts don't fill it, as with a loaded model's.
+    pub(crate) fn reserve_for(&self, spec: &LaunchSpec) -> Reservation {
+        let unasked = spec.prompt_cache.as_ref().map_or(0, |c| c.unasked_bytes());
+        self.reserve(spec.memory_limit.unwrap_or(spec.uncapped_bytes.saturating_sub(unasked)))
+    }
+
+    fn reserve(&self, bytes: u64) -> Reservation {
         self.reserved.fetch_add(bytes, Ordering::AcqRel);
         Reservation(self.reserved.clone(), bytes)
     }
@@ -2075,7 +2100,15 @@ pub(crate) mod tests {
         let cache = spec.prompt_cache.as_ref().unwrap();
         assert_eq!((cache.source, cache.limit_mib), ("auto", 3328));
         assert!(spec.required_bytes() <= budget - 12 * GIB_BYTES);
+        // Tuning compares commands to skip values that change nothing, so its plan must not
+        // follow what happens to be free, or the cache size would make every value look new.
+        let alone = mgr.plan_alone("big", &LoadParams::default()).await.unwrap();
+        assert_eq!(alone.prompt_cache.as_ref().unwrap().source, "engine");
         drop(trial);
+        assert_eq!(mgr.plan_alone("big", &LoadParams::default()).await.unwrap().args, alone.args);
+        // A trial's default cache stays nearly empty, so it doesn't keep a load out.
+        let _trial = mgr.reserve_for(&alone);
+        assert_eq!(mgr.reserved_bytes(), est - 8 * GIB_BYTES);
     }
 
     #[tokio::test]

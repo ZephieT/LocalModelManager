@@ -228,8 +228,7 @@ impl Tuner {
     /// The engine's arguments with these parameters, planned as if nothing else ran, so
     /// they only differ when the parameters make a difference.
     async fn command(&self, params: &LoadParams) -> Option<Vec<String>> {
-        let budget = self.mgr.memory_budget().await;
-        self.mgr.plan_with_budget(&self.id, params, 1, budget).await.ok().map(|(spec, _, _)| spec.args)
+        self.mgr.plan_alone(&self.id, params).await.ok().map(|spec| spec.args)
     }
 
     /// Whether this is a command that hasn't run yet. Parameters that can't be planned
@@ -298,7 +297,8 @@ impl Tuner {
             }
             // Nothing waits from here on, so a cancel can't drop an engine that just started.
             let proc_ = process::spawn(&spec)?;
-            Ok(Some((spec, proc_, mgr.reserve(est), Instant::now())))
+            let reserved = mgr.reserve_for(&spec);
+            Ok(Some((spec, proc_, reserved, Instant::now())))
         };
         let admitted = tokio::select! {
             a = admitted => a,

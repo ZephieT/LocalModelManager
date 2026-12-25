@@ -279,7 +279,7 @@ pub async fn test_engine(
         }
         p(format!("starting: {}", spec.command_line())).await;
         let proc_ = process::spawn(&spec)?;
-        let reserved = mgr.reserve(spec.memory_limit.unwrap_or(spec.uncapped_bytes));
+        let reserved = mgr.reserve_for(&spec);
         (spec, proc_, reserved)
     };
     let port = spec.port;
