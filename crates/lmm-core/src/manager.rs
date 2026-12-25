@@ -257,6 +257,12 @@ pub struct Job {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub started_at: u64,
+    /// Where a speed test or tuning job stands, for clients that show more than `progress`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+    /// Set for jobs the user can cancel.
+    #[serde(skip)]
+    pub(crate) cancel: Option<crate::jobs::CancelFlag>,
 }
 
 /// Memory figures in messages are binary gigabytes, as the OS shows memory.
@@ -590,13 +596,14 @@ impl Manager {
     }
 
     /// Gives published models their ids back after a scan and pins newly published ids:
-    /// shared models, models with saved settings, and every model while a client sync
+    /// shared models, models with saved settings or past speed tests, and every model while a client sync
     /// is on. Returns the new id map; `commit_ids` saves it once the catalog is used.
     pub(crate) async fn settle_ids(&self, catalog: &mut [CatalogEntry]) -> (crate::ids::ModelIds, Vec<crate::ids::Aliased>) {
         let mut ids = self.ids.lock().unwrap().clone();
         let mut published: Vec<String> = crate::sharing::published_ids(&self.config_dir);
         published.extend(self.profiles.read().await.keys().cloned());
         published.extend(crate::clients::load_thresholds(self).unwrap_or_default().into_keys());
+        published.extend(crate::tune::history::model_ids(&self.config_dir));
         if let Ok(settings) = config::load_settings(&self.config_dir) {
             published.extend(settings.launch_scripts.into_keys());
             published.extend(settings.residency.pinned);
@@ -1565,6 +1572,12 @@ impl Manager {
     }
 
     pub async fn new_job(&self, kind: &str, model_id: &str) -> String {
+        self.add_job(kind, model_id, None).await
+    }
+
+    /// Nothing waits after the job is in the list, so a dropped caller can't leave one
+    /// there that nobody works on.
+    pub(crate) async fn add_job(&self, kind: &str, model_id: &str, cancel: Option<crate::jobs::CancelFlag>) -> String {
         let id = format!("job{}", self.job_seq.fetch_add(1, Ordering::Relaxed));
         self.jobs.write().await.insert(
             id.clone(),
@@ -1577,6 +1590,8 @@ impl Manager {
                 result: None,
                 error: None,
                 started_at: now(),
+                detail: None,
+                cancel,
             },
         );
         self.events
@@ -1795,7 +1810,7 @@ impl Manager {
 }
 
 /// The `reason` of job events: the job's kind, as a static string.
-fn job_kind(kind: &str) -> &'static str {
+pub(crate) fn job_kind(kind: &str) -> &'static str {
     match kind {
         "bench" => "bench",
         "autotune" => "autotune",
@@ -1818,12 +1833,12 @@ fn unload_message(id: &str, reason: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const GIB_BYTES: u64 = 1 << 30;
 
-    pub(super) fn test_manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
+    pub(crate) fn test_manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
         let llama = engine::BUILTIN.iter().find(|(n, _)| *n == "llamacpp.toml").unwrap().1;
         let eng = InstalledEngine {
             manifest: toml::from_str(llama).unwrap(),

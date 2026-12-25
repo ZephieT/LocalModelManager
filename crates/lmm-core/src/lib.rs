@@ -10,6 +10,7 @@ mod firewall;
 mod ids;
 #[cfg(windows)]
 mod job;
+pub mod jobs;
 pub mod manager;
 pub mod monitor;
 mod open_webui;

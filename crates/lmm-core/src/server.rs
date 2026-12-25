@@ -142,9 +142,6 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/models/{id}/preview", post(model_preview))
         .route("/lmm/models/{id}/import", post(model_import))
         .route("/lmm/models/{id}/script", axum::routing::delete(model_forget_script))
-        .route("/lmm/models/{id}/bench", post(model_bench))
-        .route("/lmm/models/{id}/autotune", post(model_autotune))
-        .route("/lmm/jobs/{id}", get(job_get))
         .route("/lmm/strays", get(strays_list))
         .route("/lmm/strays/{pid}/stop", post(stray_stop));
 
@@ -163,7 +160,12 @@ pub fn router(mgr: Shared) -> Router {
             }),
         );
 
-    gateway(false).merge(manage).merge(ui).layer(middleware::from_fn_with_state(mgr.clone(), guard)).with_state(mgr)
+    gateway(false)
+        .merge(manage)
+        .merge(tune::api::routes())
+        .merge(ui)
+        .layer(middleware::from_fn_with_state(mgr.clone(), guard))
+        .with_state(mgr)
 }
 
 /// The page's scripts, in the order `ui/index.html` loads them.
@@ -174,6 +176,7 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("residency.js", include_str!("../../../ui/js/residency.js")),
     ("folders.js", include_str!("../../../ui/js/folders.js")),
     ("drawer.js", include_str!("../../../ui/js/drawer.js")),
+    ("tune.js", include_str!("../../../ui/js/tune.js")),
     ("monitor.js", include_str!("../../../ui/js/monitor.js")),
     ("connect.js", include_str!("../../../ui/js/connect.js")),
     ("engines.js", include_str!("../../../ui/js/engines.js")),
@@ -2929,33 +2932,6 @@ async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: 
         }))
         .into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
-    }
-}
-
-async fn model_bench(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
-    let job = mgr.new_job("bench", &id).await;
-    let (m, j) = (mgr.clone(), job.clone());
-    tokio::spawn(async move {
-        let r = tune::bench_loaded(&m, &id).await.map(|b| serde_json::to_value(b).unwrap_or(Value::Null));
-        m.job_finish(&j, r).await;
-    });
-    Json(json!({"job": job})).into_response()
-}
-
-async fn model_autotune(State(mgr): State<Shared>, Path(id): Path<String>, Json(req): Json<tune::TuneRequest>) -> Response {
-    let job = mgr.new_job("autotune", &id).await;
-    let (m, j) = (mgr.clone(), job.clone());
-    tokio::spawn(async move {
-        let r = tune::autotune(m.clone(), j.clone(), id, req).await;
-        m.job_finish(&j, r).await;
-    });
-    Json(json!({"job": job})).into_response()
-}
-
-async fn job_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
-    match mgr.jobs.read().await.get(&id) {
-        Some(j) => Json(j).into_response(),
-        None => err(StatusCode::NOT_FOUND, "unknown job"),
     }
 }
 
