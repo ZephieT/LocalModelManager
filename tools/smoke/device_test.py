@@ -995,7 +995,7 @@ def t_window(p):
         call("/lmm/settings", {"residency": {"idle_unload_minutes": 0}}, "PUT", base=inner)
         w.js(f"openDrawer({json.dumps(p.a)},'tune')")
         time.sleep(1.5)
-        w.js("document.querySelectorAll('#tune-history details').forEach(d=>d.open=true)")
+        w.js("document.querySelectorAll('#tune-history [data-rec]').forEach(b=>b.click())")
         b = w.js(OVER % json.dumps([".tune-table", "#d-body", "#tune-history"]))
         w.js("document.querySelector('#d-close').click();location.hash='#usage'")
         time.sleep(1.5)
