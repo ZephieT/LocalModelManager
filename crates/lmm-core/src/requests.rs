@@ -259,8 +259,8 @@ impl Sum {
 
     fn averages(&mut self) {
         let [tokens, seconds, waits, waited] = self.parts;
-        self.gen_tps = (tokens > 0.0 && seconds > 0.0).then(|| tokens / seconds);
-        self.ttft_ms = (waited > 0.0).then(|| waits / waited);
+        self.gen_tps = (tokens > 0.0 && seconds > 0.0).then_some(tokens / seconds);
+        self.ttft_ms = (waited > 0.0).then_some(waits / waited);
     }
 
     fn add(&mut self, other: &Sum) {
