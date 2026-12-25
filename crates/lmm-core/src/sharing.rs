@@ -95,9 +95,18 @@ tokio::task_local! {
     pub(crate) static VISIT: Visit;
 }
 
+// Only copy catalog identifiers and validated options, never arbitrary request fields.
+pub(crate) fn record_model(id: &str, effort: Option<&str>) {
+    let _ = VISIT.try_with(|visit| {
+        let mut row = visit.lock().unwrap();
+        row.model = Some(id.to_owned());
+        row.effort = effort.map(str::to_owned);
+    });
+}
+
 /// Who the request being handled comes from. The shared listener sets the scopes this
 /// reads, so without them it is this computer.
-pub(crate) fn caller() -> crate::requests::Caller {
+pub(crate) fn requester() -> crate::requests::Caller {
     match PRINCIPAL.try_with(Clone::clone) {
         Err(_) => crate::requests::Caller::local(),
         Ok(principal) => crate::requests::Caller {
@@ -109,15 +118,6 @@ pub(crate) fn caller() -> crate::requests::Caller {
             device: VISIT.try_with(|visit| visit.lock().unwrap().device.clone()).ok().flatten(),
         },
     }
-}
-
-// Only copy catalog identifiers and validated options, never arbitrary request fields.
-pub(crate) fn record_model(id: &str, effort: Option<&str>) {
-    let _ = VISIT.try_with(|visit| {
-        let mut row = visit.lock().unwrap();
-        row.model = Some(id.to_owned());
-        row.effort = effort.map(str::to_owned);
-    });
 }
 
 fn addresses() -> BTreeSet<Ipv4Addr> {

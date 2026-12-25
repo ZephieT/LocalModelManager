@@ -799,7 +799,7 @@ pub(crate) async fn refused(
             ..Default::default()
         };
         let mut entry = Entry::new(Kind::Request, None, &id, "", record);
-        entry.caller = crate::sharing::caller();
+        entry.caller = crate::sharing::requester();
         mgr.requests.add(entry);
     }
     answer
