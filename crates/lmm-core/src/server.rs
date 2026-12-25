@@ -418,6 +418,7 @@ async fn openai_models(State(mgr): State<Shared>, remote: bool) -> Response {
     let mut list = json!({"object": "list", "data": data});
     if remote {
         list["lmm_catalog"] = json!(1);
+        list["lmm_api"] = json!(crate::API_VERSION);
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(list)).into_response()
 }
@@ -794,6 +795,13 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
         return err(StatusCode::BAD_REQUEST, "request has no model");
     };
     let chat = suffix == "/chat/completions";
+    if suffix.starts_with("/messages") {
+        // Claude Code asks the server to edit old thinking blocks out of the context.
+        // Engines have no such feature, and it's no reason to refuse the request.
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("context_management");
+        }
+    }
     if remote && !inference_fields(&v, chat) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
     }
@@ -1202,7 +1210,7 @@ fn ollama_to_openai(v: &Value, generate: bool) -> Value {
                 }
             }
             // Ollama sends tool-call arguments as objects; OpenAI wants strings.
-            if let Some(calls) = out["tool_calls"].as_array_mut() {
+            if let Some(calls) = out.get_mut("tool_calls").and_then(Value::as_array_mut) {
                 for (i, c) in calls.iter_mut().enumerate() {
                     if c["function"]["arguments"].is_object() {
                         c["function"]["arguments"] = Value::String(c["function"]["arguments"].to_string());
@@ -1694,7 +1702,7 @@ fn sse_notice(mgr: &Manager, id: &str, code: &'static str, message: &str) -> axu
         model_id: None,
         reason: None,
         job_id: None,
-        data: Some(json!({"boot": mgr.events.boot(), "version": env!("CARGO_PKG_VERSION")})),
+        data: Some(json!({"boot": mgr.events.boot(), "version": env!("CARGO_PKG_VERSION"), "api_version": crate::API_VERSION})),
     };
     sse_event(&e)
 }
@@ -1738,6 +1746,7 @@ async fn status(State(mgr): State<Shared>) -> Response {
     let measured = mgr.memory_measured().await;
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "api_version": crate::API_VERSION,
         "hardware": mgr.hardware,
         "gateway": {
             "openai_base_url": cfg.local_openai_url(),
@@ -2169,6 +2178,8 @@ async fn remotes_list(State(mgr): State<Shared>) -> Response {
             json!({
                 "name": r.name, "base_url": r.base_url, "service_status": remotes.get(&r.name).map(|c| c.status),
                 "lmm_catalog": remotes.get(&r.name).is_some_and(|c| c.manager), "has_key": r.api_key.as_deref().is_some_and(|k| !k.is_empty()),
+                "api_version": remotes.get(&r.name).and_then(|c| c.api_version),
+                "compatibility": remotes.get(&r.name).and_then(|c| c.api_version).map(crate::remote::compatibility),
                 "source": if mine.iter().any(|m| m.name == r.name) { "app" } else { "config" },
                 "models": models,
             })
@@ -2870,6 +2881,20 @@ mod tests {
         // Anything else is still refused.
         assert!(!inference_fields(&json!({"model":"m","options":{"main_gpu_layers":1}}), false));
         assert!(!inference_fields(&json!({"model":"m","options":{"num_ctx":1,"template":"x"}}), false));
+    }
+
+    #[test]
+    fn ollama_messages_without_tool_calls_stay_without() {
+        let oa = ollama_to_openai(&json!({"model":"m","messages":[{"role":"user","content":"hi"}]}), false);
+        assert!(oa["messages"][0].get("tool_calls").is_none(), "{oa}");
+    }
+
+    #[test]
+    fn claude_code_messages_pass_the_lan_check() {
+        let fixture: Value = serde_json::from_str(include_str!("../../modeld/tests/replay/claude-code-messages.json")).unwrap();
+        let mut body = fixture["request"]["body"].clone();
+        body.as_object_mut().unwrap().remove("context_management");
+        assert!(inference_fields(&body, false), "{body}");
     }
 
     #[test]

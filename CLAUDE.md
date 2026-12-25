@@ -14,7 +14,7 @@
 ## 常用命令
 
 ```bash
-cargo test --workspace                       # 工作区单元测试
+cargo test --workspace                       # 工作区单元测试，含客户端请求回放（crates/modeld/tests/replay，要 python3）
 cargo clippy --all-targets -- -D warnings    # CI 要求零警告
 cargo fmt                                    # 格式见 rustfmt.toml（行宽 140）
 for f in ui/js/*.js; do node --check $f; done # 界面脚本语法检查

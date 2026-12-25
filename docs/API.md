@@ -9,6 +9,12 @@
 
 共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时返回 409 和 `error.type = "model_busy"`。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
 
+## 接口版本
+
+`GET /lmm/status` 的 `api_version`、事件流 `connected` 的 `data.api_version` 和共享入口 `/v1/models` 顶层的 `lmm_api` 是同一个整数，表示客户端和其他管理器依赖的接口约定，和程序版本、配置文件的 schema 版本分开编号。1.1 及以前没有这个字段，按 1 算；1.2 为 2。
+
+同一个版本内只做增量修改：新增字段、新增接口、放宽限制。读取方忽略不认识的字段。需要删字段或改含义时才会出新的大版本，同时保留旧行为一段时间。接收端管理器读取共享端的 `lmm_api`，在 `GET /lmm/remotes` 的 `servers[].api_version` 和 `compatibility` 中报告：`same`、`older`（共享端较旧，照常使用，它没有的新字段按缺省处理）或 `newer`（共享端较新，只用认识的字段，界面提示两边都更新）。
+
 本机 `GET /lmm/status` 返回 `legacy_bind` 迁移标志和 `config_issues` 列表。每项包含文件名 `name`、原因 `reason`（invalid 或 unreadable）及是否有可恢复的 `backup`。
 
 ## 客户端接口
@@ -58,7 +64,7 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 | OpenCode 直连插件 | `GET /v1/model/info` | `data[].model_name` | `data[].model_info` |
 | OpenAI 兼容客户端、接收端管理器 | `GET /v1/models` | `data[].id` | `data[]` 本身 |
 
-共享端在 `/v1/models` 顶层返回整数 `lmm_catalog: 1`，便于接收端识别支持自动刷新的目录。接收端本机管理接口中的同名字段是布尔值。下面是 `/v1/model/info` 的一条 `data[]` 记录。
+共享端在 `/v1/models` 顶层返回整数 `lmm_catalog: 1`，便于接收端识别支持自动刷新的目录，以及接口版本 `lmm_api`。接收端本机管理接口中的同名字段是布尔值。下面是 `/v1/model/info` 的一条 `data[]` 记录。
 
 ```json
 {
@@ -123,6 +129,8 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 | POST | `/v1/messages/count_tokens` | 同上 |
 
 模型对应的引擎（已加载的看实例，没加载的看会选用的引擎描述文件）没有 `anthropic` 时，两个接口都在加载前返回 400，不会为此卸载别的模型。
+
+Claude Code 发送的 `context_management`（让服务端清理旧的思考内容）引擎不支持，网关直接去掉，不转发也不拒绝。
 
 Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabled` 为关）和 `output_config.effort` 选择推理。管理器按模型的 `lmm.reasoning` 检查后写入 `chat_template_kwargs`（`enable_thinking` 和 `reasoning_effort`），和 OpenAI 接口一样作用于聊天模板。llama.cpp 的 Anthropic 接口只转发 `chat_template_kwargs`，不按 `thinking.type` 开关思考，所以转给 llama-server 时去掉 `output_config.effort`；其他引擎保留该字段，值为模板档位。关闭思考（`off`、`none`）时所有引擎都去掉该字段，只靠模板参数，因为 splash 不接受这两个值。
 

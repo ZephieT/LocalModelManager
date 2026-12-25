@@ -1,0 +1,89 @@
+{
+  "client": "Claude Code 2.1",
+  "source": "reconstructed from Claude Code's /v1/messages/count_tokens call, same shape as the captured request without sampling fields",
+  "request": {
+    "method": "POST",
+    "path": "/v1/messages/count_tokens?beta=true",
+    "headers": {
+      "Content-Type": "application/json",
+      "anthropic-version": "2023-06-01",
+      "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,effort-2025-11-24",
+      "anthropic-dangerous-direct-browser-access": "true",
+      "x-app": "cli",
+      "User-Agent": "claude-cli/2.1.358 (external, cli)",
+      "X-Stainless-Lang": "js",
+      "X-Stainless-Retry-Count": "0",
+      "X-Stainless-Timeout": "600",
+      "x-api-key": "{key}"
+    },
+    "body": {
+      "model": "{model}",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "hi"
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "x-anthropic-billing-header: <placeholder>"
+        },
+        {
+          "type": "text",
+          "text": "You are Claude Code, Anthropic's official CLI for Claude.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        },
+        {
+          "type": "text",
+          "text": "<trimmed system prompt>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "tools": [
+        {
+          "name": "Bash",
+          "description": "<trimmed>",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "command": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ]
+          }
+        },
+        {
+          "name": "DeferredToolPlaceholder",
+          "description": "<trimmed>",
+          "input_schema": {
+            "type": "object",
+            "properties": {}
+          },
+          "defer_loading": true
+        }
+      ]
+    }
+  },
+  "expect": {
+    "status": 200,
+    "json": {
+      "/input_tokens": 12
+    },
+    "engine": {
+      "path": "/v1/messages/count_tokens"
+    }
+  }
+}

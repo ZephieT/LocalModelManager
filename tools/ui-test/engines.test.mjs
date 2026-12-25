@@ -198,6 +198,51 @@ test("an external OpenAI-compatible service is tested, saved, listed and deleted
   }
 });
 
+test("a connected Manager with a newer API version gets a gentle hint", async () => {
+  const peer = (version) => createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      const body = { object: "list", lmm_catalog: 1, data: [{ id: "peer-model", object: "model", max_input_tokens: 4096, lmm: { name: "Peer" } }] };
+      if (version) body.lmm_api = version;
+      res.end(JSON.stringify(body));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end("{}");
+  });
+  const servers = [peer(99), peer(null)];
+  for (const s of servers) {
+    s.listen(0, "127.0.0.1");
+    await once(s, "listening");
+  }
+  const add = (name, s) => fetch(lmm.base + "/lmm/remotes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, base_url: `http://127.0.0.1:${s.address().port}/v1` }),
+  });
+  assert.equal((await add("newer-peer", servers[0])).status, 200);
+  assert.equal((await add("older-peer", servers[1])).status, 200);
+  const page = await openPage(lmm.base, { hash: "#engines" });
+  try {
+    const rows = (await json("/lmm/remotes")).servers;
+    assert.deepEqual(rows.find((r) => r.name === "newer-peer"), { ...rows.find((r) => r.name === "newer-peer"), api_version: 99, compatibility: "newer" });
+    // A 1.1.x Manager doesn't send lmm_api.
+    assert.equal(rows.find((r) => r.name === "older-peer").api_version, 1);
+    assert.equal(rows.find((r) => r.name === "older-peer").compatibility, "older");
+    await page.waitFor(() => page.$('[data-remote-del="newer-peer"]'), { message: "connection rows" });
+    const row = (name) => page.$(`[data-remote-del="${name}"]`).closest(".engine-row");
+    assert.match(row("newer-peer").textContent, /对方的管理器版本较新/);
+    assert.doesNotMatch(row("older-peer").textContent, /版本较新/);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+    for (const name of ["newer-peer", "older-peer"]) {
+      await fetch(lmm.base + `/lmm/remotes/${name}`, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: "{}" });
+    }
+    for (const s of servers) s.close();
+  }
+});
+
 test("setting a built-in engine's program to a missing path shows an error and changes nothing", async () => {
   const configBefore = await readFile(path.join(lmm.root, "config.toml"), "utf8");
   const page = await openPage(lmm.base, { hash: "#engines" });

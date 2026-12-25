@@ -1,0 +1,35 @@
+{
+  "client": "LM Studio Bionic",
+  "source": "reconstructed from a generic OpenAI-compatible client; Bionic's exact request was not available",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "{model}",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ],
+      "stream": false,
+      "top_p": 0.9
+    }
+  },
+  "expect": {
+    "status": 200,
+    "json": {
+      "/choices/0/finish_reason": "stop"
+    },
+    "engine": {
+      "path": "/v1/chat/completions",
+      "json": {
+        "/stream": false,
+        "/top_p": 0.9
+      }
+    }
+  }
+}

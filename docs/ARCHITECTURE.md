@@ -51,6 +51,12 @@
 
 `tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
 
+## 客户端请求回放
+
+`crates/modeld/tests/replay.rs` 在临时配置目录里起一个 modeld，用 `tools/smoke` 的假引擎（Python）和小 GGUF，把 `crates/modeld/tests/replay/*.json` 里的请求逐个发给网关。每个文件是一个客户端的一次请求：`client`、`source`（`captured` 开头的是在沙盒里从客户端程序实际录下来、去掉标识后的；其余写明按哪个客户端的代码或文档重建）、`request`（方法、路径、请求头、请求体，`{model}` 换成测试模型）和 `expect`（状态码、内容类型、响应里必须有的文字、JSON 指针对应的值、`engine` 里引擎实际收到的字段和不该收到的字段）。假引擎在环境变量 `LMM_REPLAY_RECORD` 指定的文件里记下收到的每个请求。
+
+改网关时这些用例要一直能过。新客户端或新版本的请求，加一个 JSON 文件即可，不用改测试代码。只在 Unix 上运行（`cargo test -p modeld --test replay`）。
+
 ## 事件流
 
 `events.rs` 的 `Events` 在 `Manager.events` 上：`emit` 给事件编号、存进最近 512 条的环形缓冲并广播，`subscribe` 给进程内的订阅者（以后托盘直接用它，不走 HTTP），`resume` 在同一把锁里订阅并算出重连客户端漏掉的事件，所以补发和实时事件之间不漏也不重。事件 id 带启动标识，重启后旧 id 一律回 `resync`。`server.rs` 的 `events` 把它转成 SSE。`axum` 的平滑退出会等所有连接结束，而事件流不会自己结束，所以退出时 `lib.rs` 先调 `Events::close`。

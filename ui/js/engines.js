@@ -129,7 +129,8 @@ function renderConnection(s) {
       <span class="dot ${online ? "ready" : "failed"}"></span>
       <div style="flex:1;min-width:0"><b>${esc(s.name)}</b> <span class="muted small mono">${esc(s.base_url)}</span>${s.has_key ? ' <span class="tag">有密钥</span>' : ""}
         <div class="small muted ellipsis">${esc(summary)}</div>
-        ${s.lmm_catalog ? `<div class="small muted">${online ? "自动同步共享模型和推理档位" : s.service_status === "auth_required" ? "请重新连接并输入新的共享密钥" : "恢复连接后自动同步"}</div>` : ""}</div>
+        ${s.lmm_catalog ? `<div class="small muted">${online ? "自动同步共享模型和推理档位" : s.service_status === "auth_required" ? "请重新连接并输入新的共享密钥" : "恢复连接后自动同步"}</div>` : ""}
+        ${online && s.compatibility === "newer" ? `<div class="small warn-line" data-remote-newer>对方的管理器版本较新，部分新功能可能用不了。两边都更新到最新版效果最好。</div>` : ""}</div>
       ${source}</div>`;
 }
 

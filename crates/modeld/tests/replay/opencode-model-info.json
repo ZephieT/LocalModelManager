@@ -1,0 +1,16 @@
+{
+  "client": "OpenCode 2.5 LiteLLM provider / lmm-remote.js plugin",
+  "source": "reconstructed from OpenCode 2.5.1 packages/core/src/plugin/provider/litellm.ts and tools/opencode/lmm-remote.js",
+  "request": {
+    "method": "GET",
+    "path": "/v1/model/info"
+  },
+  "expect": {
+    "status": 200,
+    "json_contains": {
+      "/data": {
+        "model_name": "{model}"
+      }
+    }
+  }
+}

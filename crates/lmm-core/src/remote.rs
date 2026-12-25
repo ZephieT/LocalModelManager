@@ -14,7 +14,19 @@ use crate::Manager;
 pub(crate) struct Catalog {
     pub status: ServiceStatus,
     pub manager: bool,
+    /// The other Manager's API version; 1 when its catalog doesn't say (1.1.x).
+    pub api_version: Option<u32>,
     pub models: Vec<(String, Option<ClientModel>)>,
+}
+
+/// How another Manager's API version relates to ours. Both directions keep working:
+/// changes within the contract are additive, and fields a side doesn't know are ignored.
+pub(crate) fn compatibility(theirs: u32) -> &'static str {
+    match theirs.cmp(&crate::API_VERSION) {
+        std::cmp::Ordering::Equal => "same",
+        std::cmp::Ordering::Less => "older",
+        std::cmp::Ordering::Greater => "newer",
+    }
 }
 
 impl Catalog {
@@ -26,10 +38,11 @@ impl Catalog {
         }
         let (_, ids, data) = match check_service(req).await {
             Ok(reply) => reply,
-            Err(status) => return Self { status, manager: known || server.lmm_catalog, models: vec![] },
+            Err(status) => return Self { status, manager: known || server.lmm_catalog, api_version: None, models: vec![] },
         };
         let manager = data["lmm_catalog"] == 1;
-        let invalid = Self { status: ServiceStatus::InvalidResponse, manager: true, models: vec![] };
+        let api_version = manager.then(|| data["lmm_api"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(1));
+        let invalid = Self { status: ServiceStatus::InvalidResponse, manager: true, api_version: None, models: vec![] };
         if !manager && server.lmm_catalog {
             return invalid;
         }
@@ -43,7 +56,7 @@ impl Catalog {
             };
             models.push((id, info));
         }
-        Self { status: ServiceStatus::Online, manager, models }
+        Self { status: ServiceStatus::Online, manager, api_version, models }
     }
 }
 

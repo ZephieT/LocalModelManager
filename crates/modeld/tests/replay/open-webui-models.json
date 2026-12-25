@@ -1,0 +1,22 @@
+{
+  "client": "Open WebUI 0.13",
+  "source": "reconstructed from Open WebUI's OpenAI connection: it lists models from /v1/models",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models",
+    "headers": {
+      "Authorization": "Bearer {key}"
+    }
+  },
+  "expect": {
+    "status": 200,
+    "json": {
+      "/object": "list"
+    },
+    "json_contains": {
+      "/data": {
+        "id": "{model}"
+      }
+    }
+  }
+}
