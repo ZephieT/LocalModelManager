@@ -52,6 +52,10 @@ test("a speed test keeps a model whose idle time is over, and it goes afterwards
     return j.status !== "running" && j;
   }, "speed test");
   assert.equal(job.status, "done", JSON.stringify(job.error));
+  // The speed test has its row in the request log, apart from what clients used.
+  const { requests } = await get("/lmm/requests?kind=bench");
+  assert.deepEqual(requests.map((x) => [x.model_id, x.run_id]), [[A, job.result.record_id]]);
+  assert.equal((await get("/lmm/usage")).totals.requests, 1);
   await until(async () => !(await instance()), "idle unload after the speed test");
   const { events } = await get("/lmm/events/recent");
   assert.equal(events.findLast((e) => e.code === "model_unloaded").reason, "keep_alive");

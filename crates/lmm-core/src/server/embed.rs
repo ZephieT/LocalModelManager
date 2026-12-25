@@ -16,7 +16,7 @@ use crate::monitor;
 /// `/api/embed` takes one text or several (`input`) and returns `embeddings`.
 /// The older `/api/embeddings` takes one `prompt` and returns `embedding`.
 pub(super) async fn ollama_embed(State(mgr): State<Shared>, remote: bool, body: Bytes, legacy: bool) -> Response {
-    let started = Instant::now();
+    let (started, arrived) = (Instant::now(), monitor::now_ms());
     let mut v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
@@ -39,7 +39,10 @@ pub(super) async fn ollama_embed(State(mgr): State<Shared>, remote: bool, body: 
     };
     let inst = match mgr.instance_for(&model, remote).await {
         Ok(lease) => lease,
-        Err(e) => return request_error(e, remote),
+        Err(e) => {
+            let path = if legacy { "/api/embeddings" } else { "/api/embed" };
+            return crate::requests::refused(&mgr, &model, "ollama", path, false, arrived, request_error(e, remote)).await;
+        }
     };
     keep.apply(&mgr, &inst, remote, &mut Value::Null);
     let load = started.elapsed();

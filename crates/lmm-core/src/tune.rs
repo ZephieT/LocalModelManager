@@ -23,7 +23,9 @@ pub use history::{EngineInfo, Record};
 use crate::config::LoadParams;
 use crate::jobs::{CancelFlag, Ended};
 use crate::manager::Manager;
+use crate::monitor::RequestRecord;
 use crate::process;
+use crate::requests::{Entry, Kind};
 
 /// What tuning looks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -369,7 +371,35 @@ fn describe(t: &Trial) -> String {
     }
 }
 
+/// Rows for the request log: one per measured combination, grouped by the record's id.
+/// They never count as usage; the parameters and the rest stay in the record itself.
+fn log_rows(record: &Record) -> Vec<Entry> {
+    let row = |kind, m: &Measurement| {
+        let r = &m.median;
+        let measured = RequestRecord {
+            started_ms: record.at.saturating_mul(1000),
+            duration_ms: r.total_ms.round() as u64,
+            api: "openai".into(),
+            path: "/v1/chat/completions".into(),
+            stream: true,
+            status: 200,
+            prompt_tokens: r.prompt_tokens,
+            completion_tokens: Some(r.completion_tokens),
+            ttft_ms: Some(r.ttft_ms.round() as u64),
+            prompt_tps: r.prefill_tps,
+            gen_tps: Some(r.decode_tps),
+            ..Default::default()
+        };
+        Entry::new(kind, Some(record.id.clone()), &record.model_id, &record.engine.id, measured)
+    };
+    let bench = record.bench.iter().map(|m| row(Kind::Bench, m));
+    bench.chain(record.trials.iter().filter_map(|t| t.bench.as_ref()).map(|m| row(Kind::Tune, m))).collect()
+}
+
 async fn save(mgr: &Arc<Manager>, record: &Record) {
+    for row in log_rows(record) {
+        mgr.requests.add(row);
+    }
     let (dir, record) = (mgr.config_dir.clone(), record.clone());
     let saved = tokio::task::spawn_blocking(move || history::append(&dir, record)).await;
     if let Ok(Err(e)) = saved {
@@ -724,5 +754,16 @@ mod tests {
         let e = tuner.start_and_measure(&params, 1, &mut Trial::default()).await.unwrap().unwrap_err();
         assert!(e.to_string().contains("more than the memory budget"), "{e}");
         assert_eq!(mgr.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn every_measured_combination_gets_a_row_in_the_request_log() {
+        let mut record = new_record("autotune", "big", EngineInfo { id: "llamacpp".into(), ..Default::default() });
+        let tried = |bench| Trial { bench, ..Default::default() };
+        record.trials = vec![tried(Some(measured(&[(50.0, 400.0)]))), tried(None), tried(Some(measured(&[(60.0, 300.0)])))];
+        let rows = log_rows(&record);
+        assert_eq!(rows.iter().map(|r| r.record.gen_tps).collect::<Vec<_>>(), [Some(50.0), Some(60.0)]);
+        assert!(rows.iter().all(|r| r.kind == Kind::Tune && r.run_id.as_ref() == Some(&record.id) && r.result == "done"));
+        assert_eq!(rows[0].caller, crate::requests::Caller::local());
     }
 }

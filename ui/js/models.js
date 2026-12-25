@@ -2,7 +2,7 @@
 // The model list: routing, system memory, status and warnings, model cards, loading and unloading.
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
-const TITLES = { models: "模型", folders: "模型目录", connect: "连接客户端", engines: "推理引擎", system: "本机状态" };
+const TITLES = { models: "模型", folders: "模型目录", connect: "连接客户端", engines: "推理引擎", usage: "用量", system: "本机状态" };
 function route() {
   const v = (location.hash || "#models").slice(1);
   const view = TITLES[v] ? v : "models";
@@ -15,6 +15,7 @@ function route() {
   else $("#sharing")?.replaceChildren();
   if (view === "engines") renderEngines();
   if (view === "folders") refreshFolders();
+  if (view === "usage") renderUsage();
   if (view === "system") renderSystem();
 }
 window.addEventListener("hashchange", route);

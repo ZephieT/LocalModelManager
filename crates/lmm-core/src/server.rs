@@ -163,6 +163,7 @@ pub fn router(mgr: Shared) -> Router {
     gateway(false)
         .merge(manage)
         .merge(tune::api::routes())
+        .merge(crate::requests::routes())
         .merge(ui)
         .layer(middleware::from_fn_with_state(mgr.clone(), guard))
         .with_state(mgr)
@@ -178,6 +179,7 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("drawer.js", include_str!("../../../ui/js/drawer.js")),
     ("tune.js", include_str!("../../../ui/js/tune.js")),
     ("monitor.js", include_str!("../../../ui/js/monitor.js")),
+    ("usage.js", include_str!("../../../ui/js/usage.js")),
     ("connect.js", include_str!("../../../ui/js/connect.js")),
     ("engines.js", include_str!("../../../ui/js/engines.js")),
     ("system.js", include_str!("../../../ui/js/system.js")),
@@ -199,7 +201,7 @@ fn static_file(ct: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
-fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     let msg = msg.into();
     (status, Json(json!({"error": {"message": msg, "type": "lmm_error"}}))).into_response()
 }
@@ -812,6 +814,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     let Some(model) = v["model"].as_str().map(str::to_string) else {
         return err(StatusCode::BAD_REQUEST, "request has no model");
     };
+    let arrived = monitor::now_ms();
     let chat = suffix == "/chat/completions";
     if suffix.starts_with("/messages") {
         // Claude Code asks the server to edit old thinking blocks out of the context.
@@ -845,7 +848,11 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     };
     let inst = match lease {
         Ok(i) => i,
-        Err(e) => return request_error(e, remote),
+        Err(e) => {
+            let api = if anthropic { "anthropic" } else { "openai" };
+            let stream = v["stream"].as_bool().unwrap_or(false);
+            return crate::requests::refused(&mgr, &model, api, &format!("/v1{suffix}"), stream, arrived, request_error(e, remote)).await;
+        }
     };
     keep.apply(&mgr, &inst, remote, &mut v);
     if anthropic && !inst.api.iter().any(|a| a == "anthropic") {
@@ -1320,23 +1327,25 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
         Some(Value::String(level)) => oa["reasoning_effort"] = Value::String(level),
         Some(_) => return err(StatusCode::BAD_REQUEST, "invalid think option"),
     }
+    let arrived = monitor::now_ms();
+    let path = if generate { "/api/generate" } else { "/api/chat" };
+    let stream = oa["stream"].as_bool().unwrap_or(true);
     let inst = match chat_instance(&mgr, &model, remote, &mut oa, true).await {
         Ok(i) => i,
-        Err(e) => return request_error(e, remote),
+        Err(e) => return crate::requests::refused(&mgr, &model, "ollama", path, stream, arrived, request_error(e, remote)).await,
     };
     keep.apply(&mgr, &inst, remote, &mut Value::Null);
     if let Some(obj) = oa.as_object_mut() {
         mgr.profile(&inst.model_id).await.sampling.apply(obj);
     }
     oa["model"] = Value::String(inst.upstream_model.read().await.clone());
-    let stream = oa["stream"].as_bool().unwrap_or(true);
     let mut req = mgr.http.post(format!("{}/chat/completions", inst.base_url)).json(&oa);
     let idle = mgr.stream_idle_timeout().await;
     if let Some(k) = &inst.api_key {
         req = req.bearer_auth(k);
     }
     let started = Instant::now();
-    let mut t = inst.monitor.begin("ollama", if generate { "/api/generate" } else { "/api/chat" }, stream);
+    let mut t = inst.monitor.begin("ollama", path, stream);
     t.estimate_prompt(&oa);
     t.set_log_mark(inst.logs.total());
     let up = match send_within(req).await {
@@ -2584,7 +2593,9 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
     let Some(i) = mgr.instances.read().await.get(&id).cloned() else {
         return err(StatusCode::NOT_FOUND, format!("{id} is not loaded"));
     };
-    let v = i.monitor.view(q.recent.unwrap_or(30).min(60));
+    let v = i.monitor.view();
+    // Includes requests from before this load.
+    let recent = crate::requests::recent(&mgr, &id, q.recent.unwrap_or(30).min(60)).await;
     let model_ctx = mgr.entry(&id).await.and_then(|e| e.gguf.and_then(|g| g.context_length));
     let engine_ctx = engine_context(&mgr, &i).await;
     let context_size = engine_ctx.or(i.context).or(model_ctx);
@@ -2627,7 +2638,7 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
         "queued": i.slots.map(|s| v.active.saturating_sub(s)),
         "totals": v.totals,
         "last": v.last,
-        "recent": v.recent,
+        "recent": recent,
         "process": process.map(|p| json!({
             "pid": i.proc_.as_ref().and_then(|p| p.pid),
             "memory_bytes": p.memory_bytes,

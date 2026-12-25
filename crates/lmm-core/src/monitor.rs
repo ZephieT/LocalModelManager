@@ -10,10 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::process::LogBuffer;
+use crate::requests::{Caller, Entry, Kind, Pending, RequestLog};
+
 #[cfg(any(windows, test))]
 mod vram;
 
-const RECENT: usize = 60;
 /// Two seconds apart, so five minutes of history.
 const SAMPLES: usize = 150;
 /// Non-streaming bodies larger than this are passed through without reading the usage.
@@ -36,7 +38,10 @@ pub struct RequestRecord {
     pub stream: bool,
     /// HTTP status from the engine; 0 when the engine didn't answer.
     pub status: u16,
+    /// Everything the model was given, including what the engine took from its cache.
     pub prompt_tokens: Option<u64>,
+    /// The part of `prompt_tokens` that came from the engine's prompt cache, where it says so.
+    pub cached_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     /// True when the completion count was estimated from streamed chunks.
     pub approx_tokens: bool,
@@ -47,10 +52,24 @@ pub struct RequestRecord {
     pub ttft_ms: Option<u64>,
     pub duration_ms: u64,
     pub prompt_tps: Option<f64>,
+    /// Speed of generating alone. None when it can't be told apart from reading the prompt.
     pub gen_tps: Option<f64>,
     pub error: Option<String>,
     /// The client stopped the request (for example the stop button in a chat app).
     pub aborted: bool,
+}
+
+impl RequestRecord {
+    /// "stopped" by the client, "failed" or "done".
+    pub fn result(&self) -> &'static str {
+        if self.aborted {
+            "stopped"
+        } else if self.error.is_some() || self.status >= 400 {
+            "failed"
+        } else {
+            "done"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Default)]
@@ -83,7 +102,9 @@ pub struct ResourceSample {
 
 #[derive(Default)]
 struct Inner {
-    recent: VecDeque<RequestRecord>,
+    /// The newest finished request. All of them are in the request log.
+    last: Option<RequestRecord>,
+    last_gen_tps: Option<f64>,
     totals: Totals,
     samples: VecDeque<ResourceSample>,
 }
@@ -100,6 +121,15 @@ pub struct Monitor {
     /// Bytes of the mapped model files in memory now, and the most there have been.
     files_resident: AtomicU64,
     files_peak: AtomicU64,
+    /// Where finished requests are recorded, and what is known about the model.
+    source: Option<Source>,
+}
+
+struct Source {
+    log: RequestLog,
+    model_id: String,
+    engine_id: String,
+    engine_output: LogBuffer,
 }
 
 /// A request under way, updated as tokens stream through.
@@ -205,13 +235,16 @@ pub struct MonitorView {
     pub active: u64,
     pub totals: Totals,
     pub last: Option<RequestRecord>,
-    /// Newest first.
-    pub recent: Vec<RequestRecord>,
     /// Oldest first.
     pub resources: Vec<ResourceSample>,
 }
 
 impl Monitor {
+    /// A monitor whose finished requests go to the request log under this model.
+    pub fn recording(log: RequestLog, model_id: &str, engine_id: &str, engine_output: LogBuffer) -> Self {
+        Self { source: Some(Source { log, model_id: model_id.into(), engine_id: engine_id.into(), engine_output }), ..Default::default() }
+    }
+
     /// The context the engine reported, once it was asked: Some(None) means it didn't say.
     pub fn engine_context(&self) -> Option<Option<u64>> {
         match self.engine_ctx.load(Ordering::Relaxed) {
@@ -235,6 +268,8 @@ impl Monitor {
         });
         self.live.lock().unwrap().push(live.clone());
         Tracker {
+            caller: crate::sharing::requester(),
+            pending: self.source.as_ref().map(|s| s.log.pending()),
             visit: crate::sharing::VISIT
                 .try_with(|visit| {
                     visit.lock().unwrap().result = "running";
@@ -307,7 +342,7 @@ impl Monitor {
     }
 
     pub fn last_gen_tps(&self) -> Option<f64> {
-        self.inner.lock().unwrap().recent.iter().rev().find_map(|r| r.gen_tps)
+        self.inner.lock().unwrap().last_gen_tps
     }
 
     /// The newest memory sample, if one was taken since the model started.
@@ -328,7 +363,7 @@ impl Monitor {
         g.samples.push_back(s);
     }
 
-    fn record(&self, r: RequestRecord) {
+    fn record(&self, r: RequestRecord, caller: Caller) {
         let mut g = self.inner.lock().unwrap();
         g.totals.requests += 1;
         if r.error.is_some() || r.status >= 400 {
@@ -338,26 +373,27 @@ impl Monitor {
         }
         g.totals.prompt_tokens += r.prompt_tokens.unwrap_or(0);
         g.totals.completion_tokens += r.completion_tokens.unwrap_or(0);
-        if g.recent.len() >= RECENT {
-            g.recent.pop_front();
+        g.last_gen_tps = r.gen_tps.or(g.last_gen_tps);
+        g.last = Some(r.clone());
+        drop(g);
+        if let Some(source) = &self.source {
+            let kind = if r.test_id.is_some() { Kind::Test } else { Kind::Request };
+            let mut entry = Entry::new(kind, r.test_id.clone(), &source.model_id, &source.engine_id, r);
+            entry.caller = caller;
+            source.log.add(entry);
         }
-        g.recent.push_back(r);
     }
 
-    pub fn view(&self, recent: usize) -> MonitorView {
+    pub fn view(&self) -> MonitorView {
         let g = self.inner.lock().unwrap();
-        MonitorView {
-            active: self.active(),
-            totals: g.totals,
-            last: g.recent.back().cloned(),
-            recent: g.recent.iter().rev().take(recent).cloned().collect(),
-            resources: g.samples.iter().copied().collect(),
-        }
+        MonitorView { active: self.active(), totals: g.totals, last: g.last.clone(), resources: g.samples.iter().copied().collect() }
     }
 }
 
 /// Follows one request. Recorded when finished, or when dropped (the client went away).
 pub struct Tracker {
+    caller: Caller,
+    pending: Option<Pending>,
     visit: Option<crate::sharing::Visit>,
     live: Arc<LiveState>,
     mon: Arc<Monitor>,
@@ -464,8 +500,19 @@ impl Tracker {
         };
         if let Some(n) = u["prompt_tokens"].as_u64().or(u["input_tokens"].as_u64()) {
             // Anthropic's message_delta repeats input_tokens as 0 on some servers.
-            if n > 0 || self.rec.prompt_tokens.is_none() {
-                self.rec.prompt_tokens = Some(n);
+            // A later count without cache figures would undo one that had them.
+            let known =
+                self.rec.cached_tokens.is_some_and(|c| c > 0) && u["cache_read_input_tokens"].is_null() && !u["input_tokens"].is_null();
+            if (n > 0 && !known) || self.rec.prompt_tokens.is_none() {
+                // Anthropic counts what came from (or went into) the cache beside
+                // input_tokens; OpenAI's prompt_tokens already include it.
+                let read = u["cache_read_input_tokens"].as_u64();
+                let created = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                self.rec.prompt_tokens = Some(n.saturating_add(read.unwrap_or(0)).saturating_add(created));
+                self.rec.cached_tokens = read
+                    .or(u["prompt_tokens_details"]["cached_tokens"].as_u64())
+                    .or(u["input_tokens_details"]["cached_tokens"].as_u64())
+                    .or(self.rec.cached_tokens);
             }
         }
         if let Some(n) = u["completion_tokens"].as_u64().or(u["output_tokens"].as_u64()) {
@@ -473,8 +520,10 @@ impl Tracker {
         }
         let t = if v["timings"].is_object() { &v["timings"] } else { &v["response"]["timings"] };
         if t.is_object() {
-            if let Some(n) = t["prompt_n"].as_u64() {
-                self.rec.prompt_tokens.get_or_insert(n);
+            if let (Some(n), None) = (t["prompt_n"].as_u64(), self.rec.prompt_tokens) {
+                // prompt_n is what had to be read; the cached part is counted apart.
+                self.rec.cached_tokens = t["cache_n"].as_u64();
+                self.rec.prompt_tokens = Some(n.saturating_add(self.rec.cached_tokens.unwrap_or(0)));
             }
             if let Some(n) = t["predicted_n"].as_u64() {
                 self.rec.completion_tokens.get_or_insert(n);
@@ -538,7 +587,8 @@ impl Tracker {
             (n >= 1.0 && span > Duration::from_millis(20)).then_some(n / span.as_secs_f64())
         });
         r.prompt_tps = self.timing_prompt_tps.or_else(|| {
-            let n = r.prompt_tokens? as f64;
+            // Cached tokens take no time to read.
+            let n = r.prompt_tokens?.saturating_sub(r.cached_tokens.unwrap_or(0)) as f64;
             let t = ttft?.as_secs_f64();
             (n > 0.0 && t > 0.01).then_some(n / t)
         });
@@ -546,17 +596,78 @@ impl Tracker {
             r.error = Some("engine did not answer".into());
         }
         if let Some(visit) = &self.visit {
-            let mut row = visit.lock().unwrap();
-            row.result = if r.aborted {
-                "stopped"
-            } else if r.error.is_some() || r.status >= 400 {
-                "failed"
-            } else {
-                "done"
-            };
+            visit.lock().unwrap().result = r.result();
         }
-        self.mon.record(r);
+        // Counting tokens isn't inference: Claude Code asks before every message.
+        if r.path.ends_with("/count_tokens") {
+            return;
+        }
+        let caller = std::mem::take(&mut self.caller);
+        let pending = self.pending.take();
+        // llama.cpp leaves its timings out of whole Anthropic and Responses replies but logs them.
+        let mon = self.mon.clone();
+        let mark = self.live.log_mark();
+        if !r.stream && r.gen_tps.is_none() && r.result() == "done" && r.completion_tokens.is_some_and(|n| n > 1) {
+            if let Some(output) = mon.source.as_ref().map(|s| s.engine_output.clone()) {
+                let (lines, _) = output.since(mark);
+                // The line may still be on its way through the pipe.
+                let late = lines.iter().any(|l| l.starts_with("slot ")) && logged_speed(&lines, r.completion_tokens).is_none();
+                if let (true, Ok(runtime)) = (late, tokio::runtime::Handle::try_current()) {
+                    runtime.spawn(async move {
+                        for _ in 0..20 {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            if logged_speed(&output.since(mark).0, r.completion_tokens).is_some() {
+                                break;
+                            }
+                        }
+                        r.use_logged_speed(&output.since(mark).0);
+                        mon.record(r, caller);
+                        drop(pending);
+                    });
+                    return;
+                }
+                r.use_logged_speed(&lines);
+            }
+        }
+        mon.record(r, caller);
+        drop(pending);
     }
+}
+
+impl RequestRecord {
+    fn use_logged_speed(&mut self, lines: &[String]) {
+        if let Some((prompt, gen)) = logged_speed(lines, self.completion_tokens) {
+            self.gen_tps = Some(gen);
+            self.prompt_tps = self.prompt_tps.or(prompt);
+        }
+    }
+}
+
+/// Reading and generating speed of a finished request from llama.cpp's log:
+/// `prompt eval time = 812.10 ms / 400 tokens ( 2.03 ms per token, 492.55 tokens per second)`,
+/// then `eval time = …` for the answer. With several requests at once, only the one that
+/// generated `tokens` counts.
+fn logged_speed(lines: &[String], tokens: Option<u64>) -> Option<(Option<f64>, f64)> {
+    let parse = |l: &str| -> Option<(u64, f64)> {
+        let (_, counted) = l.split_once(" ms /")?;
+        let n = counted.split_whitespace().next()?.parse().ok()?;
+        let speed = counted.rsplit_once("tokens per second")?.0.rsplit([',', ' ']).find(|w| !w.is_empty())?.parse().ok()?;
+        Some((n, speed))
+    };
+    let mut found = lines.iter().enumerate().filter(|(_, l)| {
+        l.contains("eval time =")
+            && !l.contains("prompt eval time =")
+            && parse(l).is_some_and(|(n, speed)| Some(n) == tokens && speed > 0.0)
+    });
+    let (i, _) = found.next()?;
+    // Two requests of the same length at once: no telling which line is whose.
+    if found.next().is_some() {
+        return None;
+    }
+    let (_, gen) = parse(&lines[i])?;
+    // The lines of one request come together, the prompt's first.
+    let prompt = i.checked_sub(1).map(|p| &lines[p]).filter(|l| l.contains("prompt eval time =")).and_then(|l| parse(l));
+    Some((prompt.map(|(_, speed)| speed).filter(|s| *s > 0.0), gen))
 }
 
 impl Drop for Tracker {
@@ -911,7 +1022,7 @@ mod tests {
         tap.feed(b.as_bytes(), &mut t);
         tap.end(&mut t);
         t.finish();
-        let v = mon.view(10);
+        let v = mon.view();
         assert_eq!(v.active, 0);
         let r = v.last.unwrap();
         assert_eq!((r.prompt_tokens, r.completion_tokens, r.approx_tokens), (Some(12), Some(2), false));
@@ -929,7 +1040,7 @@ mod tests {
             t.observe(&json!({"choices":[{"delta":{"content":"x"}}]}));
         }
         t.finish();
-        let r = mon.view(1).last.unwrap();
+        let r = mon.view().last.unwrap();
         assert_eq!((r.completion_tokens, r.approx_tokens), (Some(5), true));
 
         let mut t = mon.begin("openai", "/v1/chat/completions", false);
@@ -940,17 +1051,25 @@ mod tests {
         tap.feed(body.to_string().as_bytes(), &mut t);
         tap.end(&mut t);
         t.finish();
-        let r = mon.view(1).last.unwrap();
+        let r = mon.view().last.unwrap();
         assert_eq!(r.gen_tps, Some(44.2));
         assert_eq!(r.prompt_tps, Some(812.5));
-        assert_eq!(mon.view(10).totals.requests, 2);
+        assert_eq!(mon.view().totals.requests, 2);
+
+        // A stream without usage: llama.cpp counts the cached part of the prompt apart.
+        let mut t = mon.begin("openai", "/v1/chat/completions", true);
+        t.set_status(200);
+        t.observe(&json!({"choices":[],"timings":{"cache_n":10000,"prompt_n":50,"predicted_n":5}}));
+        t.finish();
+        let r = mon.view().last.unwrap();
+        assert_eq!((r.prompt_tokens, r.cached_tokens), (Some(10050), Some(10000)));
 
         let mut t = mon.begin("openai", "/v1/responses", false);
         t.started -= Duration::from_secs(2);
         t.set_status(200);
         t.observe(&json!({"usage":{"input_tokens":1000,"output_tokens":8}}));
         t.finish();
-        assert_eq!(mon.view(1).last.unwrap().gen_tps, None);
+        assert_eq!(mon.view().last.unwrap().gen_tps, None);
     }
 
     #[test]
@@ -971,7 +1090,7 @@ mod tests {
         tap.feed(body.as_bytes(), &mut t);
         tap.end(&mut t);
         t.finish();
-        let r = mon.view(1).last.unwrap();
+        let r = mon.view().last.unwrap();
         // The engine's usage wins over timings (prompt_n leaves out cached tokens) and the estimate.
         assert_eq!((r.prompt_tokens, r.completion_tokens, r.approx_prompt, r.approx_tokens), (Some(90), Some(3), false, false));
         assert_eq!(r.gen_tps, Some(70.5));
@@ -987,7 +1106,7 @@ mod tests {
         t.observe(&json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}));
         t.observe(&json!({"type":"message_delta","usage":{"output_tokens":7}}));
         t.finish();
-        let r = mon.view(1).last.unwrap();
+        let r = mon.view().last.unwrap();
         assert_eq!((r.prompt_tokens, r.completion_tokens), (Some(30), Some(7)));
 
         // Dropped before the end: the client stopped it, not an error.
@@ -996,7 +1115,7 @@ mod tests {
         t.set_status(200);
         t.observe(&json!({"choices":[{"delta":{"content":"x"}}]}));
         drop(t);
-        let v = mon.view(5);
+        let v = mon.view();
         assert_eq!(v.active, 0);
         let last = v.last.clone().unwrap();
         assert!(last.aborted);
@@ -1006,13 +1125,13 @@ mod tests {
 
         // The HTTP client can disconnect before the engine sends any headers.
         drop(mon.begin("openai", "/v1/responses", false));
-        let totals = mon.view(1).totals;
+        let totals = mon.view().totals;
         assert_eq!((totals.aborted, totals.errors), (2, 0));
 
         // Engine never answered.
         let t = mon.begin("openai", "/v1/chat/completions", false);
         t.finish();
-        assert_eq!(mon.view(5).totals.errors, 1);
+        assert_eq!(mon.view().totals.errors, 1);
 
         // Engine error body.
         let mut t = mon.begin("openai", "/v1/chat/completions", false);
@@ -1021,6 +1140,69 @@ mod tests {
         tap.feed(br#"{"error":{"message":"context too long"}}"#, &mut t);
         tap.end(&mut t);
         t.finish();
-        assert_eq!(mon.view(1).last.unwrap().error.as_deref(), Some("context too long"));
+        assert_eq!(mon.view().last.unwrap().error.as_deref(), Some("context too long"));
+    }
+
+    #[test]
+    fn a_whole_reply_gets_its_speed_from_the_engine_log() {
+        let lines: Vec<String> = [
+            "slot print_timing: id  0 | task 0 | prompt processing, n_tokens =    400, progress = 1.00, t = 0.81 s",
+            "slot print_timing: id  0 | task 0 | prompt eval time =     812.10 ms /   400 tokens (    2.03 ms per token,   492.55 tokens per second)",
+            "slot print_timing: id  0 | task 0 |        eval time =     134.23 ms /     8 tokens (   16.78 ms per token,    59.60 tokens per second)",
+            "slot print_timing: id  1 | task 9 |        eval time =    1000.00 ms /    30 tokens (   33.33 ms per token,    30.00 tokens per second)",
+            "slot print_timing: id  1 | task 9 |       total time =    1946.33 ms /   408 tokens",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(logged_speed(&lines, Some(8)), Some((Some(492.55), 59.6)));
+        // Another request's line right before isn't this one's prompt.
+        assert_eq!(logged_speed(&lines, Some(30)), Some((None, 30.0)));
+        assert_eq!(logged_speed(&lines, Some(9)), None);
+        assert_eq!(logged_speed(&[lines.clone(), lines].concat(), Some(8)), None);
+    }
+
+    #[tokio::test]
+    async fn finished_requests_go_to_the_log_even_when_the_speed_line_is_late() {
+        let log = RequestLog::in_memory();
+        let output = LogBuffer::default();
+        let mon = Arc::new(Monitor::recording(log.clone(), "m", "llamacpp", output.clone()));
+        let mut t = mon.begin("anthropic", "/v1/messages", false);
+        t.set_status(200);
+        output.push("slot launch_slot_: id  0 | task 3 | processing task".into());
+        t.observe(&json!({"type":"message","usage":{"input_tokens":10,"cache_read_input_tokens":90,"output_tokens":8}}));
+        t.finish();
+        assert_eq!(mon.active(), 0);
+        for line in [
+            "slot print_timing: id  0 | task 3 | prompt eval time = 50.00 ms / 10 tokens ( 5.00 ms per token, 200.00 tokens per second)",
+            "slot print_timing: id  0 | task 3 | eval time = 134.23 ms / 8 tokens ( 16.78 ms per token, 59.60 tokens per second)",
+        ] {
+            output.push(line.into());
+        }
+        let row = loop {
+            if let Some(row) = log.list(Default::default(), 5).await.unwrap().pop() {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!((row.model_id.as_str(), row.engine_id.as_str(), row.caller.origin), ("m", "llamacpp", "local"));
+        assert_eq!((row.record.gen_tps, row.record.prompt_tps), (Some(59.6), Some(200.0)));
+        // Tokens from the cache are part of the prompt.
+        assert_eq!((row.record.prompt_tokens, row.record.cached_tokens), (Some(100), Some(90)));
+        assert_eq!(mon.last_gen_tps(), Some(59.6));
+
+        // Counting tokens isn't a use of the model.
+        let mut t = mon.begin("anthropic", "/v1/messages/count_tokens", false);
+        t.estimate_prompt(&json!({"messages":[{"role":"user","content":"a long question"}]}));
+        t.set_status(200);
+        t.finish();
+        // An engine that logs no speed: unknown, and recorded at once.
+        let mut t = mon.begin("openai", "/v1/responses", false);
+        t.set_log_mark(output.total());
+        t.set_status(200);
+        t.observe(&json!({"usage":{"input_tokens":20,"output_tokens":8}}));
+        t.finish();
+        let rows = log.list(Default::default(), 5).await.unwrap();
+        assert_eq!((rows.len(), rows[0].record.gen_tps), (2, None));
+        assert_eq!(mon.view().totals.requests, 2);
     }
 }
