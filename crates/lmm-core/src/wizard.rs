@@ -122,6 +122,7 @@ pub fn presets() -> Vec<Preset> {
             fatal_logs: vec![],
             import_ignore: vec![],
             maps_model_file: false,
+            http_stop: None,
             no_mmap_flags: vec![],
         }),
         examples: vec![],

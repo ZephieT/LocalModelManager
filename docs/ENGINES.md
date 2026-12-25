@@ -45,6 +45,13 @@ fatal_logs = ["Insufficient Memory"]
 maps_model_file = true
 no_mmap_flags = ["--no-mmap"]
 
+# 可选，只在 Windows 上用：停止时先向引擎自己的端口发 POST，请它自己退出，最多等 8 秒，然后强制结束。
+# Windows 上 Ctrl+C 送不到没有控制台的引擎，不写就直接强制结束。macOS 和 Linux 用 Ctrl+C，不受影响，也不会加上 args
+[http_stop]
+path = "/api/extra/shutdown"      # 必须以 / 开头，返回 2xx 算接受
+args = ["--singleinstance"]       # 可选：打开这个接口要加的启动参数
+requires = "--singleinstance"     # 可选：help 输出里没有这个参数时不用这个接口，也不加 args
+
 # 可选：别的程序自带的运行时文件夹。PATH 里找不到 executable 时按这里找，版本号最大的优先
 [[runtimes]]
 glob = "~/Library/Application Support/*/runtime/splash/splash-*"  # * 只匹配一层文件夹名

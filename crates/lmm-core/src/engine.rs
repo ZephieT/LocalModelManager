@@ -70,6 +70,22 @@ pub struct EngineManifest {
     pub maps_model_file: bool,
     #[serde(default)]
     pub no_mmap_flags: Vec<String>,
+    /// How to ask the engine to exit over HTTP. Used only where Ctrl+C can't reach the
+    /// engine (Windows); without it the engine is ended at once there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_stop: Option<HttpStop>,
+}
+
+/// An engine's exit request: `POST {path}` on the engine's port.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpStop {
+    pub path: String,
+    /// Flags that turn the request on, added to the start command.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Leave the request (and `args`) out when this flag is missing from `--help`.
+    #[serde(default)]
+    pub requires: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +319,12 @@ impl InstalledEngine {
     }
     pub fn id(&self) -> &str {
         &self.manifest.id
+    }
+
+    /// The exit request to use on this system, if the installed version has it. Unix
+    /// engines get Ctrl+C instead, so nothing changes in their start command.
+    fn http_stop(&self, unix: bool) -> Option<&HttpStop> {
+        self.manifest.http_stop.as_ref().filter(|s| !unix && s.requires.as_deref().is_none_or(|flag| self.supports(flag)))
     }
 
     /// Resolve once, before fitting the context, so the budget uses the same KV
@@ -718,6 +740,9 @@ pub struct LaunchSpec {
     pub fatal_logs: Vec<String>,
     /// Model files the engine maps into memory (see EngineManifest::maps_model_file).
     pub mapped_files: Vec<PathBuf>,
+    /// Path that makes the engine exit by itself (see EngineManifest::http_stop); None
+    /// where the engine gets Ctrl+C or has no such request.
+    pub stop_path: Option<String>,
 }
 
 impl LaunchSpec {
@@ -979,6 +1004,8 @@ pub fn build_launch(
             args.push(subst(a, Some(&v))?);
         }
     }
+    let http_stop = engine.http_stop(cfg!(unix));
+    args.extend(http_stop.iter().flat_map(|s| s.args.iter().cloned()));
     let (uncapped_bytes, kv_bytes) = estimate_for_context(entry, params, weights, context);
     if engine.manifest_source == "builtin" {
         for arg in &params.extra_args {
@@ -1045,6 +1072,7 @@ pub fn build_launch(
         projector_bytes,
         fatal_logs: m.fatal_logs.clone(),
         mapped_files,
+        stop_path: http_stop.map(|s| s.path.clone()),
     })
 }
 
@@ -1241,7 +1269,8 @@ pub fn params_from_args(m: &EngineManifest, args: &[String]) -> ParsedArgs {
         }
     }
     // The app's own flags, e.g. --port {port} or --model-dir {model_dir_or_file}.
-    for list in [&m.args, &m.path_args] {
+    let stop_args = m.http_stop.as_ref().map(|s| &s.args);
+    for list in [&m.args, &m.path_args].into_iter().chain(stop_args) {
         for (f, takes) in flags_in(list) {
             flags.push((f, Kind::Skip, takes));
         }
@@ -1629,6 +1658,9 @@ pub fn validate_manifest(text: &str) -> Result<EngineManifest> {
     }
     if !m.health_path.starts_with('/') {
         bail!("health_path must start with /");
+    }
+    if m.http_stop.as_ref().is_some_and(|s| !s.path.starts_with('/')) {
+        bail!("http_stop.path must start with /");
     }
     Ok(m)
 }
@@ -2265,5 +2297,38 @@ formats=["gguf"]
 health_path="/health"
 args=["-m","{model_path}"]"#;
         assert!(validate_manifest(bad).is_err());
+    }
+
+    #[test]
+    fn the_exit_request_is_only_for_systems_without_ctrl_c() {
+        let text = r#"id="x"
+name="x"
+executable="x"
+formats=["gguf"]
+health_path="/health"
+args=["--port","{port}"]
+[http_stop]
+path="/exit"
+args=["--allow-exit"]
+requires="--allow-exit""#;
+        let manifest = validate_manifest(text).unwrap();
+        // The flag is the app's own, so a running engine's command doesn't list it as an extra argument.
+        let words: Vec<String> = ["x", "--port", "1", "--allow-exit", "--other"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(params_from_args(&manifest, &words).extra_args, vec!["--other"]);
+        let mut engine = InstalledEngine {
+            manifest,
+            path: "/x".into(),
+            prefix_args: vec![],
+            runtime_dir: None,
+            model_dirs: vec![],
+            version: None,
+            manifest_source: "test".into(),
+            help_text: "--port --allow-exit".into(),
+        };
+        assert!(engine.http_stop(true).is_none());
+        assert_eq!(engine.http_stop(false).unwrap().path, "/exit");
+        engine.help_text = "--port".into();
+        assert!(engine.http_stop(false).is_none(), "this version doesn't have the flag");
+        assert!(validate_manifest(&text.replace("\"/exit\"", "\"exit\"")).is_err());
     }
 }
