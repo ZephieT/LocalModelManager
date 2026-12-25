@@ -575,25 +575,32 @@ def t_switch(p):
     if not (p.a and p.b):
         return rec(16, "SKIP", "放得下的模型不足两个")
     # Without a value of its own, the manager sizes the cache by what is free. That is what
-    # memory a stopped engine hasn't given back yet would spoil.
-    own = {"cache_ram": None} if p.pre[p.b].get("prompt_cache") else None
+    # memory a stopped engine hasn't given back yet would spoil. A launch script or extra
+    # arguments may still fix the value, so prefer the model where the manager decides.
+    first, target, own = p.a, p.b, None
+    for t, other in ((p.b, p.a), (p.a, p.b)):
+        if p.pre[t].get("prompt_cache"):
+            _, _, d = call(path_of(t) + "/preview", {"params": {"cache_ram": None}})
+            if ((d.get("prompt_cache") or {}).get("source") if isinstance(d, dict) else None) in ("auto", "engine"):
+                first, target, own = other, t, {"cache_ram": None}
+                break
     unload_all()
     time.sleep(3)
-    fresh = flags(load(p.b, own))
+    fresh = flags(load(target, own))
     unload_all()
     time.sleep(3)
-    load(p.a)
+    load(first)
     t = time.time()
-    direct = flags(load(p.b, own))
+    direct = flags(load(target, own))
     took = time.time() - t
-    call(path_of(p.b) + "/unload", {})
-    load(p.a)
-    call(path_of(p.a) + "/unload", {})
-    after = flags(load(p.b, own))
+    call(path_of(target) + "/unload", {})
+    load(first)
+    call(path_of(first) + "/unload", {})
+    after = flags(load(target, own))
     same = fresh == direct == after
     diff = "" if same else "\n".join(["空载: " + fresh, "直接切: " + direct, "卸载后马上加载: " + after])
     cr = re.findall(r"--cache-ram \S+", fresh)
-    check(16, same, f"{p.a} → {p.b}：空载加载、直接切换（{took:.0f} 秒）、卸载后马上加载，启动命令三次一样（{cr[-1] if cr else '没有 --cache-ram，用引擎默认'}）", "启动命令不一样：\n" + diff)
+    check(16, same, f"{first} → {target}：空载加载、直接切换（{took:.0f} 秒）、卸载后马上加载，启动命令三次一样（{cr[-1] if cr else '没有 --cache-ram，用引擎默认'}）", "启动命令不一样：\n" + diff)
     unload_all()
 
 

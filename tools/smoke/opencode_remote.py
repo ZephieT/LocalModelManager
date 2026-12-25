@@ -88,23 +88,23 @@ def check_provider(base, root, executable, remote, key, provider):
         url = remote + ("/opencode" if native else "/v1")
         api(integration + "/connect/key", {"key": key, "answer": {"baseURL": url}})
         cases = [
-            (A, 81920, 56000, 72000, ["off", "low", "high", "xhigh"]),
-            (B, 51200, 32000, 48000, ["off", "on"]),
+            # The trigger is OpenCode's own default for the full context.
+            (A, 81920, 65920, ["off", "low", "high", "xhigh"]),
+            (B, 51200, 35200, ["off", "on"]),
         ]
         ids = {A, B}
         if native:
-            ids.update(f"{model}:{choice}" for model, _, _, _, variants in cases for choice in variants)
+            ids.update(f"{model}:{choice}" for model, _, _, variants in cases for choice in variants)
         models = wait_for(ids)
         log = root / "requests.jsonl"
-        for model, context, threshold, window, variants in cases:
+        for model, context, trigger, variants in cases:
             for choice in [*variants, ""]:
                 name = model + (f":{choice}" if native and choice else "")
                 row = models[name]
-                assert row["capabilities"]["tools"] and row["limit"]["context"] == (window if native else context)
+                assert row["capabilities"]["tools"] and row["limit"]["context"] == context
                 assert ("image" in row["capabilities"]["input"]) == (model == B)
                 assert [v["id"] for v in row["variants"]] == ([] if native else variants)
-                if not native:
-                    assert row["limit"]["input"] == window
+                assert row["limit"].get("input", context) == context
                 log.write_text("")
                 ref = f"{provider}/{name}" + (f"#{choice}" if choice and not native else "")
                 cli("run", "--title", "test", "-m", ref, "hello")
@@ -116,8 +116,8 @@ def check_provider(base, root, executable, remote, key, provider):
                 # Check OpenCode's session budget as well as the discovered model.
                 latest = api("/api/session?limit=1")["data"][0]["id"]
                 budget = api(f"/api/experimental/session/{latest}/context/usage")["data"]["window"]
-                assert budget["compactionTrigger"] == threshold, budget
-        print(f"OpenCode {provider} received both windows and sent all six choices and both defaults.")
+                assert budget["compactionTrigger"] == trigger, budget
+        print(f"OpenCode {provider} received both context sizes and sent all six choices and both defaults.")
         if native:
             # A saved provider URL takes precedence over the URL in the key connection.
             (config / "opencode.json").write_text(json.dumps({

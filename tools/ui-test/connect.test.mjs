@@ -138,25 +138,13 @@ test("client cards finish checking and show the state of a machine without the c
   }
 });
 
-test("the compaction card lists the local model once both clients are checked", async () => {
+test("the connect view leaves compaction to the clients", async () => {
   const page = await openPage(lmm.base, { hash: "#connect" });
   try {
-    const panel = await page.waitFor(() => (page.$("#compaction")?.hidden === false ? page.$("#compaction") : null), { message: "compaction card" });
-    assert.equal(panel.querySelector("h3").textContent, "上下文压缩阈值");
-    const rows = panel.querySelectorAll(".threshold-row");
-    assert.equal(rows.length, 1);
-    assert.match(rows[0].textContent, /Tiny Test/);
-    assert.match(rows[0].textContent, /容量 4,096，阈值上限 4,095/);
-    const input = rows[0].querySelector("input");
-    assert.equal(input.name, "tiny-test-q4_k_m");
-    assert.equal(input.max, "4095");
-    assert.equal(input.placeholder, "客户端默认");
-    assert.ok(!input.disabled);
-    assert.match(panel.textContent, /本机自动同步已关闭。/);
-
-    // Saving an empty value is refused in the page, before any request.
-    rows[0].requestSubmit();
-    await page.waitFor(() => page.text("#toast") === "请填写压缩阈值", { message: "empty threshold toast" });
+    await page.waitFor(() => page.$("#opencode .pill") && page.$("#open-webui .pill"), { message: "both clients checked" });
+    assert.equal(page.$("#compaction"), null);
+    assert.doesNotMatch(page.text("#connect"), /压缩阈值/);
+    assert.equal((await fetch(lmm.base + "/lmm/clients/compaction")).status, 400);
     assertNoErrors(assert, page);
   } finally {
     page.close();
@@ -263,15 +251,15 @@ test("a config folder a newer version used gets a note in the system view", asyn
 
 test("a corrupt config file shows the repair card; reset and restore clear it", async () => {
   const profiles = path.join(lmm.root, "profiles.json");
-  const compaction = path.join(lmm.root, "compaction.json");
+  const sharing = path.join(lmm.root, "sharing.json");
   const page = await openPage(lmm.base, { hash: "#system" });
   try {
     await page.waitFor(() => page.$("#recovery"), { message: "system view" });
     assert.ok(page.$("#recovery").hidden);
-    // profiles.json has no backup; compaction.json has a valid one.
+    // profiles.json has no backup; sharing.json has a valid one.
     await writeFile(profiles, "{ not json");
-    await writeFile(compaction, "[1, 2");
-    await writeFile(compaction + ".bak", '{"tiny-test-q4_k_m": 2048}');
+    await writeFile(sharing, "[1, 2");
+    await writeFile(sharing + ".bak", '{"enabled": false, "models": {}}');
 
     // The page polls /lmm/status and redraws the card when the issues change.
     await page.waitFor(() => page.$("#recovery").hidden === false && page.$$("#recovery .repair").length === 2, { message: "repair card", timeout: 15000 });
@@ -281,8 +269,8 @@ test("a corrupt config file shows the repair card; reset and restore clear it", 
     assert.match(row("profiles.json").textContent, /格式损坏/);
     assert.ok(row("profiles.json").querySelector('[data-action="reset"]'), "reset button");
     assert.ok(!row("profiles.json").querySelector('[data-action="restore"]'), "no restore without a backup");
-    assert.equal(row("compaction.json").querySelector('[data-action="restore"]').textContent, "恢复备份");
-    assert.equal(row("compaction.json").querySelector('[data-action="reset"]').textContent, "重置");
+    assert.equal(row("sharing.json").querySelector('[data-action="restore"]').textContent, "恢复备份");
+    assert.equal(row("sharing.json").querySelector('[data-action="reset"]').textContent, "重置");
 
     // Reset: the dialog names the file; cancelling changes nothing.
     page.click(row("profiles.json").querySelector('[data-action="reset"]'));
@@ -297,22 +285,22 @@ test("a corrupt config file shows the repair card; reset and restore clear it", 
     page.click(askButton(page, "重置"));
     await page.waitFor(() => page.$$("#recovery .repair").length === 1, { message: "profiles row gone" });
     assert.equal(page.text("#toast"), "配置已更新，请检查设置后重新开启共享。");
-    assert.ok(row("compaction.json"), "the other file still needs repair");
+    assert.ok(row("sharing.json"), "the other file still needs repair");
     assert.equal(await exists(profiles), false, "reset removes the damaged file");
     const files = await readdir(lmm.root);
     assert.ok(files.some((f) => f.startsWith("profiles.json.damaged-")), "damaged copy kept: " + files.join(", "));
 
     // Restore puts the backup back and hides the card.
-    page.click(row("compaction.json").querySelector('[data-action="restore"]'));
+    page.click(row("sharing.json").querySelector('[data-action="restore"]'));
     await page.waitFor(() => askButton(page, "恢复备份"), { message: "restore button in dialog" });
     page.click(askButton(page, "恢复备份"));
     await page.waitFor(() => page.$("#recovery").hidden, { message: "repair card hidden" });
-    assert.equal(await readFile(compaction, "utf8"), '{"tiny-test-q4_k_m": 2048}');
+    assert.equal(JSON.parse(await readFile(sharing, "utf8")).enabled, false, "the backup is back");
     assert.deepEqual((await statusOf(lmm.base)).config_issues, []);
     assertNoErrors(assert, page);
   } finally {
     page.close();
-    for (const f of await readdir(lmm.root)) if (/^(profiles|compaction)\.json/.test(f)) await rm(path.join(lmm.root, f), { force: true });
+    for (const f of await readdir(lmm.root)) if (/^(profiles|sharing)\.json/.test(f)) await rm(path.join(lmm.root, f), { force: true });
   }
 });
 

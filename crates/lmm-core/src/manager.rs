@@ -619,7 +619,6 @@ impl Manager {
         let mut ids = self.ids.lock().unwrap().clone();
         let mut published: Vec<String> = crate::sharing::published_ids(&self.config_dir);
         published.extend(self.profiles.read().await.keys().cloned());
-        published.extend(crate::clients::load_thresholds(self).unwrap_or_default().into_keys());
         published.extend(crate::tune::history::model_ids(&self.config_dir));
         if let Ok(settings) = config::load_settings(&self.config_dir) {
             published.extend(settings.launch_scripts.into_keys());

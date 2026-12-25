@@ -8,7 +8,7 @@ use jsonc_parser::{ast, common::Ranged, parse_to_ast, ParseOptions};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::clients::{Action, ClientModel, Link, Thresholds};
+use crate::clients::{Action, ClientModel, Link};
 use crate::config::AppConfig;
 
 const PACKAGE: &str = "@opencode/ai/providers/openai-compatible";
@@ -56,7 +56,9 @@ fn provider(cfg: &AppConfig, models: Map<String, Value>) -> Value {
 
 fn model_config(available: BTreeMap<String, ClientModel>) -> Result<Map<String, Value>> {
     let mut models = Map::new();
-    for (id, ClientModel { name, context, vision, tools, explicit_variants, reasoning, .. }) in available {
+    for (id, model_info) in available {
+        let output = model_info.output_limit();
+        let ClientModel { name, context, vision, tools, explicit_variants, reasoning, .. } = model_info;
         let mut model = json!({"capabilities":{"tools":tools != Some(false)}});
         if let Some(vision) = vision {
             model["capabilities"]["input"] = if vision { json!(["text", "image"]) } else { json!(["text"]) };
@@ -71,7 +73,10 @@ fn model_config(available: BTreeMap<String, ClientModel>) -> Result<Map<String, 
             model["variants"] = json!([]);
         }
         if let Some(size) = context.filter(|&size| size > 0) {
-            model["limit"] = json!({"context":size});
+            model["limit"]["context"] = json!(size);
+        }
+        if let Some(size) = output {
+            model["limit"]["output"] = json!(size);
         }
         // OpenCode expands file and environment references inside configuration strings.
         anyhow::ensure!(!id.contains('{') && !name.contains('{'), "model contains an unsupported configuration placeholder");
@@ -81,25 +86,18 @@ fn model_config(available: BTreeMap<String, ClientModel>) -> Result<Map<String, 
     Ok(models)
 }
 
-pub fn configure(
-    available: BTreeMap<String, ClientModel>,
-    cfg: &AppConfig,
-    action: &Action,
-    previous: Option<&Link>,
-    thresholds: &Thresholds,
-) -> Result<Value> {
-    let inherited: Thresholds = available.iter().filter_map(|(id, m)| Some((id.clone(), m.remote_threshold?))).collect();
-    let mut spec = provider(cfg, model_config(available)?);
+pub fn configure(available: BTreeMap<String, ClientModel>, cfg: &AppConfig, action: &Action, previous: Option<&Link>) -> Result<Value> {
+    let spec = provider(cfg, model_config(available)?);
     let dir = config_dir()?;
     let jsonc = dir.join("opencode.jsonc");
     let path = if jsonc.is_symlink() || jsonc.try_exists()? { jsonc } else { dir.join("opencode.json") };
-    let mut info = json!({"path":path,"thresholds":thresholds,"remote_thresholds":inherited,"caps":{}});
+    let mut info = json!({"path":path});
     let state = if action.target_changed(&path) || previous.is_some_and(|link| link.path != path || link.provider.is_none()) {
         "modified"
     } else if spec["models"].as_object().is_some_and(Map::is_empty) && !previous.is_some_and(|link| link.shared_models) {
         "empty"
     } else {
-        sync(&path, &mut spec, action, previous.and_then(|link| link.provider.as_ref()), thresholds, &inherited, &mut info)?
+        sync(&path, &spec, action, previous.and_then(|link| link.provider.as_ref()), &mut info)?
     };
     info["state"] = if matches!(state, "missing" | "empty") && previous.is_none() && !dir.try_exists()? && !installed() {
         json!("not_detected")
@@ -123,47 +121,6 @@ fn installed() -> bool {
         return true;
     }
     dirs::home_dir().is_some_and(|home| home.join(".local/share/opencode").is_dir() || home.join(".opencode/bin").is_dir())
-}
-
-// OpenCode 2.5 uses min(input, context) minus a buffer shared by all
-// providers. Search each monotonic interval separately: the default reserve
-// changes at 32k and an explicit reserve is ignored for smaller windows.
-pub(crate) fn input_window(context: u64, target: u64, buffer: &Value) -> (u64, Option<u64>) {
-    let fixed = buffer.as_u64();
-    let percent = buffer.as_str().and_then(|s| s.strip_suffix('%')).and_then(|s| s.parse::<f64>().ok());
-    let trigger = |size: u64| {
-        let reserved = percent.map(|pct| (size as f64 * pct / 100.0).round() as u64).or(fixed);
-        let default = ((size as f64 * 0.15).floor() as u64).max(if size >= 32000 { 16000 } else { 0 });
-        size - reserved.filter(|&n| n < size).unwrap_or(default)
-    };
-    let mut maximum = 0;
-    let mut window = None;
-    let mut ends = [31999.min(context), fixed.unwrap_or(0).min(context), context];
-    ends.sort_unstable();
-    let mut start = 1;
-    for end in ends {
-        if end < start {
-            continue;
-        }
-        maximum = maximum.max(trigger(end));
-        if target > 0 && target >= trigger(start) && target <= trigger(end) {
-            let mut lo = start;
-            let mut hi = end;
-            while lo < hi {
-                let mid = lo + (hi - lo).div_ceil(2);
-                if trigger(mid) <= target {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            if trigger(lo) == target {
-                window = Some(lo);
-            }
-        }
-        start = end + 1;
-    }
-    (maximum, window)
 }
 
 // Replace one value or insert a first property. Leave all bytes outside the
@@ -213,15 +170,7 @@ fn takeover_token(path: &Path, bytes: &[u8], spec: &Value) -> Result<String> {
 
 // Only model IDs are shown from an existing provider. Its settings, including
 // custom endpoints, can contain credentials.
-fn sync(
-    path: &Path,
-    spec: &mut Value,
-    action: &Action,
-    previous: Option<&Value>,
-    thresholds: &Thresholds,
-    inherited: &Thresholds,
-    info: &mut Value,
-) -> Result<&'static str> {
+fn sync(path: &Path, spec: &Value, action: &Action, previous: Option<&Value>, info: &mut Value) -> Result<&'static str> {
     if other_config(path)? {
         return conflict(info, "multiple_configs");
     }
@@ -270,26 +219,6 @@ fn sync(
     }
     if duplicate(obj, "providers") || obj.get_object("providers").is_some_and(|p| duplicate(p, "lmm")) {
         return conflict(info, "duplicate_key");
-    }
-    let policy = obj.get("compaction").map(|prop| Value::from(prop.value.clone())).unwrap_or_default();
-    let buffer = policy.get("buffer").unwrap_or(&policy["reserved"]);
-    let mut blocked = false;
-    for (id, model) in spec["models"].as_object_mut().unwrap() {
-        let target = thresholds.get(id).or_else(|| inherited.get(id)).copied().unwrap_or_default();
-        let context = model["limit"]["context"].as_u64().unwrap_or(0);
-        let (cap, input) = input_window(context, target, buffer);
-        info["caps"][id] = json!(if policy["auto"] == false { 0 } else { cap });
-        if target == 0 {
-            continue;
-        }
-        match input {
-            Some(size) if policy["auto"] != false => model["limit"]["input"] = json!(size),
-            _ if thresholds.contains_key(id) => blocked = true,
-            _ => {} // Respect local compaction policy even when a remote host suggests a threshold.
-        }
-    }
-    if blocked {
-        return Ok("limited");
     }
     let existing = obj.get_object("providers").and_then(|p| p.get("lmm")).map(|prop| Value::from(prop.value.clone()));
     let current = existing.as_ref();
@@ -353,7 +282,7 @@ mod tests {
 
     fn sync(path: &Path, spec: &Value, save: bool, previous: Option<&Value>) -> Result<&'static str> {
         let action = if save { Action::Apply { target: None, enable: false } } else { Action::Preview };
-        super::sync(path, &mut spec.clone(), &action, previous, &Thresholds::new(), &Thresholds::new(), &mut json!({}))
+        super::sync(path, spec, &action, previous, &mut json!({}))
     }
 
     #[test]
@@ -361,10 +290,10 @@ mod tests {
         let model = |template| ClientModel {
             name: "Test".into(),
             context: Some(51200),
+            output: None,
             vision: None,
             tools: None,
             explicit_variants: true,
-            remote_threshold: None,
             reasoning: crate::reasoning::Reasoning::from_template(template, None),
         };
         let qwen = "{%- if enable_thinking and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}";
@@ -400,7 +329,6 @@ mod tests {
         });
         let model = ClientModel::remote(&row).unwrap();
         assert_eq!(model.name, "shared");
-        assert!(model.remote_threshold.is_none());
         assert!(model.reasoning.as_ref().unwrap().ollama_thinking().is_none());
         let models = model_config(BTreeMap::from([("shared".into(), model)])).unwrap();
         assert!(models["shared"].get("settings").is_none());
@@ -413,16 +341,6 @@ mod tests {
         assert!(ClientModel::remote(&row).unwrap().reasoning.is_none());
         row["id"] = json!("{env:VARIABLE}");
         assert!(ClientModel::remote(&row).is_none());
-    }
-
-    #[test]
-    fn compaction_respects_per_model_context_and_shared_reserve() {
-        assert_eq!(input_window(51200, 32000, &Value::Null), (35200, Some(48000)));
-        assert_eq!(input_window(81920, 56000, &Value::Null), (65920, Some(72000)));
-        assert_eq!(input_window(51200, 36000, &Value::Null).1, None);
-        assert_eq!(input_window(32000, 25000, &Value::Null).1, Some(29411));
-        assert_eq!(input_window(81920, 56000, &json!("20%")).1, Some(70000));
-        assert_eq!(input_window(51200, 32000, &json!(8000)).1, Some(40000));
     }
 
     #[test]
@@ -459,7 +377,7 @@ mod tests {
         let spec = provider(&AppConfig::default(), Map::from_iter([("new".into(), json!({}))]));
         let run = |action, spec: &Value| {
             let mut info = json!({});
-            let state = super::sync(&path, &mut spec.clone(), &action, None, &Thresholds::new(), &Thresholds::new(), &mut info).unwrap();
+            let state = super::sync(&path, spec, &action, None, &mut info).unwrap();
             (state, info)
         };
         let (state, preview) = run(Action::Preview, &spec);
@@ -502,6 +420,37 @@ mod tests {
         std::fs::write(path.with_extension("jsonc"), "{}").unwrap();
         assert_eq!(sync(&path, &spec, true, None).unwrap(), "manual");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
+    fn the_saved_output_limit_is_synced_only_when_set_and_never_above_the_context() {
+        let model = |context, output| ClientModel { name: "Test".into(), context, output, ..Default::default() };
+        let models = model_config(BTreeMap::from([
+            ("unset".into(), model(Some(51200), None)),
+            ("set".into(), model(Some(51200), Some(8192))),
+            ("large".into(), model(Some(32768), Some(65536))),
+            ("unknown".into(), model(None, Some(4096))),
+        ]))
+        .unwrap();
+        assert_eq!(models["unset"]["limit"], json!({"context":51200}));
+        assert_eq!(models["set"]["limit"], json!({"context":51200,"output":8192}));
+        assert_eq!(models["large"]["limit"], json!({"context":32768,"output":32768}));
+        assert_eq!(models["unknown"]["limit"], json!({"output":4096}));
+    }
+
+    #[test]
+    fn a_derived_input_window_from_an_older_sync_is_replaced_by_the_real_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        let real = json!({"name":"Test","capabilities":{"tools":true},"limit":{"context":51200}});
+        let mut old = provider(&AppConfig::default(), Map::from_iter([("test".into(), real.clone())]));
+        old["models"]["test"]["limit"]["input"] = json!(48000);
+        assert_eq!(sync(&path, &old, true, None).unwrap(), "current");
+        let spec = provider(&AppConfig::default(), Map::from_iter([("test".into(), real)]));
+        assert_eq!(sync(&path, &spec, false, Some(&old)).unwrap(), "outdated");
+        assert_eq!(sync(&path, &spec, true, Some(&old)).unwrap(), "current");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["providers"]["lmm"]["models"]["test"]["limit"], json!({"context":51200}));
     }
 
     #[test]

@@ -114,7 +114,6 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/rescan", post(rescan))
         .route("/lmm/model-dirs", get(model_dirs).post(edit_model_dir))
         .route("/lmm/settings", put(settings_put))
-        .route("/lmm/clients/compaction", get(compaction_get).put(compaction_put))
         .route("/lmm/clients/opencode/export-plugin", post(export_plugin))
         .route("/lmm/clients/opencode/open", post(opencode_open))
         .route("/lmm/clients/open-webui/database", put(webui_database))
@@ -368,22 +367,24 @@ async fn visible_models(mgr: &Manager, remote: bool) -> Vec<(String, String, Cli
     models
 }
 
-// Only send public capabilities, never a launch spec or a profile.
-fn capabilities(model: &ClientModel, threshold: Option<u64>, fixed_effort: bool) -> Value {
-    let threshold = threshold.or(model.remote_threshold);
-    let input = model.context.zip(threshold).and_then(|(size, target)| crate::opencode::input_window(size, target, &Value::Null).1);
+// Only send public capabilities, never a launch spec or a profile. The
+// context is the real loaded capacity. When to compact is the client's choice.
+fn capabilities(model: &ClientModel, fixed_effort: bool) -> Value {
     let mut info = json!({
         "mode":"chat", "supports_function_calling":model.supports_tools(),
         "supports_reasoning":!fixed_effort && model.reasoning.is_some()
     });
-    info["lmm"] = json!({"name":model.name, "threshold":threshold, "input":input});
+    info["lmm"] = json!({"name":model.name});
     if !fixed_effort {
         info["supported_reasoning_efforts"] = json!(model.efforts());
         info["lmm"]["reasoning"] = json!(model.reasoning);
     }
     if let Some(context) = model.context.filter(|&n| n > 0) {
         info["context_length"] = json!(context);
-        info["max_input_tokens"] = json!(if fixed_effort { input.unwrap_or(context) } else { context });
+        info["max_input_tokens"] = json!(context);
+    }
+    if let Some(output) = model.output_limit() {
+        info["max_output_tokens"] = json!(output);
     }
     if let Some(vision) = model.vision {
         info["supports_vision"] = json!(vision);
@@ -421,17 +422,15 @@ async fn model_detail(State(mgr): State<Shared>, Path(name): Path<String>, remot
     if level.is_some_and(|level| !model.efforts().contains(&level)) {
         return missing();
     }
-    let thresholds = clients::load_thresholds(&mgr).unwrap_or_default();
-    let info = capabilities(&model, thresholds.get(id).copied(), variants);
+    let info = capabilities(&model, variants);
     ([(header::CACHE_CONTROL, "no-store")], Json(listed_model(&name, &engine, info, level))).into_response()
 }
 
 async fn openai_models(State(mgr): State<Shared>, remote: bool) -> Response {
-    let thresholds = clients::load_thresholds(&mgr).unwrap_or_default();
     let data: Vec<Value> = visible_models(&mgr, remote)
         .await
         .into_iter()
-        .map(|(id, engine, model)| listed_model(&id, &engine, capabilities(&model, thresholds.get(&id).copied(), false), None))
+        .map(|(id, engine, model)| listed_model(&id, &engine, capabilities(&model, false), None))
         .collect();
     let mut list = json!({"object": "list", "data": data});
     if remote {
@@ -442,10 +441,9 @@ async fn openai_models(State(mgr): State<Shared>, remote: bool) -> Response {
 }
 
 async fn model_info(State(mgr): State<Shared>, remote: bool) -> Response {
-    let thresholds = clients::load_thresholds(&mgr).unwrap_or_default();
     let mut data = Vec::new();
     for (id, _, model) in visible_models(&mgr, remote).await {
-        let info = capabilities(&model, thresholds.get(&id).copied(), false);
+        let info = capabilities(&model, false);
         data.push(json!({"model_name":id, "model_info":info}));
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(json!({"data":data}))).into_response()
@@ -455,10 +453,9 @@ async fn model_info(State(mgr): State<Shared>, remote: bool) -> Response {
 // invents low/medium/high for supports_reasoning. Offer the actual choices
 // as separate IDs only on this endpoint. The bare ID keeps engine defaults.
 async fn variant_catalog(State(mgr): State<Shared>, listed: bool) -> Response {
-    let thresholds = clients::load_thresholds(&mgr).unwrap_or_default();
     let mut data = Vec::new();
     for (id, engine, model) in sharing::visible(&mgr).await {
-        let info = capabilities(&model, thresholds.get(&id).copied(), true);
+        let info = capabilities(&model, true);
         for level in std::iter::once(None).chain(model.efforts().into_iter().map(Some)) {
             let name = level.map_or_else(|| id.clone(), |level| format!("{id}:{level}"));
             if listed {
@@ -1540,26 +1537,6 @@ fn response_stream(
 
 // ---------------------------------------------------------------- management
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CompactionBody {
-    thresholds: std::collections::BTreeMap<String, Option<u64>>,
-}
-
-async fn compaction_get(State(mgr): State<Shared>) -> Response {
-    match clients::load_thresholds(&mgr) {
-        Ok(thresholds) => Json(json!({"thresholds":thresholds})).into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-async fn compaction_put(State(mgr): State<Shared>, Json(body): Json<CompactionBody>) -> Response {
-    match clients::update_thresholds(&mgr, body.thresholds).await {
-        Ok(data) => Json(data).into_response(),
-        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-    }
-}
-
 async fn client_get(State(mgr): State<Shared>, Path(client): Path<Client>) -> Response {
     client_config(&mgr, client, Action::Preview).await
 }
@@ -2353,7 +2330,7 @@ async fn model_rows(mgr: &Shared) -> Vec<Value> {
             rows.push(json!({
                 "id": id, "display_name": name, "format": "remote",
                 "remote_capabilities": i.client_model.as_ref().map(|info| json!({
-                    "context":info.context,"efforts":info.efforts(),"threshold":info.remote_threshold,"vision":info.vision
+                    "context":info.context,"efforts":info.efforts(),"vision":info.vision
                 })),
                 "source": i.engine_id, "external": true, "size_bytes": 0, "is_draft": false,
                 "engines": [i.engine_id], "draft_candidates": [], "instance": view,
@@ -2980,11 +2957,11 @@ mod tests {
     #[test]
     fn tool_support_is_reported_as_known() {
         let mut model = ClientModel { name: "m".into(), ..Default::default() };
-        assert_eq!(capabilities(&model, None, false)["supports_function_calling"], true);
+        assert_eq!(capabilities(&model, false)["supports_function_calling"], true);
         model.tools = Some(false);
-        assert_eq!(capabilities(&model, None, false)["supports_function_calling"], false);
+        assert_eq!(capabilities(&model, false)["supports_function_calling"], false);
         // A receiver reads it back; a 1.1 sharer's constant true stays true.
-        let row = listed_model("m", "splash", capabilities(&model, None, false), None);
+        let row = listed_model("m", "splash", capabilities(&model, false), None);
         assert_eq!(ClientModel::remote(&row).unwrap().tools, Some(false));
         let mut entry = crate::detect::CatalogEntry {
             id: "m".into(),
@@ -3104,6 +3081,25 @@ mod tests {
         assert!(with(json!({"effort":"low","format":{"type":"json_schema"}})));
         assert!(!with(json!({"effort":"high","task_budget":1})));
         assert!(!with(json!("high")));
+    }
+
+    #[test]
+    fn catalogs_report_the_loaded_context_without_a_compaction_margin() {
+        let model = ClientModel { name: "Test".into(), context: Some(51200), ..Default::default() };
+        for fixed_effort in [false, true] {
+            let info = capabilities(&model, fixed_effort);
+            assert_eq!(info["context_length"], 51200);
+            assert_eq!(info["max_input_tokens"], 51200);
+            assert_eq!(info["lmm"], if fixed_effort { json!({"name":"Test"}) } else { json!({"name":"Test","reasoning":null}) });
+        }
+        assert!(capabilities(&model, false).get("max_output_tokens").is_none());
+        assert!(capabilities(&ClientModel::default(), false).get("max_input_tokens").is_none());
+        let limited = ClientModel { output: Some(8192), ..model.clone() };
+        assert_eq!(capabilities(&limited, true)["max_output_tokens"], 8192);
+        let large = ClientModel { output: Some(65536), ..model };
+        assert_eq!(capabilities(&large, false)["max_output_tokens"], 51200);
+        let row = listed_model("test", "fake", capabilities(&limited, false), None);
+        assert_eq!(ClientModel::remote(&row).unwrap().output, Some(8192));
     }
 
     #[test]
