@@ -209,7 +209,7 @@ function modelCard(m) {
       ${m.mmproj ? "<span>视觉</span>" : ""}
     </div>
     ${!inst && !canRun ? `<div class="small muted">未找到兼容引擎，请先设置程序路径。</div>` : ""}
-    ${err}${live}
+    ${err}${live}${residencyLine(m)}
     <div class="row model-actions">${stateHtml}<span class="spacer"></span>
       ${inst ? `<button class="btn ghost" data-act="monitor" data-id="${esc(m.id)}">监控</button>` : ""}${m.external ? "" : `<button class="btn ghost" data-act="open" data-id="${esc(m.id)}">调参</button>`}${btn}</div>
   </div>`;
@@ -248,7 +248,7 @@ function gpuHint(gpu) {
 }
 
 async function loadModel(id, params, opts = {}) {
-  if (status?.hardware?.gpu && !opts.force && !opts.make_room) {
+  if (status?.hardware?.gpu && !opts.force && !opts.make_room && !opts.replace_pinned) {
     const preview = await api(`/lmm/models/${encodeURIComponent(id)}/preview`, { body: { params } });
     if (preview.gpu?.over_budget && !await ask(gpuHint(preview.gpu), [{ label: "仍然加载", value: true }])) {
       throw new Error("已取消加载");
@@ -261,6 +261,10 @@ async function loadModel(id, params, opts = {}) {
       ? `已卸载 ${swapped.join("、")}，正在加载 ${id}`
       : "正在加载…", 4500);
   } catch (err) {
+    if (err.type === "model_pinned" && !opts.replace_pinned) {
+      if (await confirmReplacePinned(err.details)) return loadModel(id, params, { ...opts, replace_pinned: true });
+      throw new Error("已取消加载");
+    }
     if (err.type !== "not_enough_memory" || opts.force || opts.make_room) {
       const hint = loadHint(err.message);
       if (hint) throw new Error(hint);
@@ -273,8 +277,8 @@ async function loadModel(id, params, opts = {}) {
       ? await ask(`${head}\n\n可以先卸载 ${d.would_unload.join("、")} 再加载。仍然加载可能会用到交换空间，速度很慢。`,
           [{ label: "卸载后加载", value: "make_room", primary: true }, force])
       : await ask(`${head}\n\n即使卸载其他模型也放不下，可以在调参页调小上下文长度。仍然加载可能会用到交换空间，速度很慢。`, [force]);
-    if (choice === "make_room") return loadModel(id, params, { make_room: true });
-    if (choice === "force") return loadModel(id, params, { force: true });
+    if (choice === "make_room") return loadModel(id, params, { ...opts, make_room: true });
+    if (choice === "force") return loadModel(id, params, { ...opts, force: true });
     throw new Error("已取消加载");
   }
 }

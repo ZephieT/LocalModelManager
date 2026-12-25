@@ -151,6 +151,10 @@ probe_ports = [8000, 8080, 1234, 11434, 10000]  # 启动时探测已在运行的
 cors_origins = []           # 浏览器里的网页客户端要直接调用网关时，填它的来源
 stream_idle_timeout_secs = 600  # 引擎开始回答后，这么多秒没有新输出就断开；一直在出字的长回答不受限
 
+[residency]
+idle_unload_minutes = 0     # 客户端触发加载的模型空闲几分钟后卸载，0 表示不自动卸载
+switch_wait_secs = 10       # 换模型时，最多等当前模型回答完几秒，0 表示不等
+
 [engine_paths]              # 找不到程序时手动指定：可以写程序本身，也可以写运行时文件夹
 llamacpp = "/opt/homebrew/bin/llama-server"
 splash = "/path/to/splash-1.7.7-arm64-macos26"   # 含 python/bin/python3 和 install/launcher.py 的文件夹
@@ -166,7 +170,7 @@ engine = "splash"
 model_ref = "OWNER/REPO:VARIANT"  # 也可以写本机 GGUF 的绝对路径，管理器会读取文件大小和元数据来估算内存
 ```
 
-app 里“本机状态”页的“允许同时加载多个模型”开关写在同一目录的 `settings.json`，它优先于 config.toml 里的 `max_loaded_models`。
+app 里“本机状态”页的“允许同时加载多个模型”开关写在同一目录的 `settings.json`，它优先于 config.toml 里的 `max_loaded_models`。同一页的“闲置自动卸载”和“换模型时等待”也写在那里，优先于 `[residency]`。
 
 如果预计内存不够，app 会提示降低上下文或选择仍然加载。多模型模式下也可以选择先卸载其他空闲模型。仍然加载的模型会显示警告；电脑可用内存（总内存减去已用，和侧栏一致）低于 5% 时，模型页顶部也会提示；Apple 芯片上还要系统同时报告内存压力。
 
@@ -189,7 +193,7 @@ LM Studio 的模型目录（`~/.lmstudio/models`、`~/.cache/lm-studio/models`�
 | 接收端的多个客户端 | [添加另一台管理器](#接收端也运行管理器)，在接收端分别开启自动同步 |
 | 本机 Open WebUI | 在“连接客户端”的 Open WebUI 卡片中点击“连接”，然后刷新 Open WebUI |
 | 本机 OpenCode 2 | 在“连接客户端”的 OpenCode 卡片中点击“连接”，写入后在 OpenCode 的模型列表选择 Local Model Manager 下的模型 |
-| 只支持 Ollama 的工具 | `http://127.0.0.1:11500`（`/api/tags`、`/api/chat`、`/api/generate`） |
+| 只支持 Ollama 的工具 | `http://127.0.0.1:11500`（`/api/tags`、`/api/chat`、`/api/generate`、`/api/embed`） |
 | Anthropic 格式的工具 | `http://127.0.0.1:11500`（`/v1/messages`，引擎本身要支持） |
 | 脚本或其他推理客户端 | 用 `/v1/models` 列出模型，或用 `/v1/model/info` 查询[模型能力](docs/API.md#共享模型能力) |
 | 本机管理工具 | 从回环地址调用 [管理接口](docs/API.md#管理接口-lmm) |
@@ -219,7 +223,7 @@ Open WebUI 刷新后生效。管理器只为来源明确的基础模型补充菜
 
 家庭设备只能按网关模型 ID 请求明确共享的本地模型，按需加载与本机自动加载开关相互独立。支持内置 llama.cpp 和可离线启动的 splash，排除草稿模型、外部服务、自定义引擎和需要下载的模型。更换模型文件位置或引擎后请重新确认共享。
 
-正在生成时，其他请求若需要卸载该模型，会收到 `409 model_busy`。请在生成结束后重试。只有本机用户可以确认强制卸载。关闭共享或更换密钥会拒绝后续请求，已开始的生成可继续完成。
+正在生成时，其他请求若需要卸载该模型，会先等它回答完，默认最多 10 秒，仍未结束就收到 `409 model_busy` 和 `Retry-After`。钉住的模型不会被其他请求换掉。只有本机用户可以确认强制卸载。关闭共享或更换密钥会拒绝后续请求，已开始的生成可继续完成。
 
 ### 其他 OpenAI 兼容客户端
 

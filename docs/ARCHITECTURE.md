@@ -42,6 +42,7 @@
 | `core.js` | `$`、`esc`、`gb` 和各种格式化、页内对话框 `ask`、`api`、`toast`、主题、窗口拖动、共享状态 `status` / `models` / `current` |
 | `events.js` | 事件流客户端：`connectEvents` 用 `fetch` 读 `/lmm/events`，断线后 1 秒起、最长 10 秒重连并带上 `Last-Event-ID`；`onEvent` 注册处理函数，`nextEvent` 等下一条符合条件的事件 |
 | `models.js` | 路由 `route`、侧栏内存、`refreshStatus` 和顶部警告、模型卡片、加载和卸载、搜索、重新检测 |
+| `residency.js` | 卡片上的倒计时和钉住按钮，「本机状态」里的闲置卸载和等待时间 |
 | `folders.js` | 「模型目录」 |
 | `drawer.js` | 模型抽屉：测试对话、调参表单和启动命令预览、测速和自动调参、日志 |
 | `monitor.js` | 抽屉里的实时监控：统计块和图表 |
@@ -52,7 +53,7 @@
 
 只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
 
-`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
 
 ## 客户端请求回放
 
@@ -104,7 +105,9 @@ Windows 上每个引擎有自己的作业对象（`job.rs`）。引擎以挂起�
 `stop` 等作业对象里没有进程了才返回，这时内存和端口已经放出来，可以加载下一个模型。引擎崩溃时，残留的子进程随作业对象一起结束。
 6. 就绪后，网关按请求里的 `model` 字段转发到对应端口（`Manager::instance_for`；`auto_load = true` 时会自动加载）
 
-网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
+网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。
+
+驻留规则在 `manager/residency.rs`：每个实例的 `Residency` 记着谁加载的、谁用过、请求要求留多久，`limit` 按[接口说明](API.md#驻留时间)里的顺序算出时限。`idle_sweeper` 每秒看一次有没有到期的，到期才拿加载锁，拿到后再核对一遍。钉住的模型存在 `settings.json`，`others_by_lru` 把它们排在最后，`check_pinned` 在停掉任何模型之前拦下。换模型遇到忙时，`checked_instance_for` 放开加载锁等待，空闲或超时后重新走一遍检查（包括共享授权）。请求字段的读取、不带内容的 Ollama 请求和 409 响应在 `server/residency.rs`，Ollama 嵌入接口在 `server/embed.rs`。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
 
 ## 参数的三种来源
 
@@ -198,6 +201,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 新的客户端接口 | `server.rs` 的 `gateway` 路由 |
 | 管理接口 | `server.rs` 的 `/lmm` 路由，同时更新 [API.md](API.md) |
 | 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
+| 自动卸载、钉住、换模型等待 | `manager/residency.rs`、`server/residency.rs`、`ui/js/residency.js` |
 | 内存估算 | `engine::kv_cache_bytes`、`engine::estimate_bytes`、引擎 TOML 的 `memory_limit` |
 | 识别别的推理程序 | `engines/inference-programs.toml`，规则表达不了的改 `other_programs.rs` |
 | 自动调参 | `tune.rs` |
@@ -226,7 +230,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 文件 | 内容 | 谁写 |
 | --- | --- | --- |
 | `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
-| `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
+| `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、驻留设置和钉住的模型（`residency`）、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
 | `compaction.json` | 按网关模型 ID 保存客户端压缩阈值，独立于引擎加载参数 | app，在连接页保存时 |
 | `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
 | `profiles.json` | 每个模型保存的参数和调参结果 | app，用户点“保存”时 |

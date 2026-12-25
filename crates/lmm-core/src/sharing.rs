@@ -95,6 +95,18 @@ tokio::task_local! {
     pub(crate) static VISIT: Visit;
 }
 
+/// Identifies the shared device behind the current request. Devices that use the
+/// common key are told apart by address.
+pub(crate) fn caller() -> Result<String> {
+    let address = VISIT.try_with(|visit| visit.lock().unwrap().address).ok();
+    PRINCIPAL
+        .try_with(|p| match p {
+            Principal::Device(id) => format!("device:{id}"),
+            Principal::Shared(_) => format!("address:{}", address.map(|a| a.to_string()).unwrap_or_default()),
+        })
+        .map_err(|_| crate::manager::ModelUnavailable.into())
+}
+
 // Only copy catalog identifiers and validated options, never arbitrary request fields.
 pub(crate) fn record_model(id: &str, effort: Option<&str>) {
     let _ = VISIT.try_with(|visit| {

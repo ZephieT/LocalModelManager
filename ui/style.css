@@ -87,6 +87,7 @@ textarea.glass-input { width: 100%; resize: vertical; }
 .model h3 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
 .model-specs, .model-activity, #est { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--muted); }
 .model-specs span, .model-activity span, #est span { white-space: nowrap; }
+.model-residency { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .model-actions { margin-top: auto; padding-top: 6px; }
 .model-actions .btn { padding: 6px 12px; }
 .model-actions .ghost { background: none; border-color: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; }

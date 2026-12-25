@@ -83,6 +83,12 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(("data: "+json.dumps({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":prompt,"completion_tokens":n}})+"\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n"); return
             return self.j(200, {"choices":[{"message":{"role":"assistant","content":"echo model=%s temp=%s"%(body["model"],body.get("temperature"))},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4}})
+        if self.path == "/v1/embeddings":
+            texts = body["input"] if isinstance(body["input"], list) else [body["input"]]
+            if "overflow" in texts:
+                return self.j(400, {"error":{"code":400,"message":"%s: input is too large" % model,"type":"invalid_request_error"}})
+            return self.j(200, {"object":"list","model":body["model"],"data":[{"object":"embedding","index":i,"embedding":[len(t), i, 0.5]} for i, t in enumerate(texts)],
+                "usage":{"prompt_tokens":2 * len(texts),"total_tokens":2 * len(texts)}})
         if self.path == "/v1/responses":
             # The Responses API stream, as Open WebUI uses it.
             n = int(body.get("max_output_tokens") or 12)
