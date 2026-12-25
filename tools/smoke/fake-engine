@@ -9,6 +9,8 @@ if "--host" in args:
     assert args[args.index("--host") + 1] == "127.0.0.1"
 port = int(args[args.index("--port")+1])
 model = args[0]
+# "--tps N": generation speed, so tuning has something to find. About 25 by default.
+delay = 1 / float(args[args.index("--tps")+1]) if "--tps" in args else 0.04
 print("fake engine args:", args, flush=True)
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -75,7 +77,7 @@ class H(BaseHTTPRequestHandler):
                     print("slot print_timing: id  0 | task 0 | prompt processing, n_tokens = %6d, progress = %.2f, t = %.2f s" % ((k + 1) * 1000, (k + 1) / steps, (k + 1) * pre / steps), flush=True)
                 try:
                     for i in range(n):
-                        self.wfile.write(("data: "+json.dumps({"choices":[{"delta":{"content":"tok%d "%i}}]})+"\n\n").encode()); self.wfile.flush(); time.sleep(0.04)
+                        self.wfile.write(("data: "+json.dumps({"choices":[{"delta":{"content":"tok%d "%i}}]})+"\n\n").encode()); self.wfile.flush(); time.sleep(delay)
                 except BrokenPipeError:
                     print("client stopped the stream", flush=True); return
                 prompt = sum(len(str(m.get("content",""))) for m in body.get("messages",[])) // 4 + 5

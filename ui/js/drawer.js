@@ -1,5 +1,5 @@
 "use strict";
-// The model drawer: test chat, parameters, speed test and tuning, logs.
+// The model drawer: test chat, parameters, logs. Speed tests and tuning are in tune.js.
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
 let detail = null;
@@ -432,85 +432,6 @@ async function saveProfile() {
     idle_unload_minutes: num(sf.idle.value),
   };
   detail.profile = await api(`/lmm/models/${encodeURIComponent(current)}/profile`, { method: "PUT", body: profile });
-}
-
-function renderTune() {
-  $("#d-body").innerHTML = `
-    <div class="row">
-      <button class="btn" id="bench">开始测速</button>
-      <span class="muted" id="bench-hint">测速需加载模型</span>
-    </div>
-    <h4>调参目标</h4>
-    <div class="row">
-      <select class="glass-input" id="goal" aria-label="调参目标"><option value="speed">最快生成速度</option><option value="context">最长上下文</option></select>
-      <label for="trials">最多尝试</label>
-      <input class="glass-input" type="number" id="trials" value="10" min="2" max="40" style="width:80px">
-      <button class="btn primary" id="tune" title="反复加载模型并测速，手动采用结果">开始调参</button>
-    </div>
-    <p class="muted" id="tune-hint">调参前请卸载模型</p>
-    <div id="job" style="margin-top:14px"></div>`;
-  tuneButtons();
-  $("#bench").addEventListener("click", () => runJob(`/lmm/models/${encodeURIComponent(current)}/bench`, {}));
-  $("#tune").addEventListener("click", () =>
-    runJob(`/lmm/models/${encodeURIComponent(current)}/autotune`, { goal: $("#goal").value, max_trials: parseInt($("#trials").value, 10) || 10 }));
-}
-
-// Speed tests need a loaded model and tuning an unloaded one. Called again when the
-// model's state changes, so the chosen goal, trial count and any job output stay.
-function tuneButtons() {
-  const bench = $("#bench"), tune = $("#tune");
-  if (!bench || !tune || !detail) return;
-  const loaded = detail.instance?.state === "ready";
-  bench.disabled = !loaded;
-  $("#bench-hint").hidden = loaded;
-  tune.disabled = !!detail.instance;
-  $("#tune-hint").hidden = !detail.instance;
-}
-
-async function runJob(path, body) {
-  const box = $("#job") || $("#d-body");
-  try {
-    const { job } = await api(path, { body });
-    for (;;) {
-      // Listen before reading, so an event that arrives during the read isn't missed.
-      // The timeout covers a closed event stream.
-      const next = nextEvent((e) => e.job_id === job, eventStream.connected ? 5000 : 1000);
-      const j = await api(`/lmm/jobs/${job}`);
-      box.innerHTML = jobHtml(j);
-      if (j.status !== "running") {
-        const apply = $("#apply");
-        if (apply) apply.addEventListener("click", async () => {
-          apply.disabled = true;
-          try {
-            const profile = { ...detail.profile, load: { ...detail.profile.load, ...j.result.best } };
-            detail.profile = await api(`/lmm/models/${encodeURIComponent(current)}/profile`, { method: "PUT", body: profile });
-            toast("已采用，下次加载时生效");
-          } catch (e) {
-            toast(e.message, 5000);
-            apply.disabled = false;
-          }
-        });
-        break;
-      }
-      await next;
-    }
-  } catch (e) { box.innerHTML = `<p style="color:var(--bad)">${esc(e.message)}</p>`; }
-}
-
-function jobHtml(j) {
-  const lines = (j.progress || []).map((l) => `<div>${esc(logText(l))}</div>`).join("");
-  let res = "";
-  if (j.status === "failed") res = `<p style="color:var(--bad)">${esc(logText(j.error))}</p>`;
-  if (j.status === "done" && j.result) {
-    const r = j.result;
-    if (r.decode_tps !== undefined) {
-      res = `<dl class="kv"><dt>生成速度</dt><dd>${r.decode_tps?.toFixed?.(1) ?? "–"} token/秒</dd><dt>首个 token</dt><dd>${r.ttft_ms?.toFixed?.(0) ?? "–"} 毫秒</dd>
-        <dt>预填充速度</dt><dd>${r.prefill_tps?.toFixed?.(0) ?? "–"} token/秒</dd><dt>草稿接受率</dt><dd>${r.draft_acceptance != null ? (r.draft_acceptance * 100).toFixed(0) + "%" : "–"}</dd></dl>`;
-    } else if (r.best) {
-      res = `<p>最佳参数：<code>${esc(JSON.stringify(r.best))}</code></p><button class="btn primary" id="apply">采用这组参数</button>`;
-    }
-  }
-  return `<div class="glass-inset logs" style="min-height:120px">${lines || "开始…"}</div>${res}`;
 }
 
 let logsRun = 0;

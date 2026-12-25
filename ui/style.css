@@ -406,3 +406,11 @@ a.btn { display: inline-block; text-decoration: none; }
 .folder-row:last-child { padding-bottom: 0; }
 .folder-row .btn { flex: none; }
 .folder-info { display: grid; gap: 4px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+/* Speed test and tuning results */
+.bad-text { color: var(--bad); }
+.tune-headline { font-weight: 600; margin: 4px 0; }
+.tune-table { margin-top: 10px; }
+.tune-table td:first-child, .tune-record td { white-space: normal; }
+.tune-table .tune-error { white-space: normal; }
+.tune-engine { max-width: 140px; overflow: hidden; text-overflow: ellipsis; }

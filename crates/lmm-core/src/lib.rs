@@ -7,6 +7,7 @@ pub mod detect;
 pub mod engine;
 pub mod events;
 mod ids;
+pub mod jobs;
 pub mod manager;
 pub mod monitor;
 mod open_webui;

@@ -17,7 +17,8 @@
  │ clients.rs  模型能力和本机客户端同步         │
  │ engine.rs   引擎描述文件、拼命令、导入参数   │
  │ process.rs  启动/健康检查/停止引擎进程       │
- │ tune.rs     测速和自动调参                   │
+ │ tune.rs     测速、自动调参和历史（tune/）    │
+ │ jobs.rs     测速和调参任务：进度、取消       │
  │ detect/     硬件、模型文件、已运行的服务     │
  └───────────────┬──────────────────────────────┘
                  │ 本地模型按实例启动子进程，外部模型转发到已配置的服务
@@ -40,7 +41,8 @@
 | `events.js` | 事件流客户端：`connectEvents` 用 `fetch` 读 `/lmm/events`，断线后 1 秒起、最长 10 秒重连并带上 `Last-Event-ID`；`onEvent` 注册处理函数，`nextEvent` 等下一条符合条件的事件 |
 | `models.js` | 路由 `route`、侧栏内存、`refreshStatus` 和顶部警告、模型卡片、加载和卸载、搜索、重新检测 |
 | `folders.js` | 「模型目录」 |
-| `drawer.js` | 模型抽屉：测试对话、调参表单和启动命令预览、测速和自动调参、日志 |
+| `drawer.js` | 模型抽屉：测试对话、调参表单和启动命令预览、日志 |
+| `tune.js` | 抽屉里的「自动调参」：测速、调参进度和取消、结果对比表、历史 |
 | `monitor.js` | 抽屉里的实时监控：统计块和图表 |
 | `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode、压缩阈值 |
 | `engines.js` | 「推理引擎」、外部服务和添加引擎向导 |
@@ -49,7 +51,7 @@
 
 只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
 
-`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
 
 ## 客户端请求回放
 
@@ -67,7 +69,7 @@
 
 ## 模型目录
 
-`detect/models.rs` 在一次遍历中生成目录报告和模型列表。按扫描顺序对文件去重，主模型和草稿分开计数。扫描结果再交给 `ids.rs` 的 `ModelIds::apply`：已固定的文件拿回自己的 ID，其他重名文件绕开它们改后缀，改名或挪动的文件换成新 ID 并把旧 ID 记为别名。`Manager::settle_ids` 同时固定新公开的 ID（共享、保存过设置、开着客户端同步），`commit_ids` 在目录真正替换后才保存。客户端传来的 ID 由 `Manager::resolve_id` 换成当前 ID，`checked_instance_for`、`serves_api`、`/v1/models/{id}` 和 `/api/show` 都先解析。界面新增的目录排在已有扫描来源之后。管理器缓存最近一次结果，打开“模型目录”时直接读取。
+`detect/models.rs` 在一次遍历中生成目录报告和模型列表。按扫描顺序对文件去重，主模型和草稿分开计数。扫描结果再交给 `ids.rs` 的 `ModelIds::apply`：已固定的文件拿回自己的 ID，其他重名文件绕开它们改后缀，改名或挪动的文件换成新 ID 并把旧 ID 记为别名。`Manager::settle_ids` 同时固定新公开的 ID（共享、保存过设置、有测速记录、开着客户端同步），`commit_ids` 在目录真正替换后才保存。客户端传来的 ID 由 `Manager::resolve_id` 换成当前 ID，`checked_instance_for`、`serves_api`、`/v1/models/{id}` 和 `/api/show` 都先解析。界面新增的目录排在已有扫描来源之后。管理器缓存最近一次结果，打开“模型目录”时直接读取。
 
 界面的目录增删和暂停设置分别保存在 `settings.json` 的 `folders.added` 和 `folders.paused` 中，保留原始 `config.toml`。变更与其他设置写入共用 `settings_lock`。先在阻塞线程扫描候选目录，再持有 `load_lock` 检查已加载模型的 ID 和路径。保存成功后才替换列表、重新关联外部服务，通知已开启同步的本机客户端。内置引擎单独设置程序路径只更新 `engine_paths`，不会生成覆盖内置引擎的用户描述文件。
 
@@ -143,6 +145,17 @@ Windows 加载预览由 `detect/gpu.rs` 单独通过 DXGI 读取本地显存预�
 引擎进程在生成阶段连续两个采样间隔各读盘至少 512 MiB/s。这条提示在请求结束或读盘恢复后消失。
 读盘量来自引擎进程的累计计数，无法逐页归因。采样失败不会把模型驻留量当成零。
 
+## 测速和自动调参
+
+`tune.rs` 是调参流程，`tune/bench.rs` 是一次测量（预热、多次请求、中位数、峰值内存），`tune/history.rs` 是历史，`tune/api.rs` 是接口。任务由 `jobs.rs` 的 `start_measuring` 启动：同一时间只有一个，带取消标志，任务崩溃时也会标为失败，不会一直占着位置。
+
+- 贪心地一次只改一个参数，好过当前最好的一组才留下。判断好坏在 `Goal::better`：至少 2%，并且超过两组各自的波动（各次与中位数距离的中位数）
+- 每组先按同样的内存预算算出启动命令，和已测过的相同就跳过。所以填了引擎默认值、或引擎不支持那个参数时不会白测一次
+- 取消时先停测量，再按正常流程停引擎，已测完的组照样写进结果和历史。取消在拿到加载锁之前也有效；启动引擎和登记之间没有等待点，不会漏停
+- 进度放在 `Job.detail`，每进一步发一条 `job_progress`；界面收到事件后重新读任务
+- 峰值内存在单独的任务里采样，读进程列表不会耽误计时。算法用 `monitor::sample_process`，和监控一致
+- 历史按稳定的模型 ID 存。有记录的模型 ID 会被固定（`settle_ids`），改名后通过别名找到旧记录。读写都只经过 `history::append` 和 `history::list`，以后要并入统一的请求记录存储，只改这两个函数
+
 ## 内存估算
 
 `engine::build_launch` 对主模型、实际选用的草稿与视觉投影、KV 缓存求和，预留 8% 运行开销。
@@ -187,7 +200,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 管理接口 | `server.rs` 的 `/lmm` 路由，同时更新 [API.md](API.md) |
 | 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
 | 内存估算 | `engine::kv_cache_bytes`、`engine::estimate_bytes`、引擎 TOML 的 `memory_limit` |
-| 自动调参 | `tune.rs` |
+| 测速和自动调参 | `tune.rs`、`tune/`、`jobs.rs`、`ui/js/tune.js` |
 | 界面 | `ui/index.html`、`ui/js/*.js`、`ui/style.css`；回归测试在 `tools/ui-test/` |
 | 窗口、托盘、毛玻璃、权限 | `app/src-tauri/src/lib.rs`、`tauri.conf.json`、`capabilities/main.json` |
 | 图标 | `app/src-tauri/icons/make_icon.py` 生成全部尺寸；`ui/logo.png` 是侧栏用的小图 |
@@ -219,6 +232,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |
 | `sharing.key` | 共享端的独立 256 位密钥。Unix 文件权限为 0600，Windows 使用当前用户的 DPAPI 保护 | 首次启用或重新生成 |
 | `model-ids.json` | 已公开的模型 ID 固定在哪个文件上，以及改名、挪动后的旧 ID 别名（`ids.rs`）。旧版本不读它 | 管理器自己，扫描后 |
+| `tune-history.json` | 每个模型最近 30 次测速和调参的结果。损坏时改名留存并重新开始，不影响其他功能。旧版本不读它 | 管理器自己，测完后 |
 | `running.json` | 当前运行的引擎，用来在意外退出后清理（见上文） | 管理器自己，正常退出时删除 |
 | `logs/app.log` | app 的日志 | app |
 

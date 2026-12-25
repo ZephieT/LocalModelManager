@@ -667,6 +667,24 @@ pub async fn sampler(mgr: Arc<crate::Manager>) {
     }
 }
 
+/// One sample of an engine outside the model list (a tuning trial), counted the same
+/// way as the monitor's. Blocks while it reads the process list.
+pub(crate) fn sample_process(sys: &mut sysinfo::System, pid: u32, mapped_files: &[std::path::PathBuf]) -> ResourceSample {
+    let kind = sysinfo::ProcessRefreshKind::nothing().with_memory();
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
+    #[cfg(windows)]
+    let gpu = vram::by_pid();
+    #[cfg(not(windows))]
+    let gpu = HashMap::new();
+    let mut usage = tree_usage(sys, pid, now_ms(), &gpu);
+    let in_memory = mapped_files.iter().map(|f| file_bytes_in_memory(f)).sum::<Option<u64>>().unwrap_or(0);
+    if in_memory > usage.mapped_bytes {
+        usage.memory_bytes += in_memory - usage.mapped_bytes;
+        usage.mapped_bytes = in_memory;
+    }
+    usage
+}
+
 /// Use the same process tree for RAM, dedicated GPU memory and CPU.
 fn tree_usage(sys: &sysinfo::System, root: u32, t: u64, gpu: &HashMap<u32, u64>) -> ResourceSample {
     let procs = sys.processes();

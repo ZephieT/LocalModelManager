@@ -204,9 +204,12 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/models/{id}/import` | `{"command": "启动命令或整个启动脚本"}`、`{"path": "~/bin/start-model"}`（读这台电脑上的脚本，能解析 `$0` 和引入的配置文件）或 `{"scan": true}`（在正在运行的进程里找用这个模型的）；返回读出的 `engine`、`values`、`draft_model`、`extra_args`，`read`（读出的项数，和界面提示里的数一致）、`matched`（认出的参数个数，也算上值读不出的，用来判断是哪个引擎），以及 `unresolved`（用了读不出的变量的参数）。参数本身不保存；按 `path` 读成功时会记住这个脚本（`remembered: true`），以后加载时没保存的参数从它读 |
 | DELETE | `/lmm/models/{id}/script` | `{}`；不再从记住的启动脚本读参数 |
 | GET | `/lmm/models/{id}/monitor?logs_since=N&recent=N` | 实时监控：`active`、`live`（进行中的请求：`phase` 是 `prompt` 读提示或 `generating` 生成中，`elapsed_ms`、`tokens`、`ttft_ms`、`gen_tps`（首字以来的平均）、`current_tps`（最近 5 秒，停住时为 0）、`prompt_estimate`，最早一个请求还带 llama.cpp 日志里的 `prompt_done`/`prompt_total`）、`paged_out`（`in_memory_bytes`、`peak_bytes`，模型文件被挤出内存时才有）、`slots`、`queued`、`totals`、`last`、`recent`（最近的请求，含首字时间、生成和读提示速度、出错和中途停止）、`process`（最近一次采样）、`resources`（每 2 秒一个点，保留最近 150 个点，字段见下文）、`context`（`size`、`source`、`set`、`engine_reported`、`model_max`、`last_tokens`）、`logs`（`lines`，`next` 传回 `logs_since` 只拿新行） |
-| POST | `/lmm/models/{id}/bench` | 对已加载的模型测速，返回任务 id |
-| POST | `/lmm/models/{id}/autotune` | `{"goal": "speed" 或 "context", "max_trials": 10}`，模型要先卸载，返回任务 id |
-| GET | `/lmm/jobs/{id}` | 任务进度和结果 |
+| POST | `/lmm/models/{id}/bench` | 对已加载的模型测速，返回任务 id。可传 `{"repeats": 3}`，见[测速和自动调参](#测速和自动调参) |
+| POST | `/lmm/models/{id}/autotune` | `{"goal": "speed", "max_trials": 10, "repeats": 3}`，模型要先卸载，返回任务 id。见[测速和自动调参](#测速和自动调参) |
+| GET | `/lmm/models/{id}/tune-history` | `records`：这个模型（含它以前的 ID）的测速和调参记录，新的在前，每个模型最多保留 30 条 |
+| GET | `/lmm/jobs` | `jobs`：本次运行的全部任务，新的在前，每项含 `id`、`kind`、`model_id`、`status`、`started_at` |
+| GET | `/lmm/jobs/{id}` | 任务进度和结果。`status` 是 `running`、`done`、`failed` 或 `cancelled` |
+| POST | `/lmm/jobs/{id}/cancel` | `{}`；取消测速或调参。引擎停止后任务变成 `cancelled`。已经结束返回 409 `job_not_running`，引擎测试不能取消，返回 409 `job_not_cancellable` |
 | GET | `/lmm/strays` | 没人管的引擎进程（父进程已经不在了）：`pid`、`engine_id`、`engine_name`、`memory_bytes`、`command_line`、`model_file` |
 | POST | `/lmm/strays/{pid}/stop` | `{}`；先重新确认它还是没人管的引擎，再停止（Ctrl+C，3 秒后 SIGTERM，10 秒后强制结束）。不是的话返回 409 |
 | GET | `/lmm/engines` | `status` 和 `installed` 保留已配置引擎的状态和完整描述。与 `/lmm/status` 一样，`discovered` 单独列出启动或重新检测时发现的其他程序，每项包含 `id`、`name`、`path`、向导预设 `preset`、建议地址 `base_url`（本机预设为 null）。`cli_only` 表示仅找到配套命令行工具。`service_status` 是默认地址的自动探测结果，取值为 `unchecked`、`unreachable`、`auth_required`、`invalid_response` 或 `online`，本机预设为 null。有效的空列表也算在线。服务类型不再按端口推断 |
@@ -254,6 +257,35 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 `draft_model` 可以是 `auto`（用检测到的同系列草稿模型）、`none`、草稿模型的 id，或一个路径或 Hugging Face 引用。
 其余键对应引擎描述文件里 `[[params]]` 的 `key`。
 
+### 测速和自动调参
+
+同一时间只运行一个测速或调参任务，再开一个返回 409 `tune_busy`，`error.details` 给出正在运行的 `job`、`kind`、`model_id`。请求体可以省略，所有字段都有默认值。
+
+| 字段 | 说明 |
+| --- | --- |
+| `goal` | 调参目标：`speed` 生成速度（默认）、`ttft` 首个 token 的等待时间、`balanced` 两者各占一半（相对变化的几何平均）、`context` 能加载的最长上下文 |
+| `max_trials` | 最多尝试几组参数，1 到 40，默认 10 |
+| `repeats` | 每组最多测几次，1 到 5，默认 3。前两次的生成速度相差不超过 3%、首个 token 不超过 5% 时不测第三次。`context` 只测一次 |
+| `base` | 起始参数，默认是下次加载会用的参数 |
+
+每组先发一个不计入结果的短请求预热，再用固定的提示词测速，取各次的中位数。提示词开头每次不同，避免命中引擎的提示缓存。一组参数要比目前最好的一组好 2% 以上，并且超过测量本身的波动，才会被选中。启动命令和已测过的完全相同的组合会跳过。调参只给建议，不改保存的参数；要采用时由客户端把 `best` 写进 `PUT /lmm/models/{id}/profile` 的 `load`。
+
+运行时 `GET /lmm/jobs/{id}` 的 `detail` 是当前状态：`phase`（`loading`、`warmup`、`measuring`、`stopping`）、`trial`（第几组，测速为 0）、`planned`（最多几组）、`run`（第几次）、`repeats`、`changed`（这一组改了什么）、`trials`（已测完的各组）、`best_index`。
+
+调参的 `result` 和历史记录是同一个结构：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id`、`kind`、`model_id`、`at`、`status`、`app_version` | 记录 ID、`bench` 或 `autotune`、测量时的模型 ID、结束时间（秒）、`done` 或 `cancelled`、管理器版本 |
+| `engine` | `id`、`name`、`version`（引擎没报告版本时为 null） |
+| `goal`、`base`、`best`、`best_index`、`gain` | 目标、起始参数、最好的一组参数、它在 `trials` 里的位置、按目标算比起始参数好多少（1.12 是好 12%） |
+| `complete` | 还有没试的值时为 false（到了 `max_trials` 或被取消） |
+| `base_context` | 目标是 `context` 时，起始参数的上下文长度 |
+| `trials` | 每组的 `changed`、`values`、`draft_model`、`context`、`ok`、`error`、`est_memory_bytes`、`load_secs`、`gain` 和 `bench`。第一组是起始参数（`context` 除外） |
+| `params`、`bench` | 只有测速记录有：模型当时的加载参数和测量结果 |
+
+一次测量（`bench`，也是测速任务的 `result`）含中位数 `decode_tps`、`ttft_ms`、`total_ms`、`prefill_tps`、`prompt_tokens`、`completion_tokens`、`draft_acceptance`，各次的原始值 `runs`，波动 `decode_noise`、`ttft_noise`（占中位数的比例），以及引擎进程树的峰值内存 `peak_memory_bytes`（和监控的算法一致，每秒采样一次；Windows 另有 `peak_vram_bytes`）。取消测速时没有结果，也不留记录。
+
 ### 事件流
 
 `GET /lmm/events` 返回 `text/event-stream`（SSE），仅限本机，家庭共享入口不提供。管理器替用户做了什么、为什么，都从这里推送。每条消息的 `id:` 和 `data:` 里的 `id` 相同，`data:` 是一个 JSON 对象：
@@ -282,7 +314,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 | `profile_changed` | 保存了某个模型的设置 | |
 | `settings_changed` | `PUT /lmm/settings` 之后 | `data.auto_load`、`data.max_loaded_models` |
 | `strays_changed` | 没人管的引擎进程有增减 | `data.count` |
-| `job_started`、`job_progress`、`job_finished` | 测速、自动调参、引擎测试 | `bench`、`autotune`、`engine_test`；`job_progress` 的 `message` 是进度行；`job_finished` 的 `data.status` 是 `done` 或 `failed`，结果仍从 `GET /lmm/jobs/{id}` 读取 |
+| `job_started`、`job_progress`、`job_finished` | 测速、自动调参、引擎测试 | `bench`、`autotune`、`engine_test`；`job_progress` 的 `message` 是进度行，测速和调参进入下一步时带 `data.phase`、`trial`、`planned`、`run`、`repeats`；`job_finished` 的 `data.status` 是 `done`、`failed` 或 `cancelled`，结果仍从 `GET /lmm/jobs/{id}` 读取 |
 
 管理器在内存里保留最近 512 条。断线重连时用 `Last-Event-ID` 请求头（浏览器的 `EventSource` 会自动带上）或 `?last_id=` 参数传回最后收到的 id，先收到 `connected`，再收到漏掉的事件，之后是新事件。漏掉的超过 512 条或管理器重启过时，收到一条 `resync`。新连接不补发旧事件。连接空闲时每 15 秒发一行注释保持连接。程序退出时管理器会先关闭所有事件流。
 
