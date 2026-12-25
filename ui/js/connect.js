@@ -31,7 +31,8 @@ function accessError(status) {
     400: "请检查请求参数和推理档位。",
     401: "请核对访问密钥。",
     404: "请核对模型 ID 和共享范围。",
-    409: "另一个请求正在使用模型，请稍后重试。",
+    403: "模型正被别人使用、已钉住，或者在别的程序里运行，不能由这个请求卸载。",
+    409: "当前模型正在回答别的请求，或者已钉住，暂时不能换模型。",
     503: "请检查内存和引擎日志。",
   })[status] || "请求失败，请查看引擎日志。";
 }
@@ -130,6 +131,23 @@ async function refreshSharing() {
   } finally { panel.busy = false; }
 }
 
+// Windows drops connections from other devices until its firewall allows this program, and
+// tells nobody. `firewall` is null on other systems and "allowed" once devices get through.
+function firewallNote({ enabled, firewall }) {
+  if (!firewall || firewall === "allowed") return "";
+  if (!enabled) {
+    return `<p class="small" id="firewall-note">第一次开启时，Windows 会询问是否允许本程序访问网络。请选“专用网络”并点“允许”，否则其他设备连不上。</p>`;
+  }
+  return `<div class="small" id="firewall-note">
+    <p class="${firewall === "not_allowed" ? "warn-line" : "muted"}">${firewall === "not_allowed"
+      ? "Windows 防火墙还没有允许本程序，其他设备可能连不上。" : "如果其他设备连不上，请检查 Windows 防火墙。"}</p>
+    <ol>
+      <li>如果 Windows 正在询问是否允许访问网络，请选“专用网络”并点“允许”。</li>
+      <li>没有看到询问，或之前点了“取消”：打开「Windows 安全中心 → 防火墙和网络保护 → 允许应用通过防火墙」，勾选本程序和“专用”。</li>
+      <li>在「设置 → 网络和 Internet」里打开当前网络的属性，确认网络类型是“专用网络”。</li>
+    </ol></div>`;
+}
+
 function renderSharing(panel, state, choosing = false) {
   panel.snapshot = JSON.stringify(state);
   panel.editing = choosing;
@@ -165,6 +183,7 @@ function renderSharing(panel, state, choosing = false) {
     ${!enabled && state.errors.includes("key") ? '<button class="btn small" id="rotate-key">重新生成密钥</button>' : ""}
     ${!showOptions ? "" : `
       <p class="small muted">仅在可信家庭网络使用。HTTP 不加密，请勿将端口开放到互联网。</p>
+      ${firewallNote(state)}
       ${addresses.length > 1 ? `<label>查看地址 <select id="lan-address" class="glass-input">${addresses.map(a => `<option ${a === address ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></label>` : ""}
       ${enabled ? `<dl class="kv">
         ${active ? rows.map(([name, suffix]) => `<dt>${name}</dt><dd class="row">

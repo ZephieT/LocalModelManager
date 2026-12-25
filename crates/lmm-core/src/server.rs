@@ -21,9 +21,12 @@ use crate::clients::{self, Action, Client, ClientModel};
 use crate::config::{LoadParams, ModelProfile};
 use crate::engine;
 use crate::events::{Draft, Replay};
-use crate::manager::{InstanceState, LoadOptions, Manager, ModelBusy, ModelUnavailable, NotEnoughMemory, RequestLease};
+use crate::manager::{InstanceState, LoadOptions, Manager, ModelBusy, ModelPinned, ModelUnavailable, NotEnoughMemory, RequestLease};
 use crate::tune;
 use crate::{config, monitor, sharing};
+
+mod embed;
+mod residency;
 
 type Shared = Arc<Manager>;
 
@@ -60,6 +63,14 @@ fn gateway(remote: bool) -> Router<Shared> {
         .route(
             "/api/generate",
             post(move |s: State<Shared>, b: Bytes| async move { ollama_error(ollama_chat(s, remote, b, true).await).await }),
+        )
+        .route(
+            "/api/embed",
+            post(move |s: State<Shared>, b: Bytes| async move { ollama_error(embed::ollama_embed(s, remote, b, false).await).await }),
+        )
+        .route(
+            "/api/embeddings",
+            post(move |s: State<Shared>, b: Bytes| async move { ollama_error(embed::ollama_embed(s, remote, b, true).await).await }),
         )
         .layer(DefaultBodyLimit::max(GATEWAY_BODY_LIMIT))
 }
@@ -124,15 +135,13 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/models/{id}/load", post(model_load))
         .route("/lmm/models/{id}/test", post(test_chat))
         .route("/lmm/models/{id}/unload", post(model_unload))
+        .route("/lmm/models/{id}/pin", put(residency::pin_put))
         .route("/lmm/models/{id}/logs", get(model_logs))
         .route("/lmm/models/{id}/monitor", get(model_monitor))
         .route("/lmm/models/{id}/profile", get(profile_get).put(profile_put))
         .route("/lmm/models/{id}/preview", post(model_preview))
         .route("/lmm/models/{id}/import", post(model_import))
         .route("/lmm/models/{id}/script", axum::routing::delete(model_forget_script))
-        .route("/lmm/models/{id}/bench", post(model_bench))
-        .route("/lmm/models/{id}/autotune", post(model_autotune))
-        .route("/lmm/jobs/{id}", get(job_get))
         .route("/lmm/strays", get(strays_list))
         .route("/lmm/strays/{pid}/stop", post(stray_stop));
 
@@ -151,7 +160,13 @@ pub fn router(mgr: Shared) -> Router {
             }),
         );
 
-    gateway(false).merge(manage).merge(ui).layer(middleware::from_fn_with_state(mgr.clone(), guard)).with_state(mgr)
+    gateway(false)
+        .merge(manage)
+        .merge(tune::api::routes())
+        .merge(crate::requests::routes())
+        .merge(ui)
+        .layer(middleware::from_fn_with_state(mgr.clone(), guard))
+        .with_state(mgr)
 }
 
 /// The page's scripts, in the order `ui/index.html` loads them.
@@ -159,9 +174,12 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("core.js", include_str!("../../../ui/js/core.js")),
     ("events.js", include_str!("../../../ui/js/events.js")),
     ("models.js", include_str!("../../../ui/js/models.js")),
+    ("residency.js", include_str!("../../../ui/js/residency.js")),
     ("folders.js", include_str!("../../../ui/js/folders.js")),
     ("drawer.js", include_str!("../../../ui/js/drawer.js")),
+    ("tune.js", include_str!("../../../ui/js/tune.js")),
     ("monitor.js", include_str!("../../../ui/js/monitor.js")),
+    ("usage.js", include_str!("../../../ui/js/usage.js")),
     ("connect.js", include_str!("../../../ui/js/connect.js")),
     ("engines.js", include_str!("../../../ui/js/engines.js")),
     ("system.js", include_str!("../../../ui/js/system.js")),
@@ -183,7 +201,7 @@ fn static_file(ct: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
-fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     let msg = msg.into();
     (status, Json(json!({"error": {"message": msg, "type": "lmm_error"}}))).into_response()
 }
@@ -478,8 +496,10 @@ fn request_error(e: anyhow::Error, remote: bool) -> Response {
         return err(StatusCode::BAD_REQUEST, InvalidReasoning.to_string());
     }
     if e.is::<ModelBusy>() {
-        return (StatusCode::CONFLICT, Json(json!({"error":{"type":"model_busy","message":"model is serving another request"}})))
-            .into_response();
+        return residency::busy();
+    }
+    if let Some(pinned) = e.downcast_ref::<ModelPinned>() {
+        return residency::pinned(pinned, remote);
     }
     if e.is::<ModelUnavailable>() {
         return err(StatusCode::NOT_FOUND, "model not available");
@@ -794,6 +814,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     let Some(model) = v["model"].as_str().map(str::to_string) else {
         return err(StatusCode::BAD_REQUEST, "request has no model");
     };
+    let arrived = monitor::now_ms();
     let chat = suffix == "/chat/completions";
     if suffix.starts_with("/messages") {
         // Claude Code asks the server to edit old thinking blocks out of the context.
@@ -802,6 +823,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
             fields.remove("context_management");
         }
     }
+    let keep = residency::KeepFields::take(&mut v);
     if remote && !inference_fields(&v, chat) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
     }
@@ -826,8 +848,13 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     };
     let inst = match lease {
         Ok(i) => i,
-        Err(e) => return request_error(e, remote),
+        Err(e) => {
+            let api = if anthropic { "anthropic" } else { "openai" };
+            let stream = v["stream"].as_bool().unwrap_or(false);
+            return crate::requests::refused(&mgr, &model, api, &format!("/v1{suffix}"), stream, arrived, request_error(e, remote)).await;
+        }
     };
+    keep.apply(&mgr, &inst, remote, &mut v);
     if anthropic && !inst.api.iter().any(|a| a == "anthropic") {
         return err(StatusCode::BAD_REQUEST, format!("{} runs on {}, which has no Anthropic Messages API", inst.model_id, inst.engine_id));
     }
@@ -1039,7 +1066,11 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
 // ---------------------------------------------------------------- Ollama style
 
 fn rfc3339_now() -> String {
-    let secs = crate::manager::now() as i64;
+    rfc3339(crate::manager::now())
+}
+
+fn rfc3339(secs: u64) -> String {
+    let secs = secs as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     // Civil-from-days (Howard Hinnant).
@@ -1088,7 +1119,8 @@ async fn ollama_tags(State(mgr): State<Shared>, remote: bool) -> Response {
 async fn ollama_ps(State(mgr): State<Shared>, remote: bool) -> Response {
     let visible = if remote { Some(sharing::visible(&mgr).await) } else { None };
     let mut models = Vec::new();
-    for i in mgr.instances.read().await.values() {
+    let instances: Vec<_> = mgr.instances.read().await.values().cloned().collect();
+    for i in instances {
         if visible.as_ref().is_some_and(|list| !list.iter().any(|(id, _, _)| *id == i.model_id)) {
             continue;
         }
@@ -1097,6 +1129,7 @@ async fn ollama_ps(State(mgr): State<Shared>, remote: bool) -> Response {
             if !remote {
                 model["size"] = json!(i.est_memory_bytes);
                 model["size_vram"] = json!(i.est_memory_bytes);
+                model["expires_at"] = json!(residency::expires_at(&mgr, &i).await);
             }
             models.push(model);
         }
@@ -1110,12 +1143,17 @@ async fn ollama_error(resp: Response) -> Response {
     if status.is_success() {
         return resp;
     }
+    let retry: Vec<_> = ["retry-after", "x-should-retry"].into_iter().filter_map(|h| Some((h, resp.headers().get(h)?.clone()))).collect();
     let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap_or_default();
     let message = serde_json::from_slice::<Value>(&body)
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
         .unwrap_or_else(|| status.canonical_reason().unwrap_or("request failed").to_lowercase());
-    (status, Json(json!({ "error": message }))).into_response()
+    let mut resp = (status, Json(json!({ "error": message }))).into_response();
+    for (name, value) in retry {
+        resp.headers_mut().insert(name, value);
+    }
+    resp
 }
 
 async fn ollama_show(State(mgr): State<Shared>, remote: bool, body: Bytes) -> Response {
@@ -1275,8 +1313,12 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
     };
     let model = v["model"].as_str().unwrap_or_default().to_string();
     let think = v.as_object_mut().and_then(|o| o.remove("think"));
+    let keep = residency::KeepFields::take(&mut v);
     if remote && !inference_fields(&v, false) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
+    }
+    if residency::without_prompt(&v, generate) {
+        return residency::load_or_unload(&mgr, remote, &model, keep, generate).await;
     }
     let mut oa = ollama_to_openai(&v, generate);
     match think {
@@ -1285,22 +1327,25 @@ async fn ollama_chat(State(mgr): State<Shared>, remote: bool, body: Bytes, gener
         Some(Value::String(level)) => oa["reasoning_effort"] = Value::String(level),
         Some(_) => return err(StatusCode::BAD_REQUEST, "invalid think option"),
     }
+    let arrived = monitor::now_ms();
+    let path = if generate { "/api/generate" } else { "/api/chat" };
+    let stream = oa["stream"].as_bool().unwrap_or(true);
     let inst = match chat_instance(&mgr, &model, remote, &mut oa, true).await {
         Ok(i) => i,
-        Err(e) => return request_error(e, remote),
+        Err(e) => return crate::requests::refused(&mgr, &model, "ollama", path, stream, arrived, request_error(e, remote)).await,
     };
+    keep.apply(&mgr, &inst, remote, &mut Value::Null);
     if let Some(obj) = oa.as_object_mut() {
         mgr.profile(&inst.model_id).await.sampling.apply(obj);
     }
     oa["model"] = Value::String(inst.upstream_model.read().await.clone());
-    let stream = oa["stream"].as_bool().unwrap_or(true);
     let mut req = mgr.http.post(format!("{}/chat/completions", inst.base_url)).json(&oa);
     let idle = mgr.stream_idle_timeout().await;
     if let Some(k) = &inst.api_key {
         req = req.bearer_auth(k);
     }
     let started = Instant::now();
-    let mut t = inst.monitor.begin("ollama", if generate { "/api/generate" } else { "/api/chat" }, stream);
+    let mut t = inst.monitor.begin("ollama", path, stream);
     t.estimate_prompt(&oa);
     t.set_log_mark(inst.logs.total());
     let up = match send_within(req).await {
@@ -1577,9 +1622,10 @@ async fn system_memory(State(mgr): State<Shared>) -> impl IntoResponse {
 async fn sharing_get(State(mgr): State<Shared>) -> Response {
     let choices = sharing::candidates(&mgr).await;
     let port = mgr.config.read().await.gateway_port;
+    let firewall = crate::firewall::state(port).await;
     let mut state = mgr.sharing.lock().await;
     state.ready(&mgr.config_dir);
-    Json(state.status(&choices, port)).into_response()
+    Json(state.status(&choices, port, firewall)).into_response()
 }
 
 async fn sharing_put(State(mgr): State<Shared>, Json(update): Json<sharing::Update>) -> Response {
@@ -1591,7 +1637,7 @@ async fn sharing_put(State(mgr): State<Shared>, Json(update): Json<sharing::Upda
         return err(StatusCode::CONFLICT, "cannot update sharing; check selected models, key and configuration");
     }
     state.refresh(&mgr).await;
-    Json(state.status(&choices, port)).into_response()
+    Json(state.status(&choices, port, crate::firewall::state(port).await)).into_response()
 }
 
 async fn device_edit(State(mgr): State<Shared>, id: Option<String>, edit: Option<sharing::DeviceEdit>) -> Response {
@@ -1774,9 +1820,12 @@ async fn status(State(mgr): State<Shared>) -> Response {
             "measured_mapped_bytes": measured.2,
             "available_bytes": crate::detect::hardware::available_memory(),
             "total_bytes": mgr.hardware.total_memory_bytes,
+            "other_programs": mgr.other_programs().await,
+            "other_programs_counted": cfg.count_other_programs,
         },
         "max_loaded_models": cfg.max_loaded_models,
         "auto_load": cfg.auto_load,
+        "residency": cfg.residency,
         "warnings": mgr.system_warnings().await,
         "engines": *mgr.engine_status.read().await,
         "discovered": *mgr.discovered.read().await,
@@ -2288,6 +2337,10 @@ async fn model_rows(mgr: &Shared) -> Vec<Value> {
         let mut row = serde_json::to_value(e).unwrap_or(Value::Null);
         row["instance"] = serde_json::to_value(inst).unwrap_or(Value::Null);
         row["aliases"] = json!(mgr.aliases_of(&e.id));
+        row["pinned"] = json!(mgr.is_pinned(&e.id).await);
+        if let Some(i) = instances.get(&e.id) {
+            row["residency"] = json!(mgr.residency_view(i).await);
+        }
         rows.push(row);
     }
     for (id, i) in &instances {
@@ -2361,7 +2414,7 @@ async fn model_load(State(mgr): State<Shared>, Path(id): Path<String>, body: Opt
             v["unloaded"] = json!(o.unloaded);
             Json(v).into_response()
         }
-        Err(e) if e.is::<ModelBusy>() => request_error(e, false),
+        Err(e) if e.is::<ModelBusy>() || e.is::<ModelPinned>() => request_error(e, false),
         Err(e) => match e.downcast_ref::<NotEnoughMemory>() {
             Some(n) => {
                 (StatusCode::CONFLICT, Json(json!({"error": {"message": n.to_string(), "type": "not_enough_memory", "details": n}})))
@@ -2376,6 +2429,7 @@ async fn model_load(State(mgr): State<Shared>, Path(id): Path<String>, body: Opt
 struct SettingsBody {
     max_loaded_models: Option<usize>,
     auto_load: Option<bool>,
+    residency: Option<residency::Patch>,
     ui: Option<UiPatch>,
 }
 
@@ -2399,6 +2453,11 @@ async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) ->
     if b.auto_load.is_some() {
         s.auto_load = b.auto_load;
     }
+    if let Some(patch) = &b.residency {
+        if let Err(message) = patch.apply(&mut s) {
+            return err(StatusCode::BAD_REQUEST, message);
+        }
+    }
     if let Some(ui) = b.ui {
         if let Some(theme) = ui.theme {
             if !matches!(theme.as_str(), "system" | "light" | "dark") {
@@ -2414,9 +2473,12 @@ async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) ->
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     s.apply(&mut *mgr.config.write().await);
+    if b.residency.is_some() {
+        mgr.restart_idle(None).await;
+    }
     mgr.clients_changed.notify_one();
     let cfg = mgr.config.read().await;
-    let data = json!({"auto_load": cfg.auto_load, "max_loaded_models": cfg.max_loaded_models});
+    let data = json!({"auto_load": cfg.auto_load, "max_loaded_models": cfg.max_loaded_models, "residency": cfg.residency});
     drop(cfg);
     mgr.events.emit(Draft::new("settings_changed", "app settings changed").data(data));
     status(State(mgr.clone())).await
@@ -2531,7 +2593,9 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
     let Some(i) = mgr.instances.read().await.get(&id).cloned() else {
         return err(StatusCode::NOT_FOUND, format!("{id} is not loaded"));
     };
-    let v = i.monitor.view(q.recent.unwrap_or(30).min(60));
+    let v = i.monitor.view();
+    // Includes requests from before this load.
+    let recent = crate::requests::recent(&mgr, &id, q.recent.unwrap_or(30).min(60)).await;
     let model_ctx = mgr.entry(&id).await.and_then(|e| e.gguf.and_then(|g| g.context_length));
     let engine_ctx = engine_context(&mgr, &i).await;
     let context_size = engine_ctx.or(i.context).or(model_ctx);
@@ -2574,7 +2638,7 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
         "queued": i.slots.map(|s| v.active.saturating_sub(s)),
         "totals": v.totals,
         "last": v.last,
-        "recent": v.recent,
+        "recent": recent,
         "process": process.map(|p| json!({
             "pid": i.proc_.as_ref().and_then(|p| p.pid),
             "memory_bytes": p.memory_bytes,
@@ -2855,53 +2919,30 @@ async fn gpu_preview(mgr: &Manager, id: &str, spec: &engine::LaunchSpec) -> Opti
         return None;
     }
     let gpu = tokio::task::spawn_blocking(crate::detect::gpu::adapter).await.ok()??;
-    gpu.estimate(entry.size_bytes, spec.uncapped_bytes, layers, count)
+    // Cached prompts stay in system memory.
+    let cache = spec.prompt_cache.as_ref().map_or(0, |c| c.bytes);
+    gpu.estimate(entry.size_bytes, spec.uncapped_bytes.saturating_sub(cache), layers, count)
 }
 
 /// Shows the command line and memory estimate for given parameters without starting anything.
 async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: Option<Json<LoadBody>>) -> Response {
     let overrides = body.and_then(|j| j.0.params);
     let params = mgr.effective_params(&id, overrides).await;
-    let budget = mgr.admission_budget().await;
+    let admission = mgr.admission().await;
+    let budget = admission.budget;
     match mgr.plan_for_limit(&id, &params, 0, budget).await {
         Ok((spec, est, _)) => Json(json!({
             "engine": spec.engine_id, "command_line": spec.command_line(),
             "est_memory_bytes": est, "required_bytes": spec.required_bytes(), "budget_bytes": budget,
-            "pressure_limited": budget < mgr.memory_budget().await,
+            "pressure_limited": admission.pressure_limited,
+            "other_programs": admission.others, "other_programs_bytes": admission.other_bytes,
             "in_use_bytes": mgr.memory_in_use().await,
-            "kv_bytes": spec.kv_bytes, "projector_bytes": spec.projector_bytes,
+            "kv_bytes": spec.kv_bytes, "prompt_cache": spec.prompt_cache, "projector_bytes": spec.projector_bytes,
             "memory_warning": mgr.launch_warning(&spec, est, mgr.eviction_reclaim(&id).await),
             "gpu": gpu_preview(&mgr, &id, &spec).await,
         }))
         .into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
-    }
-}
-
-async fn model_bench(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
-    let job = mgr.new_job("bench", &id).await;
-    let (m, j) = (mgr.clone(), job.clone());
-    tokio::spawn(async move {
-        let r = tune::bench_loaded(&m, &id).await.map(|b| serde_json::to_value(b).unwrap_or(Value::Null));
-        m.job_finish(&j, r).await;
-    });
-    Json(json!({"job": job})).into_response()
-}
-
-async fn model_autotune(State(mgr): State<Shared>, Path(id): Path<String>, Json(req): Json<tune::TuneRequest>) -> Response {
-    let job = mgr.new_job("autotune", &id).await;
-    let (m, j) = (mgr.clone(), job.clone());
-    tokio::spawn(async move {
-        let r = tune::autotune(m.clone(), j.clone(), id, req).await;
-        m.job_finish(&j, r).await;
-    });
-    Json(json!({"job": job})).into_response()
-}
-
-async fn job_get(State(mgr): State<Shared>, Path(id): Path<String>) -> Response {
-    match mgr.jobs.read().await.get(&id) {
-        Some(j) => Json(j).into_response(),
-        None => err(StatusCode::NOT_FOUND, "unknown job"),
     }
 }
 
@@ -2991,16 +3032,23 @@ mod tests {
                 in_use_bytes: 0,
                 budget_bytes: 1 << 33,
                 would_unload: vec![],
+                reserved_bytes: 0,
+                other_programs: vec![crate::other_programs::OtherProgram {
+                    name: "Ollama".into(),
+                    memory_bytes: 1 << 33,
+                    processes: vec![],
+                }],
             })
         };
         let (status, v) = body(request_error(short(), true)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(v["error"]["code"], "not_enough_memory");
-        assert!(!v["error"]["message"].as_str().unwrap().contains("GiB"));
+        // A shared device learns neither figures nor what runs on this machine.
+        assert!(!v.to_string().contains("GiB") && !v.to_string().contains("Ollama"));
         let (status, v) = body(request_error(short(), false)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(v["error"]["code"], "not_enough_memory");
-        assert!(v["error"]["message"].as_str().unwrap().contains("GiB"));
+        assert!(v["error"]["message"].as_str().unwrap().contains("Ollama (about 8.0 GiB)"));
         let (_, v) = body(request_error(anyhow::anyhow!("boom"), true)).await;
         assert!(v["error"].get("code").is_none());
     }

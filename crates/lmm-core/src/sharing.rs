@@ -95,6 +95,34 @@ tokio::task_local! {
     pub(crate) static VISIT: Visit;
 }
 
+/// Identifies the shared device behind the current request. Devices that use the
+/// common key are told apart by address.
+pub(crate) fn caller() -> Result<String> {
+    let address = VISIT.try_with(|visit| visit.lock().unwrap().address).ok();
+    PRINCIPAL
+        .try_with(|p| match p {
+            Principal::Device(id) => format!("device:{id}"),
+            Principal::Shared(_) => format!("address:{}", address.map(|a| a.to_string()).unwrap_or_default()),
+        })
+        .map_err(|_| crate::manager::ModelUnavailable.into())
+}
+
+/// Who the request being handled comes from. The shared listener sets the scopes this
+/// reads, so without them it is this computer.
+pub(crate) fn requester() -> crate::requests::Caller {
+    match PRINCIPAL.try_with(Clone::clone) {
+        Err(_) => crate::requests::Caller::local(),
+        Ok(principal) => crate::requests::Caller {
+            origin: "lan",
+            device_id: match principal {
+                Principal::Device(id) => Some(id),
+                Principal::Shared(_) => None,
+            },
+            device: VISIT.try_with(|visit| visit.lock().unwrap().device.clone()).ok().flatten(),
+        },
+    }
+}
+
 // Only copy catalog identifiers and validated options, never arbitrary request fields.
 pub(crate) fn record_model(id: &str, effort: Option<&str>) {
     let _ = VISIT.try_with(|visit| {
@@ -385,7 +413,11 @@ impl Sharing {
         Ok(())
     }
 
-    pub fn status(&self, candidates: &Candidates, port: u16) -> Value {
+    /// `firewall` is what the system says (see `firewall::state`). A request that came from
+    /// another device proves more than that, so then other devices do get through.
+    pub fn status(&self, candidates: &Candidates, port: u16, firewall: Option<&'static str>) -> Value {
+        let reached = self.recent.iter().any(|v| !self.listeners.contains_key(&v.lock().unwrap().address));
+        let firewall = firewall.map(|state| if self.prefs.enabled && reached { "allowed" } else { state });
         let mut models = Vec::new();
         let mut capabilities = BTreeMap::new();
         for (id, (model, info)) in candidates {
@@ -408,7 +440,7 @@ impl Sharing {
             .collect();
         json!({"enabled":self.prefs.enabled, "addresses":urls, "models":models, "devices":devices,
             "available": candidates.keys().collect::<Vec<_>>(), "capabilities":capabilities, "key_ready":self.key.is_some(),
-            "errors":self.errors, "unavailable_count":self.prefs.models.len()-models.len()})
+            "errors":self.errors, "firewall":firewall, "unavailable_count":self.prefs.models.len()-models.len()})
     }
 
     /// Dropping a sender closes just that listener. Existing streams drain,
@@ -583,10 +615,20 @@ mod tests {
         assert_eq!(original.len(), 64);
         #[cfg(windows)]
         assert_ne!(std::fs::read(dir.join("sharing.key")).unwrap(), original.as_bytes());
-        assert!(!state.status(&choices, 11500).to_string().contains(&original));
+        assert!(!state.status(&choices, 11500, None).to_string().contains(&original));
         assert!(state.authorized("test", None).is_some());
         assert!(state.authorized("other", None).is_none());
+        // This computer's own requests don't pass the firewall, so only another device's count.
+        let firewall = |s: &Sharing| s.status(&choices, 11500, Some("not_allowed"))["firewall"].clone();
+        let own = Ipv4Addr::new(192, 168, 1, 2);
+        state.listeners.insert(own, oneshot::channel().0);
+        state.begin_visit(own, "/v1/models", false);
+        assert_eq!(firewall(&state), "not_allowed");
+        state.begin_visit(Ipv4Addr::new(192, 168, 1, 3), "/v1/models", false);
+        assert_eq!(firewall(&state), "allowed");
+        assert!(state.status(&choices, 11500, None)["firewall"].is_null());
         state.update(dir, Update { enabled: false, models: None }, &choices).unwrap();
+        assert_eq!(firewall(&state), "not_allowed", "turned off, the visits are cleared");
         assert!(state.authenticate(&original).is_none());
         state.update(dir, Update { enabled: true, models: None }, &choices).unwrap();
         assert!(state.authenticate(&original).is_some());

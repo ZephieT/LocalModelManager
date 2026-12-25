@@ -45,6 +45,13 @@ fatal_logs = ["Insufficient Memory"]
 maps_model_file = true
 no_mmap_flags = ["--no-mmap"]
 
+# 可选，只在 Windows 上用：停止时先向引擎自己的端口发 POST，请它自己退出，最多等 8 秒，然后强制结束。
+# Windows 上 Ctrl+C 送不到没有控制台的引擎，不写就直接强制结束。macOS 和 Linux 用 Ctrl+C，不受影响，也不会加上 args
+[http_stop]
+path = "/api/extra/shutdown"      # 必须以 / 开头，返回 2xx 算接受
+args = ["--singleinstance"]       # 可选：打开这个接口要加的启动参数
+requires = "--singleinstance"     # 可选：help 输出里没有这个参数时不用这个接口，也不加 args
+
 # 可选：别的程序自带的运行时文件夹。PATH 里找不到 executable 时按这里找，版本号最大的优先
 [[runtimes]]
 glob = "~/Library/Application Support/*/runtime/splash/splash-*"  # * 只匹配一层文件夹名
@@ -75,7 +82,7 @@ max = 262144
 default = 8192                # 用户没设置时也会传
 requires = "-c"               # 可选：引擎版本不支持时自动跳过
 needs_draft = false           # true：只有用了草稿模型时才传
-tune = [8192, 32768, 131072]  # 自动调参会尝试的值
+tune = [8192, 32768, 131072]  # 自动调参会尝试的值，和默认值相同的会自动跳过
 tune_role = "context"         # 标记为“上下文长度”，供“最长上下文”目标使用
 help = "越大越占内存"
 [params.auto]                 # 可选：值为空或 "auto" 时由本程序决定
@@ -86,6 +93,7 @@ free_fraction = 0.5           # 按加载时剩余内存预算的比例；和 ra
 # value = "128M"              # 或者固定值
 # value_above = 32768         # 内存超过 max_ram_gb 时改用这个值（不写就不传）
 # memory_limit = true         # 写在 [[params]] 里：这个值是引擎的内存上限，本程序按它计算这个模型占的内存
+# prompt_cache = true         # 写在 [[params]] 里：这个值是引擎在模型之外的提示缓存上限（MiB），见下文“提示缓存”
 ```
 
 ### 占位符
@@ -153,6 +161,27 @@ tune = [0.8, 0.9]
 启用 `fit` 时，管理器把这个默认容量加入候选档位，并排除比它大的档位。模型声明的上限仍然有效。没有对应条目的模型继续用原规则。
 
 优先级从高到低依次为单次加载参数、已保存的模型配置、记住的启动脚本、自动值。显式填写的数值可以高于架构默认容量。压缩阈值可从管理器同步到客户端。摘要和历史压缩由客户端执行。
+
+### 提示缓存
+
+llama-server 会把之前对话的状态存在内存里，换回旧对话时不用重新读提示。这块内存在权重和 KV 缓存之外，随着使用涨到 `--cache-ram` 的上限。标了 `prompt_cache = true` 的 `[[params]]` 就是这个上限，单位 MiB，管理器把它单独计入估算：
+
+```toml
+[[params]]
+key = "cache_ram"
+type = "int"
+args = ["--cache-ram", "{value}"]
+requires = "--cache-ram"
+prompt_cache = true
+engine_default = 8192         # 不传时引擎自己用多少。引擎的 --help 里写了 default 就以它为准
+unused_with = ["--embeddings"] # 额外参数里有其中一个时，引擎用不到这个缓存，按 0 算
+```
+
+- 用户、启动脚本或 `model_defaults` 给了值：照传，按这个值计入估算。自动上下文会先给它留出位置。`0` 是关闭，`-1` 是不限大小：llama.cpp 这时仍按上下文长度限制缓存的 token 总数，约等于再占一份 KV 缓存，就按一份 KV 缓存算
+- 留空或填 `auto`：引擎默认值放得下就什么都不传，按默认值计入。放不下时，传一个较小的值，等于预算（Apple 芯片上还要看系统当前可用内存）减去其他部分和 1 GiB 之后剩下的，按 256 MiB 取整，不足 512 MiB 就传 `0`。所以计入提示缓存不会让原来能加载的模型变成放不下，自动选的上下文也不变
+- 同时加载多个模型时，已加载模型的默认缓存按实际涨到多少计入，用户自己设的按上限计入。新模型的默认缓存则按前面的模型缓存都用满来留位置
+
+llama.cpp 的默认值 8192 MiB 按构建 13005（`0a069810e`）的源码核对过。
 
 ### 按模型架构指定加载参数
 

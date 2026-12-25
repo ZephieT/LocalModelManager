@@ -105,9 +105,13 @@ check "new: compaction threshold kept" '[ "$(curl -sf "$base/lmm/clients/compact
 check "new: load and chat" chat
 put /lmm/settings '{"ui":{"theme":"dark"}}' >/dev/null
 check "new: theme saved" '[ "$(curl -sf "$base/lmm/status" | jq -r .ui.theme)" = dark ]'
+put /lmm/settings '{"residency":{"idle_unload_minutes":30}}' >/dev/null
+put "/lmm/models/$model/pin" '{"pinned":true}' >/dev/null
 stop
 check "new: settings.json has schema version and ui" 'jq -e ".schema_version == 2 and .ui.theme == \"dark\" and .max_loaded_models == 1" "$cfg/settings.json" >/dev/null'
+check "new: requests recorded" '[ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(\"select count(*) from requests\").fetchone()[0])" "$cfg/requests.db")" -ge 1 ]'
 check "new: model id pinned" 'jq -e ".pinned[\"$model\"]" "$cfg/model-ids.json" >/dev/null'
+check "new: residency settings saved" 'jq -e ".residency.idle_unload_minutes == 30 and .residency.pinned == [\"$model\"]" "$cfg/settings.json" >/dev/null'
 
 echo "--- $old_tag starts again on the result"
 start "$old_bin" old2
@@ -127,6 +131,7 @@ json.dump(s, open(p, "w"))
 PY
 start "$new_bin" new2
 check "newer: no config issues" no_issues
+check "newer: usage history kept" '[ "$(curl -sf "$base/lmm/usage" | jq .totals.requests)" -ge 1 ]'
 check "newer: marked newer" '[ "$(curl -sf "$base/lmm/status" | jq .config_schema.newer)" = true ]'
 put /lmm/settings '{"ui":{"theme":"light"}}' >/dev/null
 check "newer: chat still works" chat

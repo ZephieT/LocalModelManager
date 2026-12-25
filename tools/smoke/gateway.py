@@ -207,6 +207,10 @@ def check_grants(base, client, key):
     assert not call(base, "/api/ps")["models"]
     call(base, endpoint, {"name": "desktop", "models": [B]}, method="PUT")
     assert [m["id"] for m in call(client, "/v1/models", key=limited)["data"]] == [B]
+    assert call(client, CHAT, chat(B), key=limited)["choices"]
+    row = call(base, "/lmm/requests")["requests"][0]
+    assert (row["origin"], row["device_id"], row["device"], row["model_id"]) == ("lan", device["id"], "desktop", B)
+    call(base, f"/lmm/models/{B}/unload", {})
     assert len(call(client, "/v1/models", key=key)["data"]) == 2
     for ids in [[A], [A, B]]:
         call(base, "/lmm/sharing", {"enabled": True, "models": ids}, method="PUT")
@@ -301,8 +305,11 @@ def exercise(base, lan, pair=None):
             if b'"content"' in line:
                 parts += 1
                 if parts == 3:
-                    busy = call(client, CHAT, chat(B), key=key, expected=409)
-                    assert busy["error"]["type"] == "model_busy"
+                    started = time.monotonic()
+                    with call(client, CHAT, chat(B), key=key, stream=True) as busy:
+                        assert busy.status == 409 and int(busy.headers["Retry-After"]) > 0
+                        assert json.load(busy)["error"]["type"] == "model_busy"
+                    assert 0.9 < time.monotonic() - started < 5, "waits switch_wait_secs for the answer to end"
                     if lan:
                         recent = call(base, "/lmm/sharing/recent")
                         assert recent[0]["status"] == 409 and recent[1]["result"] == "running"
@@ -310,6 +317,17 @@ def exercise(base, lan, pair=None):
         else:
             raise AssertionError("stream ended without [DONE]")
         assert parts == 70
+
+    # The stream may still be closing. The refused request is in the log too.
+    for _ in range(50):
+        rows = call(base, "/lmm/requests")["requests"]
+        if rows[0]["completion_tokens"] == 70:
+            break
+        time.sleep(0.1)
+    origin = "lan" if lan else "local"
+    assert [(r["model_id"], r["status"], r["result"], r["origin"], r["device"]) for r in rows[:2]] == [
+        (A, 200, "done", origin, None), (B, 409, "failed", origin, None)], rows[:2]
+    assert rows[0]["gen_tps"] > 0 and "private-test" not in json.dumps(rows)
 
     check_client_errors(base, client, key, lan)
 
@@ -320,6 +338,7 @@ def exercise(base, lan, pair=None):
     budget = call(base, f"/lmm/models/{B}/load", {"params": {"ctx_size": 1_000_000_000}}, expected=409)
     assert budget["error"]["type"] == "not_enough_memory"
     assert call(base, "/api/ps")["models"][0]["model"] == A
+    check_residency(base, client, key, lan)
     assert call(client, CHAT, chat(B), key=key)["choices"]
     if lan:
         assert call(client + "/variants", CHAT, chat(B + ":on"), key=key)["choices"]
@@ -403,6 +422,94 @@ def check_anthropic_reasoning(base, client, key):
         assert seen(model, fields, 400)["error"]["message"] == "unsupported reasoning option for this model"
     for fields in [{"output_config": {"effort": "high", "task_budget": 1}}, {"output_config": "high"}, {"chat_template_kwargs": on_off}]:
         seen(B, fields, 400)
+
+
+def check_residency(base, client, key, lan):
+    """keep_alive, ttl, pins and Ollama's requests without a prompt."""
+
+    def row(model):
+        return next(m for m in call(base, "/lmm/models")["models"] if m["id"] == model)
+
+    def wait_unloaded(model):
+        for _ in range(100):
+            if row(model)["instance"] is None:
+                return
+            time.sleep(0.1)
+        raise AssertionError(f"{model} stayed loaded")
+
+    def unload_reason(model):
+        events = call(base, "/lmm/events/recent")["events"]
+        return next(e["reason"] for e in reversed(events) if e["code"] == "model_unloaded" and e["model_id"] == model)
+
+    def clear():
+        for model in (A, B):
+            if row(model)["instance"]:
+                call(base, f"/lmm/models/{model}/unload", {})
+
+    generate = "/api/generate"
+    unload = {"model": A, "keep_alive": 0}
+
+    # A request without a prompt loads the model; the next one with keep_alive 0 unloads it.
+    clear()
+    assert call(client, generate, {"model": A, "keep_alive": "10m"}, key=key)["done_reason"] == "load"
+    stay = row(A)["residency"]
+    assert stay["loaded_by"] == ("remote" if lan else "client")
+    assert stay["idle_limit"] == {"secs": 600, "source": "request"} and stay["unload_at"] > time.time() + 500
+    assert "expires_at" in call(base, "/api/ps")["models"][0]
+    assert call(client, generate, unload, key=key)["done_reason"] == "unload"
+    assert row(A)["instance"] is None and unload_reason(A) == "client_request"
+    assert call(client, generate, unload, key=key)["done_reason"] == "unload"
+
+    # keep_alive 0 on a real request unloads after the answer, and ttl works on /v1.
+    assert call(client, "/api/chat", {**chat(A), "stream": False, "keep_alive": 0}, key=key)["done"]
+    wait_unloaded(A)
+    assert unload_reason(A) == "keep_alive"
+    assert call(client, CHAT, {**chat(A), "ttl": 1}, key=key)["choices"]
+    wait_unloaded(A)
+
+    # A model loaded by hand ignores all of that.
+    call(base, f"/lmm/models/{A}/load", {})
+    assert call(client, "/api/chat", {**chat(A), "stream": False, "keep_alive": 0}, key=key)["done"]
+    time.sleep(1.5)
+    assert row(A)["instance"] and row(A)["residency"] == {"loaded_by": "user", "idle_limit": None, "unload_at": None}
+    if lan:
+        # Only its own load, and only within the limits of this computer.
+        assert isinstance(call(client, generate, unload, key=key, expected=403)["error"], str)
+        clear()
+        call(base, "/lmm/settings", {"residency": {"idle_unload_minutes": 5}}, method="PUT")
+        assert call(client, "/api/chat", {**chat(A), "stream": False, "keep_alive": -1}, key=key)["done"]
+        assert row(A)["residency"]["idle_limit"] == {"secs": 300, "source": "default"}
+        # Once this computer uses the model too, the device has no say any more.
+        assert call(base, "/api/chat", {**chat(A), "stream": False})["done"]
+        call(client, generate, unload, key=key, expected=403)
+        call(base, "/lmm/settings", {"residency": {"idle_unload_minutes": 0}}, method="PUT")
+        call(client, f"/lmm/models/{A}/pin", {"pinned": True}, method="PUT", key=key, expected=404)
+
+    # A pinned model stays, whoever asks for another one.
+    assert call(base, f"/lmm/models/{A}/pin", {"pinned": True}, method="PUT")["pinned"] and row(A)["pinned"]
+    with call(client, CHAT, chat(B), key=key, stream=True) as refused:
+        error = json.load(refused)["error"]
+        assert refused.status == 409 and error["type"] == "model_pinned" and refused.headers["x-should-retry"] == "false"
+        assert (A in json.dumps(error)) != lan
+    with call(client, "/api/chat", chat(B), key=key, stream=True) as refused:
+        assert refused.status == 409 and refused.headers["x-should-retry"] == "false" and isinstance(json.load(refused)["error"], str)
+    assert "pinned" in call(base, generate, unload, expected=403)["error"]
+    assert call(base, f"/lmm/models/{B}/load", {}, expected=409)["error"]["details"]["models"] == [A]
+    assert call(base, f"/lmm/models/{B}/load", {"replace_pinned": True})["unloaded"] == [A]
+    call(base, f"/lmm/models/{A}/pin", {"pinned": False}, method="PUT")
+    call(base, "/lmm/settings", {"residency": {"switch_wait_secs": 301}}, method="PUT", expected=400)
+
+    # Ollama's embedding endpoints.
+    many = call(client, "/api/embed", {"model": B, "input": ["one", "three"], "truncate": True}, key=key)
+    assert many["embeddings"] == [[3, 0, 0.5], [5, 1, 0.5]] and many["prompt_eval_count"] == 4
+    assert call(client, "/api/embed", {"model": B, "input": "one"}, key=key)["embeddings"] == [[3, 0, 0.5]]
+    assert call(client, "/api/embeddings", {"model": B, "prompt": "one"}, key=key) == {"embedding": [3, 0, 0.5]}
+    assert call(client, "/api/embed", {"model": B}, key=key)["embeddings"] == []
+    call(client, "/api/embed", {"model": B, "input": [1]}, key=key, expected=400)
+    error = call(client, "/api/embed", {"model": B, "input": "overflow"}, key=key, expected=400)["error"]
+    assert isinstance(error, str) and ("too large" in error) != lan
+    call(client, "/api/embed", {"model": "missing-model", "input": "x"}, key=key, expected=404)
+    call(base, f"/lmm/models/{A}/load", {})
 
 
 def check_client_errors(base, client, key, lan):
@@ -537,6 +644,8 @@ model_dirs = ["{models.as_posix()}"]
 probe_ports = []
 cors_origins = {json.dumps(origins)}
 open_webui_db = "{root.as_posix()}/missing.db"
+[residency]
+switch_wait_secs = 1
 [engine_paths]
 llamacpp = "{root.as_posix()}/not-yet-configured"
 ''')

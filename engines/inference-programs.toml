@@ -1,0 +1,61 @@
+# Other programs that run models on this machine. The app finds their processes, shows how
+# much memory they hold and leaves that much out of its own budget. It never stops them or
+# talks to them.
+#
+# commands: names of the program file (or of the script a Python or Node program runs),
+#           without .exe. "x" also matches "x.something".
+# paths:    parts of the program file's path, with forward slashes.
+# Upper and lower case don't matter. A process also belongs to a program when one of its
+# parents does, so the engines a program starts are counted under its name.
+[[program]]
+name = "Ollama"
+commands = ["ollama", "ollama_llama_server"]
+paths = ["/Ollama.app/"]
+
+[[program]]
+name = "LM Studio Bionic"
+commands = ["Bionic", "LM Studio Bionic", "lm-studio-bionic"]
+paths = ["/Bionic.app/", "/LM Studio Bionic.app/", "/LM Studio Bionic/"]
+
+[[program]]
+name = "LM Studio"
+commands = ["LM Studio", "lm-studio", "lms", "llmster"]
+paths = ["/LM Studio.app/", "/LM Studio/", "/.lmstudio/", "/.cache/lm-studio/"]
+
+[[program]]
+name = "Jan"
+paths = ["/Jan.app/", "/Programs/Jan/"]
+
+[[program]]
+name = "Msty"
+paths = ["/Msty.app/", "/MstyStudio.app/", "/Programs/Msty/", "/Programs/MstyStudio/"]
+
+[[program]]
+name = "GPT4All"
+commands = ["gpt4all"]
+paths = ["/gpt4all.app/"]
+
+[[program]]
+name = "oMLX"
+commands = ["omlx"]
+paths = ["/oMLX.app/"]
+
+[[program]]
+name = "KoboldCpp"
+commands = ["koboldcpp", "koboldcpp-mac-arm64", "koboldcpp-linux-x64", "koboldcpp_nocuda"]
+
+[[program]]
+name = "MLX LM"
+commands = ["mlx_lm", "mlx_vlm"]
+
+[[program]]
+name = "vLLM"
+commands = ["vllm"]
+
+[[program]]
+name = "SGLang"
+commands = ["sglang"]
+
+[[program]]
+name = "llama.cpp"
+commands = ["llama-server", "llama-cli", "llama-swap"]

@@ -16,6 +16,7 @@ async function tick() {
 function syncOpenViews() {
   const box = $("#autoload");
   if (box && !box.disabled) box.checked = !!status.auto_load;
+  syncResidencySettings();
   if (!current || $("#drawer").classList.contains("hidden") || !detail || detail.id !== current) return;
   const m = models.find((x) => x.id === current);
   if (!m) return;
@@ -28,7 +29,7 @@ function syncOpenViews() {
 // Events that change the status or the model list. Several in a row cause one refresh.
 const REFRESH_ON = new Set([
   "model_loading", "model_ready", "model_failed", "model_unloading", "model_unloaded", "models_changed",
-  "settings_changed", "profile_changed", "strays_changed", "resync", "stream_open",
+  "settings_changed", "profile_changed", "strays_changed", "model_pinned", "model_unpinned", "residency_changed", "resync", "stream_open",
 ]);
 let refreshTimer = null;
 let missedWhileHidden = false;

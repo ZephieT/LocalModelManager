@@ -12,12 +12,17 @@
  │ server.rs   网关 + /lmm 管理接口 + 内置界面  │
  │ manager.rs  模型目录、运行实例、加载/卸载    │
  │ events.rs   事件流：做了什么、为什么         │
+ │ requests.rs 请求记录表：用量、监控、测速     │
  │ sharing.rs  家庭共享授权和局域网监听         │
  │ remote.rs   接收端外部服务目录和自动刷新     │
  │ clients.rs  模型能力和本机客户端同步         │
  │ engine.rs   引擎描述文件、拼命令、导入参数   │
+ │ prompt_cache.rs  引擎提示缓存占的内存        │
+ │ other_programs.rs  别的程序里的模型占多少    │
  │ process.rs  启动/健康检查/停止引擎进程       │
- │ tune.rs     测速和自动调参                   │
+ │ job.rs      Windows：每个引擎一个作业对象    │
+ │ tune.rs     测速、自动调参和历史（tune/）    │
+ │ jobs.rs     测速和调参任务：进度、取消       │
  │ detect/     硬件、模型文件、已运行的服务     │
  └───────────────┬──────────────────────────────┘
                  │ 本地模型按实例启动子进程，外部模型转发到已配置的服务
@@ -39,9 +44,12 @@
 | `core.js` | `$`、`esc`、`gb` 和各种格式化、页内对话框 `ask`、`api`、`toast`、主题、窗口拖动、共享状态 `status` / `models` / `current` |
 | `events.js` | 事件流客户端：`connectEvents` 用 `fetch` 读 `/lmm/events`，断线后 1 秒起、最长 10 秒重连并带上 `Last-Event-ID`；`onEvent` 注册处理函数，`nextEvent` 等下一条符合条件的事件 |
 | `models.js` | 路由 `route`、侧栏内存、`refreshStatus` 和顶部警告、模型卡片、加载和卸载、搜索、重新检测 |
+| `residency.js` | 卡片上的倒计时和钉住按钮，「本机状态」里的闲置卸载和等待时间 |
 | `folders.js` | 「模型目录」 |
-| `drawer.js` | 模型抽屉：测试对话、调参表单和启动命令预览、测速和自动调参、日志 |
-| `monitor.js` | 抽屉里的实时监控：统计块和图表 |
+| `drawer.js` | 模型抽屉：测试对话、调参表单和启动命令预览、日志 |
+| `tune.js` | 抽屉里的「自动调参」：测速、调参进度和取消、结果对比表、历史 |
+| `monitor.js` | 抽屉里的实时监控：统计块和图表，请求表格 `requestTable`（用量页也用） |
+| `usage.js` | 「用量」：按天、模型和设备的合计，请求明细，记录保留多久和清空 |
 | `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode、压缩阈值 |
 | `engines.js` | 「推理引擎」、外部服务和添加引擎向导 |
 | `system.js` | 「本机状态」：版本和检查更新、系统信息、多模型开关、配置修复 |
@@ -49,7 +57,7 @@
 
 只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
 
-`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`combined`（测速和调参碰上自动卸载、内存不足和退出）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
 
 ## 客户端请求回放
 
@@ -67,7 +75,7 @@
 
 ## 模型目录
 
-`detect/models.rs` 在一次遍历中生成目录报告和模型列表。按扫描顺序对文件去重，主模型和草稿分开计数。扫描结果再交给 `ids.rs` 的 `ModelIds::apply`：已固定的文件拿回自己的 ID，其他重名文件绕开它们改后缀，改名或挪动的文件换成新 ID 并把旧 ID 记为别名。`Manager::settle_ids` 同时固定新公开的 ID（共享、保存过设置、开着客户端同步），`commit_ids` 在目录真正替换后才保存。客户端传来的 ID 由 `Manager::resolve_id` 换成当前 ID，`checked_instance_for`、`serves_api`、`/v1/models/{id}` 和 `/api/show` 都先解析。界面新增的目录排在已有扫描来源之后。管理器缓存最近一次结果，打开“模型目录”时直接读取。
+`detect/models.rs` 在一次遍历中生成目录报告和模型列表。按扫描顺序对文件去重，主模型和草稿分开计数。扫描结果再交给 `ids.rs` 的 `ModelIds::apply`：已固定的文件拿回自己的 ID，其他重名文件绕开它们改后缀，改名或挪动的文件换成新 ID 并把旧 ID 记为别名。`Manager::settle_ids` 同时固定新公开的 ID（共享、保存过设置、有测速记录、开着客户端同步），`commit_ids` 在目录真正替换后才保存。客户端传来的 ID 由 `Manager::resolve_id` 换成当前 ID，`checked_instance_for`、`serves_api`、`/v1/models/{id}` 和 `/api/show` 都先解析。界面新增的目录排在已有扫描来源之后。管理器缓存最近一次结果，打开“模型目录”时直接读取。
 
 界面的目录增删和暂停设置分别保存在 `settings.json` 的 `folders.added` 和 `folders.paused` 中，保留原始 `config.toml`。变更与其他设置写入共用 `settings_lock`。先在阻塞线程扫描候选目录，再持有 `load_lock` 检查已加载模型的 ID 和路径。保存成功后才替换列表、重新关联外部服务，通知已开启同步的本机客户端。内置引擎单独设置程序路径只更新 `engine_paths`，不会生成覆盖内置引擎的用户描述文件。
 
@@ -88,13 +96,22 @@
 1. 界面调用 `POST /lmm/models/{id}/load`（`server.rs` → `Manager::load`）
 2. `Manager::effective_params`：保存的参数（`profiles.json`）+ 这次请求的覆盖值
 3. `Manager::plan_launch`：选引擎、配草稿模型（`resolve_draft`）、按引擎描述文件拼出命令（`engine::build_launch`），估算内存
-4. 在加载锁内检查待卸载实例、参数和内存预算。忙时返回 409 `model_busy`，超过预算返回 409 `not_enough_memory`。预检通过后才停止待替换实例。
+4. 在加载锁内检查待卸载实例、参数和内存预算。要换掉的模型被钉住时返回 409 `model_pinned`，忙时返回 409 `model_busy`，超过预算返回 409 `not_enough_memory`。预检通过后才停止待替换实例。Mac 的内存读数会比引擎退出晚约一秒，所以停过引擎后，`settle_memory` 先等它跟上，再按可用内存定提示缓存的大小
 5. `process.rs` 启动子进程，轮询 `health_path`；加载中和就绪后日志里出现 `fatal_logs` 时都标为失败并停止进程（行首是 warning 的不算）。引擎输出里不是 UTF-8 的字节会被替换，不会让读日志的任务停下
 
 停止引擎时先对整个进程组发 Ctrl+C，超时后强制结束。引擎本身退出后，同组里还没退出的子进程（例如启动器拉起的服务进程）再等 3 秒，然后强制结束。引擎自己崩溃退出时，同组残留的子进程会立即结束。
+
+Windows 上每个引擎有自己的作业对象（`job.rs`）。引擎以挂起状态创建，放进作业对象后才开始运行，所以它启动的所有进程都在里面。引擎没有控制台（`CREATE_NO_WINDOW`），Ctrl+C 和 Ctrl+Break 都送不到，停止分两种：
+
+- 描述文件写了 `[http_stop]` 的引擎：先发退出请求，最多等 8 秒让它自己退出，子进程再等 3 秒，剩下的强制结束。请求没被接受（没就绪、卡死、版本不支持）时立即强制结束
+- 其他引擎（包括 llama.cpp，它没有退出接口，也没有需要保存的数据）：直接结束整个作业对象
+
+`stop` 等作业对象里没有进程了才返回，这时内存和端口已经放出来，可以加载下一个模型。引擎崩溃时，残留的子进程随作业对象一起结束。
 6. 就绪后，网关按请求里的 `model` 字段转发到对应端口（`Manager::instance_for`；`auto_load = true` 时会自动加载）
 
-网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
+网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。
+
+驻留规则在 `manager/residency.rs`：每个实例的 `Residency` 记着谁加载的、谁用过、请求要求留多久，`limit` 按[接口说明](API.md#驻留时间)里的顺序算出时限。`idle_sweeper` 每秒看一次有没有到期的，到期才拿加载锁，拿到后再核对一遍。钉住的模型存在 `settings.json`，`others_by_lru` 把它们排在最后，`check_pinned` 在停掉任何模型之前拦下。换模型遇到忙时，`checked_instance_for` 放开加载锁等待，空闲或超时后重新走一遍检查（包括共享授权）。请求字段的读取、不带内容的 Ollama 请求和 409 响应在 `server/residency.rs`，Ollama 嵌入接口在 `server/embed.rs`。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
 
 ## 参数的三种来源
 
@@ -107,6 +124,23 @@
 | 导入 | `POST /lmm/models/{id}/import` → `engine::import_command` | 用户从脚本、粘贴文本或进程导入；只填表单，不保存 |
 
 `engine::params_from_args` 是 `build_launch` 的反函数，靠引擎描述文件里的 `args`、`aliases`、`import_ignore` 识别参数。`split_shell` 是一个够用的 shell 解析器：变量、`${N:-默认}`、`$(dirname "$0")`、`. 配置文件`、续行。读不出的变量进 `unresolved`，不会当成值。
+
+## 请求记录
+
+`requests.rs` 的 `RequestLog`（`Manager.requests`）是用量和监控共用的一张表，测速和调参的结果也写一份，存在配置目录的 `requests.db`（SQLite，用已有的 `rusqlite`）。一行是一次请求：时间、来源（`origin` 为 `local` 或 `lan`，设备 ID 和当时的名称）、模型 ID、引擎、接口、路径、是否流式、状态码、结果、token 数、首字时间、耗时、读提示和生成速度。**不存提示词、回答、引擎的报错原文和 IP 地址**：报错原文可能引用对话内容，只在内存里留最近 200 条给监控显示。
+
+- **写入**：`Monitor::recording` 创建的监控在请求结束时（`Tracker::close`）写一行。网关自己拒绝的请求（409 忙或被钉住、503 内存不够或加载失败、400 模型不支持的推理档位）由 `requests::refused` 写，状态码就是返回给客户端的那个；404、模型对不上的和格式有误的请求不记，不带内容、只加载模型的 Ollama 请求也不记。`/v1/messages/count_tokens` 只是数 token，不记，也不进监控的合计
+- **线程**：连接只由一个专门的线程持有，写和读都排进同一个队列。所以 `add` 不等硬盘，读取总能看到之前写入的行，同时结束的请求合并成一次写盘。退出时 `finish` 等队列写完，最多 3 秒
+- **模型 ID**：按请求时的稳定 ID 存。有过记录的模型和共享过的一样会固定 ID（`Manager::settle_ids`），文件改名后，查询用 `aliases_of` 把旧 ID 的行一起算上
+- **保留**：请求默认保留 90 天，最多 100,000 行（约 20 MB），先删最旧的。可在「用量」页改（`PUT /lmm/requests`），0 表示退出时清空。这个设置和记录存在同一个文件里，不放 settings.json：否则 settings.json 损坏、或旧版本保存时丢掉它不认识的字段，都会退回默认值并删掉更早的记录。启动、改设置、每写 1,000 行或每 6 小时清理一次
+- **删除**：开着 `secure_delete`，删掉的行会被覆盖；清空时还会压缩文件，并删除以前改名留下的损坏文件
+- **出错时**：文件损坏就改名为 `requests.db.damaged-…` 再建新的；打不开就只存在内存里，`retention.saved` 为 false。两种情况都不影响推理
+
+### 测速和调参
+
+测速和每组调参测完后，`tune::log_rows` 也往这张表各写一行（中位数），`run_id` 是历史记录的 ID，接口上用 `GET /lmm/requests?kind=tune&run_id=…` 读。参数、引擎版本、峰值内存这类属于“一次试跑”而不是“一次请求”的内容在 `tune-history.json`，「自动调参」页的历史读的是它。
+
+`kind` 为 `bench`（测速）或 `tune`（试跑）的行不进用量和监控，不按天数清理，只保留最新 5,000 行，用户清空请求记录时也会留下。要改表结构时在 `MIGRATIONS` 末尾加一项；已经发布过的迁移不要改，只加表和带默认值的列，旧版本才能继续用这个文件。
 
 ## 实时监控
 
@@ -127,9 +161,13 @@ Windows 加载预览由 `detect/gpu.rs` 单独通过 DXGI 读取本地显存预�
 窗口可见时，侧栏每秒从 `/lmm/memory` 读取整机已用物理内存和总量。macOS 通过 `host_statistics64` 统计匿名页减去可清除页，
 再加上固定页和压缩器实际占用的页。其他平台读取 `sysinfo` 的 `used_memory()`。模型文件缓存不额外叠加到整机读数上。
 
+「最近请求」从请求记录里读，所以包含上次加载时的请求，模型没加载时也能看。合计（`totals`）和 `last` 只算这次加载。
+
+不流式的回答是一整段到达的，从外面分不出读提示和生成各花了多久，所以生成速度只用引擎自己报的：先看响应里的 `timings`，没有时（llama.cpp 的 Anthropic 和 Responses 接口）从引擎日志里找 token 数对得上的 `eval time = … tokens per second` 行（`logged_speed`），日志晚到时最多等半秒。都没有就是 null，不拿整段耗时去除，否则短回答会低很多；界面上用悬停提示给出含读提示的整段平均。
+
 请求统计认得 OpenAI Chat Completions、Responses API（Open WebUI 用的 `/v1/responses`：`response.*.delta` 事件和
 `response.completed` 里的 `usage`）、Anthropic Messages、Ollama 和 llama.cpp 的 `timings`。引擎回报的 `usage` 优先于
-`timings`（`prompt_n` 不含缓存命中的部分）。
+`timings`（`prompt_n` 不含缓存命中的部分）。输入 token 一律含缓存命中的部分（Anthropic 的 `cache_read_input_tokens` 会加进来），命中数单独记在 `cached_tokens`，算读提示速度时扣掉。
 
 引擎报告的上下文长度先问 llama.cpp 的 `/props`，没有再从 `/v1/models` 里找（`server.rs` 的 `context_from_model_list`，
 不认 `n_ctx_train` 这类模型上限字段）。
@@ -143,10 +181,24 @@ Windows 加载预览由 `detect/gpu.rs` 单独通过 DXGI 读取本地显存预�
 引擎进程在生成阶段连续两个采样间隔各读盘至少 512 MiB/s。这条提示在请求结束或读盘恢复后消失。
 读盘量来自引擎进程的累计计数，无法逐页归因。采样失败不会把模型驻留量当成零。
 
+## 测速和自动调参
+
+`tune.rs` 是调参流程，`tune/bench.rs` 是一次测量（预热、多次请求、中位数、峰值内存），`tune/history.rs` 是历史，`tune/api.rs` 是接口。任务由 `jobs.rs` 的 `start_measuring` 启动：同一时间只有一个，带取消标志，任务崩溃时也会标为失败，不会一直占着位置。
+
+- 贪心地一次只改一个参数，好过当前最好的一组才留下。判断好坏在 `Goal::better`：至少 2%，并且超过两组各自的波动（各次与中位数距离的中位数）
+- 每组先按同样的内存预算算出启动命令，和已测过的相同就跳过。所以填了引擎默认值、或引擎不支持那个参数时不会白测一次
+- 上下文没固定时，第一组自动得到的长度会用在后面每一组，否则 KV 类型之类的参数会改变自动上下文，比的就不是同一件事
+- 取消时先停测量，再按正常流程停引擎，已测完的组照样写进结果和历史。取消在拿到加载锁之前也有效；启动引擎和登记之间没有等待点，不会漏停
+- 进度放在 `Job.detail`，每进一步发一条 `job_progress`；界面收到事件后重新读任务
+- 峰值内存在单独的任务里采样，读进程列表不会耽误计时。算法用 `monitor::sample_process`，和监控一致
+- 历史按稳定的模型 ID 存。有记录的模型 ID 会被固定（`settle_ids`），改名后通过别名找到旧记录。读写都只经过 `history::append` 和 `history::list`，以后要并入统一的请求记录存储，只改这两个函数
+
 ## 内存估算
 
 `engine::build_launch` 对主模型、实际选用的草稿与视觉投影、KV 缓存求和，预留 8% 运行开销。
-自动上下文另留 1 GiB。设置进程内存上限后，占用估算按上限计算，启动所需预算至少为未封顶估算的一半。预览、加载和自动调参都通过 `LaunchSpec::required_bytes` 判断。自动调参的每次试跑和“添加引擎”的测试启动不在模型列表里，但和加载一样在加载锁内检查剩余预算，只用已加载模型留下的预算。它们运行期间占用的内存记在 `Manager::reserved` 里，加载、预览和别的试跑都会扣掉这部分；它们不能被卸载来腾地方。
+引擎另有提示缓存时（`prompt_cache.rs`），再加上它的上限；默认值放不下就由管理器调小，规则见 [ENGINES.md](ENGINES.md#提示缓存)。
+自动上下文另留 1 GiB。设置进程内存上限后，占用估算按上限计算，启动所需预算至少为未封顶估算的一半。预览、加载和自动调参都通过 `LaunchSpec::required_bytes` 判断。自动调参的每次试跑和“添加引擎”的测试启动不在模型列表里，但和加载一样在加载锁内检查剩余预算，只用已加载模型留下的预算。它们运行期间占用的内存记在 `Manager::reserved` 里，加载、预览和别的试跑都会扣掉这部分（默认大小的提示缓存除外，几个测试请求填不满它）；它们不能被卸载来腾地方，因此放不下别的模型时，`NotEnoughMemory.reserved_bytes` 说明是它们占着。试跑本来放得下、中途因为别的模型或程序放不下时，等几次仍不行就提前结束调参，不把它当成参数的问题。
+别的程序里的模型由 `other_programs.rs` 识别：每次预览、加载和读取状态时扫描进程（3 秒内复用），按 `engines/inference-programs.toml` 和已安装引擎的程序认出 Ollama、LM Studio 等，子进程算在最外层的程序名下，本程序启动的引擎和没人管的引擎不重复算。只算占 1 GiB 以上的进程，较小的窗口和空闲服务和其他应用一样由预算之外的内存承担。`Manager::admission` 把这部分从配置预算里扣掉，再按系统压力取较小值，加载、预览、调参试跑和引擎测试都用它。`memory_budget` 和对客户端公布的容量不受影响。
 可用内存统一按总内存减去已用计算（Mac 上已用是 App 内存、联动内存和压缩内存之和，和活动监视器一致），侧栏、「本机状态」、加载警告和顶部提示用的都是这个数。Apple 芯片上，系统报告内存压力警告或严重压力时，可用内存加受管理进程停止后能收回的内存（Mac 上映射的模型文件加载后被 GPU 锁定、算在已用里，所以一并计入；其他系统上它们属于文件缓存，已在可用内存中，不重复计入），再扣除 1 GiB，作为临时预算上限。单模型模式在警告级别切换时，原模型会先退出，沿用配置预算。严重压力下切换仍受限。客户端公布的容量不随压力读数来回变化。
 系统可以回收缓存，预估也无法覆盖所有计算缓冲区的峰值。
 
@@ -160,8 +212,8 @@ GGUF 同时给出每层的 KV 头数和滑动窗口标记时，按层分组求�
 
 1. **跟着管理器一起退出**：macOS 和 Linux 上，每个引擎启动时另外起一个很小的 shell 监视进程（`WATCHER_SCRIPT`，
    自己一个进程组，忽略 Ctrl+C 和挂断），每秒看一次管理器还在不在；不在了就对引擎的进程组发 Ctrl+C，10 秒后强制结束，
-   引擎结束时它自己也退出。所以 `kill -9`、崩溃也不会留下引擎。Windows 上所有引擎放进一个设了
-   `KILL_ON_JOB_CLOSE` 的作业对象，管理器一退出系统就关掉它、结束里面的进程
+   引擎结束时它自己也退出。所以 `kill -9`、崩溃也不会留下引擎。Windows 上每个引擎的作业对象
+   都设了 `KILL_ON_JOB_CLOSE`，唯一的句柄在管理器手里，管理器一退出系统就关掉它、结束里面的进程
 2. **记录**：配置目录里的 `running.json` 记下当前运行的引擎（pid、启动时间、程序、端口）和管理器自己的 pid、启动时间，
    每次加载、卸载后更新，正常退出时删除。新的管理器启动时（`Manager::new`，在扫描之前）对每条记录：
    写它的管理器还在运行就不动；否则 pid 还在、启动时间对得上（防止 pid 被别的进程重用）、程序对得上的，就停掉。
@@ -170,7 +222,7 @@ GGUF 同时给出每层的 KV 头数和滑动窗口标记时，按层分组求�
    界面上有“停止它”按钮，按了才停，停之前服务端会再确认一次。用 python 之类共用解释器的引擎（splash）要命令行里
    有它的启动脚本才算
 
-app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸载模型；卸载是同时进行的（每个最多 15 秒），
+app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸载模型；正在进行的测速和调参同时取消，已测完的结果会存进历史。卸载是同时进行的（每个最多 15 秒），
 退出前最多等 30 秒。app 的日志另外写到配置目录的 `logs/app.log`（超过 5 MB 时把旧的改名为 `app.log.1`），
 包括启动、退出原因和崩溃信息，程序意外重启后可以在这里查原因。
 
@@ -186,8 +238,13 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 新的客户端接口 | `server.rs` 的 `gateway` 路由 |
 | 管理接口 | `server.rs` 的 `/lmm` 路由，同时更新 [API.md](API.md) |
 | 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
+| 自动卸载、钉住、换模型等待 | `manager/residency.rs`、`server/residency.rs`、`ui/js/residency.js` |
 | 内存估算 | `engine::kv_cache_bytes`、`engine::estimate_bytes`、引擎 TOML 的 `memory_limit` |
-| 自动调参 | `tune.rs` |
+| 识别别的推理程序 | `engines/inference-programs.toml`，规则表达不了的改 `other_programs.rs` |
+| Windows 停止引擎 | `job.rs`、`process.rs` 的 `stop`；引擎的退出接口写在 TOML 的 `[http_stop]` |
+| Windows 防火墙提示 | `firewall.rs`、`ui/js/connect.js` 的 `firewallNote` |
+| 测速和自动调参 | `tune.rs`、`tune/`、`jobs.rs`、`ui/js/tune.js` |
+| 用量统计、请求记录的字段和保留规则 | `requests.rs`、`ui/js/usage.js` |
 | 界面 | `ui/index.html`、`ui/js/*.js`、`ui/style.css`；回归测试在 `tools/ui-test/` |
 | 窗口、托盘、毛玻璃、权限 | `app/src-tauri/src/lib.rs`、`tauri.conf.json`、`capabilities/main.json` |
 | 图标 | `app/src-tauri/icons/make_icon.py` 生成全部尺寸；`ui/logo.png` 是侧栏用的小图 |
@@ -211,21 +268,23 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 文件 | 内容 | 谁写 |
 | --- | --- | --- |
 | `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
-| `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
+| `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、驻留设置和钉住的模型（`residency`）、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
 | `compaction.json` | 按网关模型 ID 保存客户端压缩阈值，独立于引擎加载参数 | app，在连接页保存时 |
 | `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
-| `profiles.json` | 每个模型保存的参数和调参结果 | app，用户点“保存”时 |
+| `profiles.json` | 每个模型保存的参数 | app，用户点“保存”或“采用这组参数”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
 | `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |
 | `sharing.key` | 共享端的独立 256 位密钥。Unix 文件权限为 0600，Windows 使用当前用户的 DPAPI 保护 | 首次启用或重新生成 |
 | `model-ids.json` | 已公开的模型 ID 固定在哪个文件上，以及改名、挪动后的旧 ID 别名（`ids.rs`）。旧版本不读它 | 管理器自己，扫描后 |
+| `tune-history.json` | 每个模型最近 30 次测速和调参的结果。损坏时改名留存并重新开始，不影响其他功能。旧版本不读它 | 管理器自己，测完后 |
+| `requests.db` | 请求记录（见上文），权限 0600。旧版本不读它 | 管理器自己，每次请求结束后 |
 | `running.json` | 当前运行的引擎，用来在意外退出后清理（见上文） | 管理器自己，正常退出时删除 |
 | `logs/app.log` | app 的日志 | app |
 
 ## 安全
 
 - 本机路由仅在 `127.0.0.1` 注册，`api_key` 仅控制本机推理。旧版 `bind` 只用于提示迁移。
-- `sharing.rs` 每五秒核对私有 IPv4 接口。各地址使用单独的推理路由和共享密钥，复用同一管理器。请求按实际连接来源做检查。模型文件和内置引擎身份必须与授权记录一致。
+- `sharing.rs` 每五秒核对私有 IPv4 接口。各地址使用单独的推理路由和共享密钥，复用同一管理器。请求按实际连接来源做检查。Windows 上，`firewall.rs` 用 `INetFwMgr::IsPortAllowed` 只读查询防火墙是否放行本程序，结果在 `/lmm/sharing` 的 `firewall` 里；收到过其他设备的请求就算放行。程序从不添加或修改防火墙规则。模型文件和内置引擎身份必须与授权记录一致。
 - 设置写入、模型参数写入和客户端同步分别串行化。已验证的旧 JSON 保存为 `.json.bak`，新内容通过同目录临时文件原子替换。损坏的配置须在本机修复，原件保存在带唯一后缀的 `.json.damaged-…` 文件中。
 - `/lmm` 管理接口拒绝跨源请求，写操作要求 `Content-Type: application/json`，防止网页偷偷加载模型
 - Tauri 权限只开放给 `127.0.0.1` / `localhost` 上的页面，可拖动窗口、最大化、设置主题、打开文件选择框，以及用默认浏览器打开公开仓库的版本发布页

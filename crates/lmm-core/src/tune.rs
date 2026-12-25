@@ -1,234 +1,436 @@
-//! Benchmarking and automatic parameter tuning.
+//! Speed tests and automatic parameter tuning.
+//!
+//! Tuning starts the model with one parameter changed at a time, measures it like
+//! [`bench::measure`] does and keeps what is better for the chosen goal. It only
+//! suggests: the caller saves the parameters when the user adopts them.
 
+pub(crate) mod api;
+mod bench;
+pub(crate) mod history;
+
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+pub use bench::{bench_prompt, BenchResult, Measurement};
+pub use history::{EngineInfo, Record};
 
 use crate::config::LoadParams;
+use crate::jobs::{CancelFlag, Ended};
 use crate::manager::Manager;
+use crate::monitor::RequestRecord;
 use crate::process;
+use crate::requests::{Entry, Kind};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct BenchResult {
-    pub ttft_ms: f64,
-    pub total_ms: f64,
-    pub prompt_tokens: Option<u64>,
-    pub completion_tokens: u64,
-    /// Generation speed after the first token.
-    pub decode_tps: f64,
-    /// Prompt processing speed, when the engine reports it.
-    pub prefill_tps: Option<f64>,
-    /// Share of drafted tokens the main model accepted, when reported.
-    pub draft_acceptance: Option<f64>,
+/// What tuning looks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Goal {
+    /// Fastest generation at the current context.
+    #[default]
+    Speed,
+    /// Shortest wait for the first token.
+    Ttft,
+    /// Generation speed and first token, each counting half.
+    Balanced,
+    /// Longest context that loads.
+    Context,
 }
 
-/// A fixed prompt mixing code and prose, roughly 1,500 tokens.
-pub fn bench_prompt() -> String {
-    let code = r#"fn route(req: &Request, table: &HashMap<String, Backend>) -> Result<Response> {
-    let model = req.body.get("model").and_then(|m| m.as_str()).ok_or(Error::NoModel)?;
-    let backend = table.get(model).ok_or_else(|| Error::Unknown(model.to_string()))?;
-    let started = Instant::now();
-    let resp = backend.forward(req)?;
-    metrics::histogram!("latency", started.elapsed());
-    Ok(resp)
-}
-"#;
-    let prose = "A local model manager keeps several inference engines running side by side, \
-starts and stops them on request, and forwards every client call to the right process. \
-It measures memory before loading, so two large models never fight over the same pool. ";
-    let mut s =
-        String::from("Read the code and notes below, then explain step by step how the router works and suggest three improvements.\n\n");
-    for i in 0..8 {
-        s.push_str(&format!("// part {i}\n{code}\n{prose}\n"));
+/// `a / b`, or 1 (no difference) when either is missing.
+fn ratio(a: f64, b: f64) -> f64 {
+    if a > 0.0 && b > 0.0 {
+        a / b
+    } else {
+        1.0
     }
-    s
 }
 
-pub async fn bench(http: &reqwest::Client, base_url: &str, model: &str, max_tokens: u32) -> Result<BenchResult> {
-    let body = json!({
-        "model": model,
-        "messages": [{"role": "user", "content": bench_prompt()}],
-        "max_tokens": max_tokens,
-        "temperature": 0,
-        "stream": true,
-        "stream_options": {"include_usage": true}
-    });
-    let start = Instant::now();
-    let resp = http.post(format!("{base_url}/chat/completions")).json(&body).timeout(Duration::from_secs(600)).send().await?;
-    if !resp.status().is_success() {
-        let st = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        bail!("benchmark request failed ({st}): {}", text.chars().take(300).collect::<String>());
-    }
-    let mut first: Option<Instant> = None;
-    let mut chunks = 0u64;
-    let mut usage: Option<Value> = None;
-    let mut timings: Option<Value> = None;
-    let mut buf = String::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(part) = stream.next().await {
-        buf.push_str(&String::from_utf8_lossy(&part?));
-        while let Some(pos) = buf.find('\n') {
-            let line: String = buf.drain(..=pos).collect();
-            let line = line.trim();
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let data = data.trim();
-            if data == "[DONE]" {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
-            let delta = &v["choices"][0]["delta"];
-            let has_text = ["content", "reasoning_content", "reasoning"].iter().any(|k| delta[*k].as_str().is_some_and(|s| !s.is_empty()));
-            if has_text {
-                chunks += 1;
-                first.get_or_insert_with(Instant::now);
-            }
-            if v["usage"].is_object() {
-                usage = Some(v["usage"].clone());
-            }
-            if v["timings"].is_object() {
-                timings = Some(v["timings"].clone());
-            }
+impl Goal {
+    /// How much better `new` is than `old`: 1.1 is 10% better. For the balanced goal
+    /// this is the geometric mean, so 10% on either side weighs the same.
+    pub fn gain(self, new: &BenchResult, old: &BenchResult) -> f64 {
+        let speed = ratio(new.decode_tps, old.decode_tps);
+        let ttft = ratio(old.ttft_ms, new.ttft_ms);
+        match self {
+            Goal::Speed | Goal::Context => speed,
+            Goal::Ttft => ttft,
+            Goal::Balanced => (speed * ttft).sqrt(),
         }
     }
-    let end = Instant::now();
-    let first = first.ok_or_else(|| anyhow!("the model returned no text"))?;
-    let completion = usage.as_ref().and_then(|u| u["completion_tokens"].as_u64()).unwrap_or(chunks);
-    let decode_secs = (end - first).as_secs_f64().max(1e-3);
-    let mut r = BenchResult {
-        ttft_ms: (first - start).as_secs_f64() * 1000.0,
-        total_ms: (end - start).as_secs_f64() * 1000.0,
-        prompt_tokens: usage.as_ref().and_then(|u| u["prompt_tokens"].as_u64()),
-        completion_tokens: completion,
-        decode_tps: completion.saturating_sub(1) as f64 / decode_secs,
-        prefill_tps: None,
-        draft_acceptance: None,
-    };
-    if let Some(t) = timings {
-        if let Some(v) = t["predicted_per_second"].as_f64() {
-            r.decode_tps = v;
-        }
-        r.prefill_tps = t["prompt_per_second"].as_f64();
-        if let (Some(n), Some(acc)) = (t["draft_n"].as_f64(), t["draft_n_accepted"].as_f64()) {
-            if n > 0.0 {
-                r.draft_acceptance = Some(acc / n);
-            }
+
+    /// What counts as measuring noise for this goal.
+    fn noise(self, m: &Measurement) -> f64 {
+        match self {
+            Goal::Speed | Goal::Context => m.decode_noise,
+            Goal::Ttft => m.ttft_noise,
+            Goal::Balanced => (m.decode_noise + m.ttft_noise) / 2.0,
         }
     }
-    if r.prefill_tps.is_none() {
-        if let Some(pt) = r.prompt_tokens {
-            r.prefill_tps = Some(pt as f64 / ((first - start).as_secs_f64().max(1e-3)));
-        }
+
+    /// Whether `new` is better by more than the runs differ among themselves (at least 2%).
+    pub fn better(self, new: &Measurement, old: &Measurement) -> bool {
+        let margin = self.noise(new).max(self.noise(old)).max(0.02);
+        self.gain(&new.median, &old.median) > 1.0 + margin
     }
-    Ok(r)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_trials() -> usize {
+    10
+}
+fn default_repeats() -> usize {
+    3
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BenchRequest {
+    /// Most runs; two that agree are enough.
+    #[serde(default = "default_repeats")]
+    pub repeats: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct TuneRequest {
-    /// "speed" (fastest generation at the current context) or "context" (longest context that loads).
-    #[serde(default = "default_goal")]
-    pub goal: String,
+    #[serde(default)]
+    pub goal: Goal,
     #[serde(default = "default_trials")]
     pub max_trials: usize,
+    /// Most runs per combination; two that agree are enough.
+    #[serde(default = "default_repeats")]
+    pub repeats: usize,
     /// Starting parameters; defaults to the saved profile.
     #[serde(default)]
     pub base: Option<LoadParams>,
 }
 
-fn default_goal() -> String {
-    "speed".into()
-}
-fn default_trials() -> usize {
-    10
-}
-
-#[derive(Debug, Clone, Serialize)]
+/// One combination of parameters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Trial {
-    pub values: serde_json::Map<String, Value>,
+    pub values: BTreeMap<String, Value>,
+    /// The values that differ from the starting parameters.
+    pub changed: BTreeMap<String, Value>,
     pub draft_model: Option<String>,
+    /// Context length the engine was started with, if known.
+    pub context: Option<u64>,
     pub ok: bool,
     pub error: Option<String>,
     pub est_memory_bytes: u64,
     pub load_secs: f64,
-    pub bench: Option<BenchResult>,
+    pub bench: Option<Measurement>,
+    /// Compared with the starting parameters, by the goal (1.1 = 10% better).
+    pub gain: Option<f64>,
 }
 
-/// Starts the model with `params` on a spare port, benchmarks it and stops it.
-async fn run_trial(mgr: &Arc<Manager>, id: &str, params: &LoadParams, max_tokens: u32) -> Trial {
-    let mut trial = Trial {
-        values: params.values.clone().into_iter().collect(),
-        draft_model: params.draft_model.clone(),
-        ok: false,
-        error: None,
-        est_memory_bytes: 0,
-        load_secs: 0.0,
-        bench: None,
-    };
-    let cfg = mgr.config.read().await.clone();
-    // Same admission as a load, under the same lock, so a load can't start beside a
-    // trial that doesn't fit with it (and the other way round).
-    let admitted = async {
-        let _guard = mgr.load_lock.lock().await;
-        let taken: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
-        let port = process::free_port(cfg.backend_port_start + 200, &taken).map_err(|e| (0, e))?;
-        let (free, _) = mgr.unlisted_budget().await;
-        let (spec, est, _) = mgr.plan_with_budget(id, params, port, free).await.map_err(|e| (0, e))?;
-        let required = spec.required_bytes();
-        if required > free {
-            return Err((est, anyhow!("skipped: {}", crate::manager::unlisted_over_budget(required))));
+/// Keeps the job's structured state, which `GET /lmm/jobs/{id}` returns as `detail`.
+pub(crate) struct Reporter {
+    mgr: Arc<Manager>,
+    job: String,
+    state: Mutex<State>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct State {
+    /// "loading", "warmup", "measuring" or "stopping".
+    phase: &'static str,
+    goal: Option<Goal>,
+    engine: EngineInfo,
+    /// The combination being tried, from 1. 0 for a speed test of a loaded model.
+    trial: usize,
+    /// How many there will be at most.
+    planned: usize,
+    /// The run being measured, from 1, and the most there will be.
+    run: usize,
+    repeats: usize,
+    /// What the current combination changes.
+    changed: BTreeMap<String, Value>,
+    trials: Vec<Trial>,
+    best_index: Option<usize>,
+}
+
+impl State {
+    fn message(&self) -> String {
+        let run = match self.phase {
+            "measuring" => format!("measuring, run {} of up to {}", self.run, self.repeats),
+            p => p.to_string(),
+        };
+        if self.trial == 0 {
+            run
+        } else {
+            format!("trial {} of up to {}: {run}", self.trial, self.planned)
         }
-        let proc_ = process::spawn(&spec).map_err(|e| (est, e))?;
-        Ok((spec, est, proc_, mgr.reserve(est), Instant::now()))
     }
-    .await;
-    let (spec, est, proc_, _reserved, started) = match admitted {
-        Ok(x) => x,
-        Err((est, e)) => {
-            trial.est_memory_bytes = est;
+}
+
+impl Reporter {
+    fn new(mgr: Arc<Manager>, job: String, state: State) -> Self {
+        Self { mgr, job, state: Mutex::new(state) }
+    }
+
+    async fn update(&self, f: impl FnOnce(&mut State)) {
+        let mut state = self.state.lock().await;
+        f(&mut state);
+        let step = json!({
+            "phase": state.phase, "trial": state.trial, "planned": state.planned, "run": state.run, "repeats": state.repeats,
+        });
+        let detail = serde_json::to_value(&*state).unwrap_or(Value::Null);
+        self.mgr.job_update(&self.job, state.message(), detail, step).await;
+    }
+
+    async fn phase(&self, phase: &'static str) {
+        self.update(|s| s.phase = phase).await;
+    }
+
+    /// A measuring run starts; 0 is the warm-up.
+    async fn run(&self, n: usize) {
+        self.update(|s| {
+            s.phase = if n == 0 { "warmup" } else { "measuring" };
+            s.run = n;
+        })
+        .await;
+    }
+
+    async fn line(&self, line: String) {
+        self.mgr.job_progress(&self.job, line).await;
+    }
+}
+
+/// Why tuning ended before it was through.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stop {
+    Cancelled,
+    /// A client loaded the model meanwhile, so no further copy can be started.
+    Loaded,
+    /// Another model or program took the memory this tuning started with.
+    Memory,
+}
+
+/// How often a trial that no longer fits looks again: a model that is
+/// just being unloaded shouldn't end the whole tuning.
+const MEMORY_RETRIES: usize = 5;
+const RETRY_AFTER: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(2) };
+
+struct Tuner {
+    mgr: Arc<Manager>,
+    id: String,
+    goal: Goal,
+    repeats: usize,
+    max_trials: usize,
+    base: LoadParams,
+    cancel: CancelFlag,
+    progress: Reporter,
+    trials: Vec<Trial>,
+    /// Command lines already tried: a value equal to the engine's default changes nothing.
+    seen: HashSet<Vec<String>>,
+    /// The context parameter and the length the first trial got. An automatic context
+    /// depends on the other parameters and on free memory; the trials after the first
+    /// use its length, or they would be compared at different ones.
+    context: Option<(String, u64)>,
+    /// The memory budget that was free for the first trial.
+    first_free: std::sync::OnceLock<u64>,
+}
+
+impl Tuner {
+    /// The engine's arguments with these parameters, planned as if nothing else ran, so
+    /// they only differ when the parameters make a difference.
+    async fn command(&self, params: &LoadParams) -> Option<Vec<String>> {
+        self.mgr.plan_alone(&self.id, params).await.ok().map(|spec| spec.args)
+    }
+
+    /// Whether this is a command that hasn't run yet. Parameters that can't be planned
+    /// count as new; the trial then says what is wrong with them.
+    async fn is_new(&mut self, params: &LoadParams) -> bool {
+        match self.command(params).await {
+            Some(args) => self.seen.insert(args),
+            None => true,
+        }
+    }
+
+    /// Tries `params` and adds the result to the list. Returns its position.
+    async fn run(&mut self, params: &LoadParams, max_tokens: u32) -> std::result::Result<usize, Stop> {
+        let changed: BTreeMap<String, Value> =
+            params.values.iter().filter(|(k, v)| self.base.values.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let n = self.trials.len() + 1;
+        self.progress
+            .update(|s| {
+                s.trial = n;
+                s.planned = s.planned.max(n);
+                s.run = 0;
+                s.phase = "loading";
+                s.changed.clone_from(&changed);
+            })
+            .await;
+        let mut trial = Trial { values: params.values.clone(), changed, draft_model: params.draft_model.clone(), ..Default::default() };
+        let mut launch = params.clone();
+        if let Some((key, length)) = &self.context {
+            launch.values.insert(key.clone(), (*length).into());
+        }
+        if let Err(e) = self.start_and_measure(&launch, max_tokens, &mut trial).await? {
             trial.error = Some(e.to_string());
-            return trial;
         }
-    };
-    trial.est_memory_bytes = est;
-    let port = spec.port;
-    let ready = process::wait_ready(&mgr.http, &spec, &proc_, Duration::from_secs(cfg.load_timeout_secs)).await;
-    trial.load_secs = started.elapsed().as_secs_f64();
-    match ready {
-        Err(e) => trial.error = Some(e.to_string()),
-        Ok(()) => {
-            let base = format!("http://127.0.0.1:{port}/v1");
-            let model = process::upstream_model_name(&mgr.http, &base).await.unwrap_or_else(|| id.to_string());
-            match bench(&mgr.http, &base, &model, max_tokens).await {
-                Ok(b) => {
-                    trial.ok = true;
-                    trial.bench = Some(b);
-                }
-                Err(e) => trial.error = Some(e.to_string()),
-            }
+        trial.ok = trial.bench.is_some();
+        if self.goal != Goal::Context {
+            let base = self.trials.first().and_then(|t| t.bench.as_ref()).or(trial.bench.as_ref());
+            trial.gain = base.zip(trial.bench.as_ref()).map(|(base, new)| self.goal.gain(&new.median, &base.median));
         }
+        self.progress.line(describe(&trial)).await;
+        self.trials.push(trial);
+        Ok(n - 1)
     }
-    proc_.stop(Duration::from_secs(15)).await;
-    trial
-}
 
-fn score(t: &Trial) -> f64 {
-    t.bench.as_ref().map(|b| b.decode_tps).unwrap_or(0.0)
+    /// Starts the model on a spare port, measures it and stops it. The inner result is
+    /// this combination's own; `Stop` ends the whole tuning, with the engine stopped.
+    async fn start_and_measure(&self, params: &LoadParams, max_tokens: u32, trial: &mut Trial) -> std::result::Result<Result<()>, Stop> {
+        let mgr = &self.mgr;
+        let cfg = mgr.config.read().await.clone();
+        // Same admission as a load, under the same lock, so a load can't start beside a
+        // trial that doesn't fit with it (and the other way round).
+        let mut retries = 0;
+        let admitted = async {
+            let mut _guard = mgr.load_lock.lock().await;
+            let spec = loop {
+                // Checked under the lock: a client may have loaded the model since the last trial.
+                if mgr.instances.read().await.contains_key(&self.id) {
+                    return Ok(Err(Stop::Loaded));
+                }
+                mgr.settle_memory().await;
+                let taken: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
+                let port = process::free_port(cfg.backend_port_start + 200, &taken)?;
+                let (free, _) = mgr.unlisted_budget().await;
+                let (spec, est, _) = mgr.plan_with_budget(&self.id, params, port, free).await?;
+                trial.est_memory_bytes = est;
+                trial.context = spec.context;
+                let required = spec.required_bytes();
+                if required <= free {
+                    self.first_free.get_or_init(|| free);
+                    break spec;
+                }
+                // It would have fitted at the start, so this says nothing about the parameters.
+                if required > *self.first_free.get_or_init(|| free) {
+                    bail!("skipped: {}", crate::manager::unlisted_over_budget(required));
+                }
+                if retries == MEMORY_RETRIES {
+                    return Ok(Err(Stop::Memory));
+                }
+                retries += 1;
+                drop(_guard);
+                tokio::time::sleep(RETRY_AFTER).await;
+                _guard = mgr.load_lock.lock().await;
+            };
+            // Nothing waits from here on, so a cancel can't drop an engine that just started.
+            let proc_ = process::spawn(&spec)?;
+            let reserved = mgr.reserve_for(&spec);
+            Ok(Ok((spec, proc_, reserved, Instant::now())))
+        };
+        let admitted = tokio::select! {
+            a = admitted => a,
+            _ = self.cancel.cancelled() => return Err(Stop::Cancelled),
+        };
+        let (spec, proc_, _reserved, started) = match admitted {
+            Ok(Ok(x)) => x,
+            Ok(Err(stop)) => return Err(stop),
+            Err(e) => return Ok(Err(e)),
+        };
+        let peak = proc_.pid.map(|pid| bench::PeakMemory::watch(pid, spec.mapped_files.clone()));
+        let measured = async {
+            process::wait_ready(&mgr.http, &spec, &proc_, Duration::from_secs(cfg.load_timeout_secs)).await?;
+            trial.load_secs = started.elapsed().as_secs_f64();
+            let base = format!("http://127.0.0.1:{}/v1", spec.port);
+            let model = process::upstream_model_name(&mgr.http, &base).await.unwrap_or_else(|| self.id.clone());
+            bench::measure(&mgr.http, &base, None, &model, max_tokens, self.repeats, &self.progress).await
+        };
+        let measured = tokio::select! {
+            m = measured => Some(m),
+            _ = self.cancel.cancelled() => None,
+        };
+        if measured.is_none() {
+            self.progress.phase("stopping").await;
+        }
+        mgr.stop_engine(&proc_, Duration::from_secs(15)).await;
+        Ok(measured.ok_or(Stop::Cancelled)?.map(|mut m| {
+            if let Some(p) = &peak {
+                p.write_to(&mut m);
+            }
+            trial.bench = Some(m);
+        }))
+    }
 }
 
 fn describe(t: &Trial) -> String {
-    let vals: Vec<String> = t.values.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let vals: Vec<String> = t.changed.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let vals = if vals.is_empty() { "starting parameters".to_string() } else { vals.join(" ") };
     match (&t.bench, &t.error) {
-        (Some(b), _) => format!("{} → {:.1} tok/s, first token {:.0} ms", vals.join(" "), b.decode_tps, b.ttft_ms),
-        (_, Some(e)) => format!("{} → {}", vals.join(" "), e.lines().next().unwrap_or("")),
-        _ => vals.join(" "),
+        (Some(m), _) => format!("{vals} → {:.1} tok/s, first token {:.0} ms", m.median.decode_tps, m.median.ttft_ms),
+        (_, Some(e)) => format!("{vals} → {}", e.lines().next().unwrap_or("")),
+        _ => vals,
     }
 }
 
-pub async fn autotune(mgr: Arc<Manager>, job: String, id: String, req: TuneRequest) -> Result<Value> {
+/// Rows for the request log: one per measured combination, grouped by the record's id.
+/// They never count as usage; the parameters and the rest stay in the record itself.
+fn log_rows(record: &Record) -> Vec<Entry> {
+    let row = |kind, m: &Measurement| {
+        let r = &m.median;
+        let measured = RequestRecord {
+            started_ms: record.at.saturating_mul(1000),
+            duration_ms: r.total_ms.round() as u64,
+            api: "openai".into(),
+            path: "/v1/chat/completions".into(),
+            stream: true,
+            status: 200,
+            prompt_tokens: r.prompt_tokens,
+            completion_tokens: Some(r.completion_tokens),
+            ttft_ms: Some(r.ttft_ms.round() as u64),
+            prompt_tps: r.prefill_tps,
+            gen_tps: Some(r.decode_tps),
+            ..Default::default()
+        };
+        Entry::new(kind, Some(record.id.clone()), &record.model_id, &record.engine.id, measured)
+    };
+    let bench = record.bench.iter().map(|m| row(Kind::Bench, m));
+    bench.chain(record.trials.iter().filter_map(|t| t.bench.as_ref()).map(|m| row(Kind::Tune, m))).collect()
+}
+
+async fn save(mgr: &Arc<Manager>, record: &Record) {
+    for row in log_rows(record) {
+        mgr.requests.add(row);
+    }
+    let (dir, record) = (mgr.config_dir.clone(), record.clone());
+    let saved = tokio::task::spawn_blocking(move || history::append(&dir, record)).await;
+    if let Ok(Err(e)) = saved {
+        tracing::warn!("Cannot save the measurement: {e}");
+    }
+}
+
+fn new_record(kind: &str, model_id: &str, engine: EngineInfo) -> Record {
+    Record {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: kind.into(),
+        model_id: model_id.into(),
+        at: crate::manager::now(),
+        status: "done".into(),
+        engine,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        complete: true,
+        ..Default::default()
+    }
+}
+
+async fn engine_info(mgr: &Manager, engine_id: &str) -> EngineInfo {
+    let engines = mgr.engines.read().await;
+    match engines.iter().find(|e| e.id() == engine_id) {
+        Some(e) => EngineInfo { id: e.manifest.id.clone(), name: e.manifest.name.clone(), version: e.version.clone() },
+        None => EngineInfo { id: engine_id.into(), name: engine_id.into(), version: None },
+    }
+}
+
+pub async fn autotune(mgr: Arc<Manager>, job: String, id: String, req: TuneRequest, cancel: CancelFlag) -> Result<Ended> {
+    let id = mgr.resolve_id(&id).await;
     if mgr.instances.read().await.contains_key(&id) {
         bail!("unload {id} first; tuning starts its own copies of the model");
     }
@@ -242,82 +444,326 @@ pub async fn autotune(mgr: Arc<Manager>, job: String, id: String, req: TuneReque
         crate::engine::choose_engine(&entry, &base, &engines)?.manifest.clone()
     };
     let has_draft = mgr.draft_for(&id, &base).await.is_some();
-    let mut trials: Vec<Trial> = Vec::new();
+    let engine = engine_info(&mgr, &manifest.id).await;
+    // Whether a context length loads needs one short run.
+    let repeats = if req.goal == Goal::Context { 1 } else { req.repeats.clamp(1, 5) };
+    let max_trials = req.max_trials.clamp(1, 40);
+    let state = State { phase: "loading", goal: Some(req.goal), engine: engine.clone(), repeats, ..Default::default() };
+    let mut t = Tuner {
+        progress: Reporter::new(mgr.clone(), job, state),
+        mgr: mgr.clone(),
+        id: id.clone(),
+        goal: req.goal,
+        repeats,
+        max_trials,
+        base: base.clone(),
+        cancel,
+        trials: vec![],
+        seen: HashSet::new(),
+        context: None,
+        first_free: Default::default(),
+    };
+    let mut record = new_record("autotune", &id, engine);
+    record.goal = Some(req.goal);
+    record.base = Some(base.clone());
 
-    let mut best = base.clone();
-    mgr.job_progress(&job, format!("engine {}, goal {}", manifest.name, req.goal)).await;
+    let found = if req.goal == Goal::Context {
+        record.base_context = mgr.plan_launch(&id, &base, 1).await.ok().and_then(|(spec, _, _)| spec.context);
+        longest_context(&mut t, &manifest, entry.gguf.as_ref().and_then(|g| g.context_length), record.base_context).await?
+    } else {
+        fastest(&mut t, &manifest, has_draft).await?
+    };
+    record.at = crate::manager::now();
+    record.complete = found.complete;
+    record.best = Some(found.best);
+    record.best_index = found.best_index;
+    record.gain = found.best_index.and_then(|i| t.trials[i].gain);
+    record.trials = t.trials;
+    match found.stopped {
+        Some(Stop::Cancelled) => record.status = "cancelled".into(),
+        Some(Stop::Loaded) if found.best_index.is_none() => bail!("{id} was loaded by a client while tuning"),
+        Some(Stop::Memory) if found.best_index.is_none() => bail!("another model or program took the memory while tuning"),
+        Some(stop) => {
+            record.status = "interrupted".into();
+            record.interrupted_by = Some(if stop == Stop::Memory { "memory" } else { "loaded" }.into());
+        }
+        None => {}
+    }
+    if !record.trials.is_empty() {
+        save(&mgr, &record).await;
+    }
+    let mut result = serde_json::to_value(&record)?;
+    result["best_trial"] = found.best_index.and_then(|i| result["trials"].get(i).cloned()).unwrap_or(Value::Null);
+    Ok(if found.stopped == Some(Stop::Cancelled) { Ended::Cancelled(result) } else { Ended::Done(result) })
+}
 
-    if req.goal == "context" {
-        let p = manifest
-            .params
-            .iter()
-            .find(|p| p.tune_role.as_deref() == Some("context"))
-            .ok_or_else(|| anyhow!("{} has no context-length parameter to tune", manifest.name))?;
-        let max_ctx = entry.gguf.as_ref().and_then(|g| g.context_length).unwrap_or(u64::MAX);
-        let mut values: Vec<u64> = p.tune.iter().filter_map(Value::as_u64).filter(|v| *v <= max_ctx).collect();
-        values.sort();
-        let mut best_ok: Option<Trial> = None;
-        for v in values.into_iter().take(req.max_trials) {
-            let mut cand = base.clone();
-            cand.values.insert(p.key.clone(), v.into());
-            let t = run_trial(&mgr, &id, &cand, 32).await;
-            mgr.job_progress(&job, describe(&t)).await;
-            let ok = t.ok;
-            if ok {
-                best = cand;
-                best_ok = Some(t.clone());
+struct Found {
+    best: LoadParams,
+    best_index: Option<usize>,
+    /// Every value was tried.
+    complete: bool,
+    stopped: Option<Stop>,
+}
+
+/// Context lengths to try, shortest first: the engine's steps up to the model's own
+/// maximum, that maximum, and the length in use now.
+fn context_steps(steps: &[Value], model_max: Option<u64>, now: Option<u64>) -> Vec<u64> {
+    let max = model_max.unwrap_or(u64::MAX);
+    let mut values: Vec<u64> = steps.iter().filter_map(Value::as_u64).collect();
+    let capped = model_max.filter(|m| values.iter().any(|v| v > m));
+    values.retain(|v| *v <= max);
+    values.extend(capped);
+    values.extend(now);
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+/// Starts from the current context and raises it step by step until it no longer loads.
+/// Only when the current one doesn't load are shorter ones tried, so a run that ends
+/// early never suggests less than what works now.
+async fn longest_context(
+    t: &mut Tuner,
+    manifest: &crate::engine::EngineManifest,
+    model_max: Option<u64>,
+    now: Option<u64>,
+) -> Result<Found> {
+    let p = manifest
+        .params
+        .iter()
+        .find(|p| p.tune_role.as_deref() == Some("context"))
+        .ok_or_else(|| anyhow!("{} has no context-length parameter to tune", manifest.name))?;
+    let values = context_steps(&p.tune, model_max, now);
+    let (shorter, up): (Vec<u64>, Vec<u64>) = values.into_iter().partition(|v| now.is_some_and(|n| *v < n));
+    let planned = up.len().min(t.max_trials);
+    t.progress.update(|s| s.planned = planned).await;
+    let mut found = Found { best: t.base.clone(), best_index: None, complete: true, stopped: None };
+    for (values, rising) in [(up, true), (shorter.into_iter().rev().collect(), false)] {
+        for v in values {
+            if t.trials.len() >= t.max_trials {
+                found.complete = false;
+                return Ok(found);
             }
-            trials.push(t);
-            if !ok {
+            let mut cand = t.base.clone();
+            cand.values.insert(p.key.clone(), v.into());
+            let i = match t.run(&cand, 32).await {
+                Ok(i) => i,
+                Err(stop) => return Ok(Found { complete: false, stopped: Some(stop), ..found }),
+            };
+            let loads = t.trials[i].ok;
+            if loads {
+                found.best = cand;
+                found.best_index = Some(i);
+            }
+            publish_trials(t, found.best_index).await;
+            // Going up, longer ones need even more memory; going down, the first that loads wins.
+            if loads != rising {
                 break;
             }
         }
-        return Ok(json!({ "goal": "context", "best": best, "best_trial": best_ok, "trials": trials }));
-    }
-
-    // Speed: change one parameter at a time and keep whatever is faster.
-    let base_trial = run_trial(&mgr, &id, &base, 256).await;
-    mgr.job_progress(&job, format!("baseline: {}", describe(&base_trial))).await;
-    if !base_trial.ok {
-        let err = base_trial.error.clone().unwrap_or_default();
-        trials.push(base_trial);
-        bail!("the starting parameters don't load: {err}");
-    }
-    let mut best_score = score(&base_trial);
-    let mut best_trial = base_trial.clone();
-    trials.push(base_trial);
-
-    'dims: for p in manifest.params.iter().filter(|p| !p.tune.is_empty() && p.tune_role.is_none()) {
-        if p.needs_draft && !has_draft {
-            continue;
-        }
-        for v in &p.tune {
-            if trials.len() >= req.max_trials {
-                break 'dims;
-            }
-            if best.values.get(&p.key) == Some(v) {
-                continue;
-            }
-            let mut cand = best.clone();
-            cand.values.insert(p.key.clone(), v.clone());
-            let t = run_trial(&mgr, &id, &cand, 256).await;
-            mgr.job_progress(&job, describe(&t)).await;
-            let s = score(&t);
-            if t.ok && s > best_score * 1.02 {
-                best_score = s;
-                best = cand;
-                best_trial = t.clone();
-            }
-            trials.push(t);
+        if found.best_index.is_some() {
+            break;
         }
     }
-    Ok(json!({ "goal": "speed", "best": best, "best_trial": best_trial, "trials": trials }))
+    Ok(found)
 }
 
-/// Benchmarks a model that is already loaded.
-pub async fn bench_loaded(mgr: &Arc<Manager>, id: &str) -> Result<BenchResult> {
-    let inst = mgr.reserve_loaded(id).await?;
+/// Shows the finished trials while the next one runs.
+async fn publish_trials(t: &Tuner, best: Option<usize>) {
+    let trials = t.trials.clone();
+    t.progress
+        .update(|s| {
+            s.trials = trials;
+            s.best_index = best;
+        })
+        .await;
+}
+
+/// Changes one parameter at a time and keeps whatever is better for the goal.
+async fn fastest(t: &mut Tuner, manifest: &crate::engine::EngineManifest, has_draft: bool) -> Result<Found> {
+    let dims: Vec<_> =
+        manifest.params.iter().filter(|p| !p.tune.is_empty() && p.tune_role.is_none() && (has_draft || !p.needs_draft)).collect();
+    // Values that make no difference don't count towards the total.
+    let mut commands: HashSet<_> = t.command(&t.base).await.into_iter().collect();
+    let mut planned = 1;
+    for p in &dims {
+        for v in &p.tune {
+            let mut cand = t.base.clone();
+            cand.values.insert(p.key.clone(), v.clone());
+            if t.command(&cand).await.is_none_or(|c| commands.insert(c)) {
+                planned += 1;
+            }
+        }
+    }
+    let planned = planned.min(t.max_trials);
+    t.progress.update(|s| s.planned = planned).await;
+
+    let mut found = Found { best: t.base.clone(), best_index: None, complete: true, stopped: None };
+    let base = t.base.clone();
+    t.is_new(&base).await;
+    if let Err(stop) = t.run(&base, 256).await {
+        return Ok(Found { complete: false, stopped: Some(stop), ..found });
+    }
+    if !t.trials[0].ok {
+        bail!("the starting parameters don't load: {}", t.trials[0].error.clone().unwrap_or_default());
+    }
+    let context_key = manifest.params.iter().find(|p| p.tune_role.as_deref() == Some("context")).map(|p| p.key.clone());
+    t.context = context_key.zip(t.trials[0].context);
+    let mut best = 0;
+    publish_trials(t, Some(best)).await;
+    'dims: for p in dims {
+        for v in &p.tune {
+            let mut cand = found.best.clone();
+            cand.values.insert(p.key.clone(), v.clone());
+            if !t.is_new(&cand).await {
+                continue;
+            }
+            if t.trials.len() >= t.max_trials {
+                found.complete = false;
+                break 'dims;
+            }
+            let i = match t.run(&cand, 256).await {
+                Ok(i) => i,
+                Err(stop) => {
+                    found.complete = false;
+                    found.stopped = Some(stop);
+                    break 'dims;
+                }
+            };
+            if let (Some(new), Some(old)) = (&t.trials[i].bench, &t.trials[best].bench) {
+                if t.goal.better(new, old) {
+                    best = i;
+                    found.best = cand;
+                }
+            }
+            publish_trials(t, Some(best)).await;
+        }
+    }
+    found.best_index = Some(best);
+    Ok(found)
+}
+
+/// Measures a model that is already loaded.
+pub async fn bench_loaded(mgr: Arc<Manager>, job: String, id: String, req: BenchRequest, cancel: CancelFlag) -> Result<Ended> {
+    let id = mgr.resolve_id(&id).await;
+    let inst = mgr.reserve_loaded(&id).await?;
     mgr.wait_ready(&inst, Duration::from_secs(5)).await?;
     let model = inst.upstream_model.read().await.clone();
-    bench(&mgr.http, &inst.base_url, &model, 256).await
+    let engine = engine_info(&mgr, &inst.engine_id).await;
+    let repeats = req.repeats.clamp(1, 5);
+    let state = State { phase: "warmup", engine: engine.clone(), repeats, ..Default::default() };
+    let progress = Reporter::new(mgr.clone(), job, state);
+    let peak = inst.proc_.as_ref().and_then(|p| p.pid).map(|pid| bench::PeakMemory::watch(pid, inst.mapped_files.clone()));
+    // Dropping the request makes the engine stop answering.
+    let mut m = tokio::select! {
+        m = bench::measure(&mgr.http, &inst.base_url, inst.api_key.as_deref(), &model, 256, repeats, &progress) => m?,
+        _ = cancel.cancelled() => return Ok(Ended::Cancelled(Value::Null)),
+    };
+    if let Some(p) = &peak {
+        p.write_to(&mut m);
+    }
+    let mut record = new_record("bench", &id, engine);
+    record.params = Some(inst.params.clone());
+    record.bench = Some(m.clone());
+    save(&mgr, &record).await;
+    let mut result = serde_json::to_value(&m)?;
+    result["record_id"] = record.id.into();
+    result["engine"] = serde_json::to_value(&record.engine)?;
+    Ok(Ended::Done(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measured(runs: &[(f64, f64)]) -> Measurement {
+        Measurement::of(runs.iter().map(|(tps, ttft)| BenchResult { decode_tps: *tps, ttft_ms: *ttft, ..Default::default() }).collect())
+    }
+
+    #[test]
+    fn each_goal_ranks_by_its_own_figure() {
+        // Twice the generation speed, but the first token takes twice as long.
+        let (new, old) = (measured(&[(100.0, 2000.0)]), measured(&[(50.0, 1000.0)]));
+        assert_eq!(Goal::Speed.gain(&new.median, &old.median), 2.0);
+        assert_eq!(Goal::Ttft.gain(&new.median, &old.median), 0.5);
+        assert_eq!(Goal::Balanced.gain(&new.median, &old.median), 1.0);
+        assert!(Goal::Speed.better(&new, &old) && !Goal::Ttft.better(&new, &old) && !Goal::Balanced.better(&new, &old));
+        // A missing figure neither wins nor loses.
+        assert_eq!(Goal::Speed.gain(&BenchResult::default(), &old.median), 1.0);
+    }
+
+    #[test]
+    fn a_difference_within_the_noise_is_not_better() {
+        let steady = measured(&[(50.0, 500.0), (50.5, 500.0)]);
+        assert!(!Goal::Speed.better(&measured(&[(51.0, 500.0), (51.0, 500.0)]), &steady));
+        assert!(Goal::Speed.better(&measured(&[(53.0, 500.0), (53.0, 500.0)]), &steady));
+        // The same 5% means nothing when the runs are 10% apart from their median.
+        assert!(!Goal::Speed.better(&measured(&[(47.7, 500.0), (58.3, 500.0)]), &steady));
+    }
+
+    #[test]
+    fn context_steps_include_the_model_maximum_and_the_current_length() {
+        let steps = [json!(8192), json!(32768), json!(65536)];
+        assert_eq!(context_steps(&steps, None, None), [8192, 32768, 65536]);
+        assert_eq!(context_steps(&steps, Some(40960), Some(20000)), [8192, 20000, 32768, 40960]);
+        assert_eq!(context_steps(&steps, Some(131072), Some(32768)), [8192, 32768, 65536]);
+    }
+
+    #[test]
+    fn requests_fall_back_to_the_defaults() {
+        let r: TuneRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!((r.goal, r.max_trials, r.repeats), (Goal::Speed, 10, 3));
+        let r: TuneRequest = serde_json::from_str(r#"{"goal":"balanced","max_trials":4}"#).unwrap();
+        assert_eq!((r.goal, r.max_trials), (Goal::Balanced, 4));
+        assert!(serde_json::from_str::<TuneRequest>(r#"{"goal":"cheapest"}"#).is_err());
+    }
+
+    #[test]
+    fn an_old_trial_record_still_reads() {
+        let t: Trial = serde_json::from_str(r#"{"values":{"batch":512},"ok":true}"#).unwrap();
+        assert!(t.ok && t.bench.is_none() && t.changed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_taken_meanwhile_ends_the_tuning_instead_of_failing_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(dir.path(), 32 << 30);
+        let tuner = Tuner {
+            progress: Reporter::new(mgr.clone(), "job".into(), State::default()),
+            mgr: mgr.clone(),
+            id: "big".into(),
+            goal: Goal::Speed,
+            repeats: 1,
+            max_trials: 5,
+            base: LoadParams::default(),
+            cancel: CancelFlag::default(),
+            trials: vec![],
+            seen: HashSet::new(),
+            context: None,
+            first_free: Default::default(),
+        };
+        let params = LoadParams::default();
+        // It fits; only the engine is missing.
+        let e = tuner.start_and_measure(&params, 1, &mut Trial::default()).await.unwrap().unwrap_err();
+        assert!(!e.to_string().contains("budget"), "{e}");
+        mgr.set_other_programs(&[("Ollama", 24 << 30)]).await;
+        let stop = tuner.start_and_measure(&params, 1, &mut Trial::default()).await.unwrap_err();
+        assert_eq!(stop, Stop::Memory);
+        // Tuning that starts in this state says what is wrong with these parameters.
+        let tuner = Tuner { first_free: Default::default(), ..tuner };
+        let e = tuner.start_and_measure(&params, 1, &mut Trial::default()).await.unwrap().unwrap_err();
+        assert!(e.to_string().contains("more than the memory budget"), "{e}");
+        assert_eq!(mgr.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn every_measured_combination_gets_a_row_in_the_request_log() {
+        let mut record = new_record("autotune", "big", EngineInfo { id: "llamacpp".into(), ..Default::default() });
+        let tried = |bench| Trial { bench, ..Default::default() };
+        record.trials = vec![tried(Some(measured(&[(50.0, 400.0)]))), tried(None), tried(Some(measured(&[(60.0, 300.0)])))];
+        let rows = log_rows(&record);
+        assert_eq!(rows.iter().map(|r| r.record.gen_tps).collect::<Vec<_>>(), [Some(50.0), Some(60.0)]);
+        assert!(rows.iter().all(|r| r.kind == Kind::Tune && r.run_id.as_ref() == Some(&record.id) && r.result == "done"));
+        assert_eq!(rows[0].caller, crate::requests::Caller::local());
+    }
 }

@@ -21,6 +21,7 @@
       <a href="#folders" data-view="folders">模型目录</a>
       <a href="#connect" data-view="connect">连接客户端</a>
       <a href="#engines" data-view="engines">推理引擎</a>
+      <a href="#usage" data-view="usage">用量</a>
       <a href="#system" data-view="system">本机状态</a>
     </nav>
     <div class="mem glass-inset">
@@ -81,6 +82,10 @@
       <div id="remotes" class="list"></div>
     </section>
 
+    <section id="view-usage" class="view hidden">
+      <div id="usage"></div>
+    </section>
+
     <section id="view-system" class="view hidden">
       <div class="glass card row">
         <b>管理器版本</b><span id="app-version">正在读取…</span>
@@ -107,9 +112,12 @@
 <script src="/js/core.js"></script>
 <script src="/js/events.js"></script>
 <script src="/js/models.js"></script>
+<script src="/js/residency.js"></script>
 <script src="/js/folders.js"></script>
 <script src="/js/drawer.js"></script>
+<script src="/js/tune.js"></script>
 <script src="/js/monitor.js"></script>
+<script src="/js/usage.js"></script>
 <script src="/js/connect.js"></script>
 <script src="/js/engines.js"></script>
 <script src="/js/system.js"></script>

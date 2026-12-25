@@ -6,15 +6,22 @@ pub mod config;
 pub mod detect;
 pub mod engine;
 pub mod events;
+mod firewall;
 mod ids;
+#[cfg(windows)]
+mod job;
+pub mod jobs;
 pub mod manager;
 pub mod monitor;
 mod open_webui;
 mod opencode;
 pub mod orphans;
+pub mod other_programs;
 pub mod process;
+pub mod prompt_cache;
 mod reasoning;
 mod remote;
+pub mod requests;
 pub mod server;
 mod sharing;
 pub mod tune;
@@ -79,6 +86,7 @@ pub async fn serve_on(
     mgr.config.write().await.gateway_port = addr.port();
     let (bind, port) = (addr.ip(), addr.port());
     tracing::info!("gateway on http://{bind}:{port}  (OpenAI: /v1, Ollama: /api, UI: /)");
+    mgr.requests.begin().await;
     tokio::spawn(manager::Manager::idle_sweeper(mgr.clone()));
     tokio::spawn(monitor::sampler(mgr.clone()));
     tokio::spawn(manager::Manager::stray_watch(mgr.clone()));
@@ -98,5 +106,6 @@ pub async fn serve_on(
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(stop).await?;
     tracing::info!("stopping models");
     mgr.unload_all().await;
+    mgr.requests.finish().await;
     Ok(())
 }

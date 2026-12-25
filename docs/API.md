@@ -7,7 +7,7 @@
 
 在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接，须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
 
-共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时返回 409 和 `error.type = "model_busy"`。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
+共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时先等一会儿，仍不空闲就返回 409、`error.type = "model_busy"` 和 `Retry-After`；要换掉的模型被钉住时返回 409 和 `model_pinned`，见[驻留时间](#驻留时间)。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
 
 ## 接口版本
 
@@ -37,6 +37,30 @@
 - 自动加载时内存预算放不下，返回 503，`error.type` 为 `lmm_error`，`error.code` 为 `not_enough_memory`（Ollama 风格接口只返回字符串说明）。状态码和以前一样，旧客户端不受影响。手动加载接口 `/lmm/models/{id}/load` 仍返回 409
 - 请求转给引擎后不再有总时长上限。引擎开始回答前（读长提示，或不流式请求的整段回答）最多等 3600 秒，和以前的总时长一样；开始回答后，连续 `stream_idle_timeout_secs` 秒（默认 600）没有新输出时，网关断开连接，监控里记为失败。流式回答不会被当成完整的回答结束
 - 浏览器跨源访问：来源在 `cors_origins` 里时，预检请求原样允许它在 `Access-Control-Request-Headers` 里列出的请求头（OpenAI、Anthropic 浏览器 SDK 会带 `x-stainless-*`、`anthropic-beta` 等），并返回 `Access-Control-Max-Age: 600` 和 `Vary: Origin`。密钥错误的 401 也带 CORS 头，网页能看到真正的原因。管理接口 `/lmm` 不提供 CORS
+
+### 驻留时间
+
+模型空闲多久后自动卸载，由下面几条按顺序决定。空闲从最后一个请求结束（或加载完成）时算起，每次自动卸载都发一条带原因的 `model_unloaded` 事件。
+
+1. **钉住的模型**不会被计时器卸载，也不会被客户端的请求换掉（返回 409 `model_pinned`，响应头 `x-should-retry: false`，本机请求的 `error.details.models` 列出是哪些；Ollama 接口只返回文字和响应头）。用户仍可手动卸载。钉住只影响已加载的模型，程序启动时不会自动加载它
+2. **用户手动加载的模型**只看它自己保存的 `idle_unload_minutes`，没设或设为 0 就一直留着。换模型时仍会被替换，和以前一样。本机的 Ollama 客户端也可以明确请求卸载它（见 [Ollama 风格](#ollama-风格)）
+3. **客户端请求触发加载的模型**先看模型自己的 `idle_unload_minutes`，没设时用全局的 `residency.idle_unload_minutes`（默认 0，不自动卸载）。模型自己设为 0 表示一直留着，全局设置和请求里的时间都不影响它，只有明确请求卸载才会卸载
+4. **请求里的 `keep_alive` 或 `ttl`** 只对客户端触发加载的模型有效，最后一个带这个字段的请求算数。本机客户端可以比全局时间长或短，但不能超过模型自己保存的时间，模型设为 0 时忽略
+
+`keep_alive` 按 Ollama 的写法：秒数、`"5m"`、`"1h30m"`，0 表示回答完就卸载，负数表示不自动卸载。`ttl` 是 LM Studio 的写法，单位为秒。两个字段在 `/v1` 和 `/api` 的推理接口上都能用，不会转给本机引擎；转发到外部服务时，`/v1` 接口原样带上。写法无效时忽略，不报错。
+
+家庭设备的权限更小：
+
+| 家庭设备的请求 | 结果 |
+| --- | --- |
+| 自己触发加载、且没有别人用过的模型，带较短的 `keep_alive` | 生效 |
+| 同上，带更长的时间或负数 | 截断到这台电脑上设置的时间；没设置时按请求的时间，负数等于没带 |
+| 别人加载的、或本机和其他设备也用过的模型 | 忽略。用 `keep_alive: 0` 请求卸载时返回 403 |
+| 钉住、取消钉住 | 不提供 |
+
+使用同一个通用密钥的设备按 IP 地址区分，单独授权的设备按设备区分。
+
+换模型时，如果当前模型还在回答，请求最多等 `residency.switch_wait_secs` 秒（默认 10，0 表示不等）。等到就继续加载，超时返回 409 `model_busy` 和 `Retry-After: 5`。不排队，也不保证先来先得。界面上的手动加载不等，直接提示。
 
 ### OpenAI 兼容
 
@@ -148,9 +172,13 @@ Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabl
 | 方法 | 路径 |
 | --- | --- |
 | GET | `/api/version`、`/api/tags`、`/api/ps` |
-| POST | `/api/show`、`/api/chat`、`/api/generate` |
+| POST | `/api/show`、`/api/chat`、`/api/generate`、`/api/embed`、`/api/embeddings` |
 
 支持流式（NDJSON）、`options` 里的常用采样参数（`temperature`、`top_p`、`top_k`、`min_p`、`seed`、`stop`、`num_predict`、`repeat_penalty`、`presence_penalty`、`frequency_penalty`；`num_ctx` 等加载参数被忽略，上下文由模型的加载参数决定）、`images`、`tools`、`format`。不支持 `/api/pull`、`/api/create` 等管理模型文件的接口。出错时按 Ollama 的格式返回字符串 `{"error":"…"}`。流式回答中途断开时，最后一行是 `{"error":"inference request failed"}`，不会以 `done: true` 结束。
+
+`/api/embed` 接受 `input`（一段文字或一组文字）和 `dimensions`，返回 `embeddings`；旧的 `/api/embeddings` 接受一个 `prompt`，返回 `embedding`。两者都转给引擎的 `/v1/embeddings`，引擎要支持嵌入（llama.cpp 需要用 `--embeddings` 启动，可写在额外命令行参数里）。`truncate` 被忽略，文字太长时返回引擎的错误。
+
+不带内容的请求按 Ollama 的约定处理：`/api/generate` 没有 `prompt`、`/api/chat` 没有 `messages`、`/api/embed` 没有 `input` 时只加载模型，返回 `done_reason: "load"`（嵌入接口返回空列表）。前两个接口再带上 `keep_alive: 0` 时卸载模型，返回 `done_reason: "unload"`；模型正在回答时返回 409，钉住或在外部服务里运行时返回 403。本机的 `/api/ps` 带 `expires_at`，不会自动卸载的模型给出约 100 年后的时间。
 
 `/api/tags` 返回可供缓存的元数据摘要。`/api/show` 返回相同的 `details`、有效的 `model_info.general.context_length` 和 `capabilities`。可调思考的模型包含 `thinking` 能力。默认值可确定时返回 `thinking.values` 和 `thinking.default`。[聊天](https://docs.ollama.com/api/chat)和[生成](https://docs.ollama.com/api/generate)均可传 `think` 选择布尔开关或模型支持的强度字符串。`null` 和省略该字段都会使用引擎默认值。引擎返回的思考内容分别放在 `message.thinking` 和 `thinking`。
 
@@ -162,13 +190,13 @@ Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabl
 
 Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multiple` 返回各实例数据库绝对路径 `candidates`。OpenCode 的 `manual` 通过 `reason` 区分 `multiple_configs`、`symlink`、`invalid_utf8`、`invalid_json`（含 `line`、`column`）、`invalid_root`、`invalid_providers`、`legacy_provider`、`duplicate_key` 和 `provider_conflict`。最后一种返回现有模型 ID `existing_models` 及与文件、路径和新配置绑定的 `takeover` 确认值。
 
-预览和加载使用相同的参数格式。例如 `{"params":{"ctx_size":32768,"mmproj_cpu":true}}` 让支持该选项的 llama.cpp 使用 32,768 上下文，并将已选用的视觉投影放到 CPU。单次加载不改配置。投影文件仍占用内存，图片处理可能明显变慢。`memory_pressure_risk` 只提示风险，不改变预算限制。非流式响应缺少引擎计时时，监控中的 `gen_tps` 为 null。
+预览和加载使用相同的参数格式。例如 `{"params":{"ctx_size":32768,"mmproj_cpu":true}}` 让支持该选项的 llama.cpp 使用 32,768 上下文，并将已选用的视觉投影放到 CPU。单次加载不改配置。投影文件仍占用内存，图片处理可能明显变慢。`memory_pressure_risk` 只提示风险，不改变预算限制。非流式响应的 `gen_tps` 只取引擎报告的值（响应里的 `timings`，或 llama.cpp 日志），都没有时为 null。
 
 所有 POST 和 PUT 都要带 `Content-Type: application/json`。浏览器只能从本程序自己的页面调用。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`。`capabilities` 按可选 ID 返回 `name`、`context`、`vision`、`efforts` 和远程压缩阈值上限 `cap` |
+| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`。`firewall` 是 Windows 防火墙的状态：`allowed`、`not_allowed`（没有放行本程序，或当前网络是公用网络）、`unknown`（查不到），收到过其他设备的请求时为 `allowed`，其他系统为 null。`capabilities` 按可选 ID 返回 `name`、`context`、`vision`、`efforts` 和远程压缩阈值上限 `cap` |
 | GET | `/lmm/sharing/recent` | 本机内存中最新 50 次共享访问，倒序返回 `started_ms`、`address`、`api`、`inference`、已核对的 `model` 和 `effort`、HTTP `status`、`result`（pending/running/done/stopped/failed）。关闭共享时清空 |
 | POST | `/lmm/sharing/devices` | `{"name":"书房","models":["model-a"]}`，开启共享后创建。名称唯一、最多 48 字符，最多 64 台。返回 `id` 和仅此一次可见的 `key`。`GET /lmm/sharing` 的 `devices` 只含 `id`、`name`、`models`；最近访问的 `device` 为请求时的设备名称 |
 | PUT | `/lmm/sharing/devices/{id}` | 同创建时的请求体，替换名称和允许的模型，保留原凭据。至少选择一个有效的共享模型。名称或范围冲突返回 409 |
@@ -181,9 +209,13 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/config/open` | `{}` 打开管理器配置目录，不接受路径参数 |
 | POST | `/lmm/updates/check` | `{}` 查询公开仓库的 GitHub Releases。只返回比当前版本新的最高版本：`{"update":{"version":"…","url":"…"}}`；没有更新时为 `{"update":null}`。正式版只检查正式更新，测试版也检查预发布版本。查询失败或超时返回 502 和 `error.code = "update_check_failed"` |
 | GET | `/lmm/memory` | 整机当前已用物理内存 `used_bytes` 和物理内存总量 `total_bytes`，单位为字节。读数不可用时 `used_bytes` 为 `null`。模型占用和预算见 `/lmm/status` |
-| GET | `/lmm/status` | 硬件、网关地址、内存使用（`memory.measured_bytes` 是引擎进程实测占用，`measured_mapped_bytes` 是其中映射进内存的模型文件，`in_use_bytes` 是估算）、`max_loaded_models`、`auto_load`、`warnings`（`system_memory_low`；`stray_engine`：没人管的引擎进程，带 `pid`、`model_id`（引擎名）、`bytes`（占的内存）、`detail`（模型文件名）；`stale_engines_stopped`：启动时停掉了上次运行留下的引擎，`detail` 是模型名，显示 10 分钟；`model_paged_out`：模型文件驻留量大幅下降，或生成停顿且引擎持续大量读盘，`bytes` 是还在内存里的，`limit_bytes` 是最多时）、引擎检测结果、已在运行的外部服务 |
+| GET | `/lmm/status` | 硬件、网关地址、内存使用（`memory.measured_bytes` 是引擎进程实测占用，`measured_mapped_bytes` 是其中映射进内存的模型文件，`in_use_bytes` 是估算，`other_programs` 是别的程序里的模型，每项有 `name` 和大约占用 `memory_bytes`，`other_programs_counted` 表示加载时是否从预算里扣除）、`max_loaded_models`、`auto_load`、`warnings`（`system_memory_low`；`stray_engine`：没人管的引擎进程，带 `pid`、`model_id`（引擎名）、`bytes`（占的内存）、`detail`（模型文件名）；`stale_engines_stopped`：启动时停掉了上次运行留下的引擎，`detail` 是模型名，显示 10 分钟；`model_paged_out`：模型文件驻留量大幅下降，或生成停顿且引擎持续大量读盘，`bytes` 是还在内存里的，`limit_bytes` 是最多时）、引擎检测结果、已在运行的外部服务 |
 | GET | `/lmm/events` | 事件流（SSE），见[事件流](#事件流)。`/lmm/events/recent` 返回最近保留的事件 |
-| PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true}`；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。`{"ui":{"theme":"dark","lan_migrated":true}}` 保存界面偏好，`theme` 为 `system`、`light` 或 `dark`。保存到 settings.json，返回新的 status。status 的 `ui` 是当前偏好，`config_schema` 是配置格式版本 `version` 和 `newer`（配置被更新版本的管理器写过） |
+| GET | `/lmm/usage` | 用量合计，见[请求记录](#请求记录) |
+| GET | `/lmm/requests` | 请求明细，见[请求记录](#请求记录) |
+| PUT | `/lmm/requests` | `{"days": 90}` 设置请求记录保留的天数（0 到 3650，0 表示退出时清空）。改短时立即删除更早的记录。返回 `retention`；记录文件打不开时返回 500 |
+| DELETE | `/lmm/requests` | `{}`；清空请求记录，测速和调参历史保留 |
+| PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true, "residency": {"idle_unload_minutes": 30, "switch_wait_secs": 10}}`，都可省略；`residency` 见[驻留时间](#驻留时间)，`idle_unload_minutes` 最大 43200，`switch_wait_secs` 最大 300，改动后已加载模型的空闲时间重新计算；`/lmm/status` 的 `residency` 是当前值；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。`{"ui":{"theme":"dark","lan_migrated":true}}` 保存界面偏好，`theme` 为 `system`、`light` 或 `dark`。保存到 settings.json，返回新的 status。status 的 `ui` 是当前偏好，`config_schema` 是配置格式版本 `version` 和 `newer`（配置被更新版本的管理器写过） |
 | GET | `/lmm/clients/compaction` | 仅限本机。返回管理器保存的 `thresholds`，以网关模型 ID 为键，单位为 token |
 | PUT | `/lmm/clients/compaction` | 仅限本机。用 `{"thresholds":{"model-a":32000,"model-b":56000}}` 更新指定模型，未列出的保持原值。`null` 停止管理该模型。目标必须为正整数、低于容量且不超过启用同步的客户端上限，越界返回 422。返回保存值和 `opencode`、`open-webui` 各自的写入状态，`off` 表示关闭同步。保存成功后若某一端写入失败，保留目标值，修复后可重新保存 |
 | POST | `/lmm/clients/opencode/export-plugin` | `{}` 将内置的 `lmm-remote.js` 导出到下载目录下的版本文件夹，返回 `path`。同内容可重复导出。已存在不同内容的同名文件或写入失败时返回 409 |
@@ -194,21 +226,25 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/rescan` | 重新检测引擎、模型和外部服务 |
 | GET | `/lmm/model-dirs` | 返回最近一次扫描的 `folders`，每项含 `path`、`source`、`state` 和去重后的主模型数 `models`、草稿数 `drafts` |
 | POST | `/lmm/model-dirs` | `{"action":"add","path":"~/Models"}` 添加目录并返回最新扫描结果。对来源为 `app` 的目录可用 `remove`，对 `folder` 可用 `pause` 或 `resume`，路径取自查询结果 |
-| GET | `/lmm/models` | 全部模型及其运行状态。来自另一台管理器的模型带有 `remote_capabilities`，包含 `context`、`efforts`、`threshold`、`vision`。未提供能力的外部模型该字段为 `null` |
+| GET | `/lmm/models` | 全部模型及其运行状态。`pinned` 表示是否钉住。本程序启动的模型带 `residency`：`loaded_by`（`user`、`client` 或 `remote`）、`idle_limit`（`secs` 和来源 `source`：`model`、`default`、`request`；不会自动卸载时为 null）、`unload_at`（没人再用时的卸载时间，Unix 秒；加载中、回答中或没有时限时为 null）。来自另一台管理器的模型带有 `remote_capabilities`，包含 `context`、`efforts`、`threshold`、`vision`。未提供能力的外部模型该字段为 `null` |
 | GET | `/lmm/models/{id}` | 单个模型，包括保存的参数、可用引擎的参数表、`effective`（下次加载实际会传的参数，`sources` 标出每项是 `saved`、`script`（来自记住的启动脚本）还是 `auto`；`script_path` 是记住的脚本；`context_source` 是上下文长度的来源：`set` 你设的、`script` 启动脚本、`fit` 按内存自动、`auto` 固定默认、`engine` 没传由引擎决定）和 `running`（正在运行的进程用的参数，没运行时是 null） |
-| POST | `/lmm/models/{id}/load` | `{"params": {...}, "make_room": false, "force": false}`；params 可省略，省略时用保存的参数。返回实例信息，`unloaded` 列出为它卸载的模型，`warnings` 列出 `over_budget`、`memory_capped`、`memory_pressure_risk` 等提示 |
+| POST | `/lmm/models/{id}/load` | `{"params": {...}, "make_room": false, "force": false, "replace_pinned": false}`；params 可省略，省略时用保存的参数。要换掉钉住的模型时返回 409 `model_pinned`，用户确认后带 `replace_pinned: true` 重试。对已加载的模型调用等于由用户接手，客户端的时限不再生效。返回实例信息，`unloaded` 列出为它卸载的模型，`warnings` 列出 `over_budget`、`memory_capped`、`memory_pressure_risk` 等提示 |
 | POST | `/lmm/models/{id}/unload` | `{}` 仅卸载空闲模型，忙时返回 409。用户确认后传 `{"force":true}` 中断请求并卸载 |
+| PUT | `/lmm/models/{id}/pin` | `{"pinned": true}` 钉住，`false` 取消。保存到 settings.json，重启和重新加载后仍有效。返回 `{"id": "…", "pinned": true}`。模型不需要已加载；外部服务的模型返回 409 |
 | GET | `/lmm/models/{id}/logs` | 引擎进程最后 500 行输出 |
 | GET/PUT | `/lmm/models/{id}/profile` | 保存的加载参数、默认采样参数、闲置卸载时间。llama.cpp 的 `load.ctx_checkpoints` 控制每槽检查点个数，`load.cache_ram` 指定额外提示缓存上限（MiB，0 关闭），`load.mmproj` 可传投影文件路径或 `auto` |
-| POST | `/lmm/models/{id}/preview` | 返回启动命令、内存估计和预算，不启动。`est_memory_bytes` 为占用估算，`required_bytes` 为启动所需预算，`budget_bytes` 为本次预算，`pressure_limited` 表示系统内存压力是否降低了上限。`kv_bytes` 为 KV 缓存估算（未知时为 null），`projector_bytes` 为选中的视觉投影文件大小。`memory_warning` 在 Apple 芯片上预估占用超过系统当前可用值（加上为了不超过 `max_loaded_models` 会先停掉的模型腾出的内存）且引擎未设内存上限时返回 `memory_pressure_risk`，其余情况为 null。加载时这个检查在停掉旧模型之后进行 |
+| POST | `/lmm/models/{id}/preview` | 返回启动命令、内存估计和预算，不启动。`est_memory_bytes` 为占用估算，`required_bytes` 为启动所需预算，`budget_bytes` 为本次预算，`pressure_limited` 表示系统内存压力是否降低了上限。`other_programs` 列出别的程序里的模型（`name`、`memory_bytes`），`other_programs_bytes` 是已经从 `budget_bytes` 里扣掉的部分。`kv_bytes` 为 KV 缓存估算（未知时为 null），`prompt_cache` 为已计入估算的提示缓存：`bytes`、`limit_mib`（-1 为不限）、`source`（`set` 用户、脚本或模型默认值给的，`engine` 引擎默认值，`auto` 默认值放不下、由管理器调小）和 `engine_default_mib`，引擎没有这种缓存时为 null。`projector_bytes` 为选中的视觉投影文件大小。`memory_warning` 在 Apple 芯片上预估占用超过系统当前可用值（加上为了不超过 `max_loaded_models` 会先停掉的模型腾出的内存）且引擎未设内存上限时返回 `memory_pressure_risk`，其余情况为 null。加载时这个检查在停掉旧模型之后进行 |
 | POST | `/lmm/models/{id}/import` | `{"command": "启动命令或整个启动脚本"}`、`{"path": "~/bin/start-model"}`（读这台电脑上的脚本，能解析 `$0` 和引入的配置文件）或 `{"scan": true}`（在正在运行的进程里找用这个模型的）；返回读出的 `engine`、`values`、`draft_model`、`extra_args`，`read`（读出的项数，和界面提示里的数一致）、`matched`（认出的参数个数，也算上值读不出的，用来判断是哪个引擎），以及 `unresolved`（用了读不出的变量的参数）。参数本身不保存；按 `path` 读成功时会记住这个脚本（`remembered: true`），以后加载时没保存的参数从它读 |
 | DELETE | `/lmm/models/{id}/script` | `{}`；不再从记住的启动脚本读参数 |
-| GET | `/lmm/models/{id}/monitor?logs_since=N&recent=N` | 实时监控：`active`、`live`（进行中的请求：`phase` 是 `prompt` 读提示或 `generating` 生成中，`elapsed_ms`、`tokens`、`ttft_ms`、`gen_tps`（首字以来的平均）、`current_tps`（最近 5 秒，停住时为 0）、`prompt_estimate`，最早一个请求还带 llama.cpp 日志里的 `prompt_done`/`prompt_total`）、`paged_out`（`in_memory_bytes`、`peak_bytes`，模型文件被挤出内存时才有）、`slots`、`queued`、`totals`、`last`、`recent`（最近的请求，含首字时间、生成和读提示速度、出错和中途停止）、`process`（最近一次采样）、`resources`（每 2 秒一个点，保留最近 150 个点，字段见下文）、`context`（`size`、`source`、`set`、`engine_reported`、`model_max`、`last_tokens`）、`logs`（`lines`，`next` 传回 `logs_since` 只拿新行） |
-| POST | `/lmm/models/{id}/bench` | 对已加载的模型测速，返回任务 id |
-| POST | `/lmm/models/{id}/autotune` | `{"goal": "speed" 或 "context", "max_trials": 10}`，模型要先卸载，返回任务 id |
-| GET | `/lmm/jobs/{id}` | 任务进度和结果 |
+| GET | `/lmm/models/{id}/monitor?logs_since=N&recent=N` | 实时监控：`active`、`live`（进行中的请求：`phase` 是 `prompt` 读提示或 `generating` 生成中，`elapsed_ms`、`tokens`、`ttft_ms`、`gen_tps`（首字以来的平均）、`current_tps`（最近 5 秒，停住时为 0）、`prompt_estimate`，最早一个请求还带 llama.cpp 日志里的 `prompt_done`/`prompt_total`）、`paged_out`（`in_memory_bytes`、`peak_bytes`，模型文件被挤出内存时才有）、`slots`、`queued`、`totals`、`last`、`recent`（这个模型最近的请求，含以前加载时的，字段同 `/lmm/requests`；`totals` 和 `last` 只算这次加载）、`process`（最近一次采样）、`resources`（每 2 秒一个点，保留最近 150 个点，字段见下文）、`context`（`size`、`source`、`set`、`engine_reported`、`model_max`、`last_tokens`）、`logs`（`lines`，`next` 传回 `logs_since` 只拿新行） |
+| POST | `/lmm/models/{id}/bench` | 对已加载的模型测速，返回任务 id。可传 `{"repeats": 3}`，见[测速和自动调参](#测速和自动调参) |
+| POST | `/lmm/models/{id}/autotune` | `{"goal": "speed", "max_trials": 10, "repeats": 3}`，模型要先卸载，返回任务 id。见[测速和自动调参](#测速和自动调参) |
+| GET | `/lmm/models/{id}/tune-history` | `records`：这个模型（含它以前的 ID）的测速和调参记录，新的在前，每个模型最多保留 30 条 |
+| GET | `/lmm/jobs` | `jobs`：本次运行的全部任务，新的在前，每项含 `id`、`kind`、`model_id`、`status`、`started_at` |
+| GET | `/lmm/jobs/{id}` | 任务进度和结果。`status` 是 `running`、`done`、`failed` 或 `cancelled` |
+| POST | `/lmm/jobs/{id}/cancel` | `{}`；取消测速或调参。引擎停止后任务变成 `cancelled`。已经结束返回 409 `job_not_running`，引擎测试不能取消，返回 409 `job_not_cancellable` |
 | GET | `/lmm/strays` | 没人管的引擎进程（父进程已经不在了）：`pid`、`engine_id`、`engine_name`、`memory_bytes`、`command_line`、`model_file` |
-| POST | `/lmm/strays/{pid}/stop` | `{}`；先重新确认它还是没人管的引擎，再停止（Ctrl+C，3 秒后 SIGTERM，10 秒后强制结束）。不是的话返回 409 |
+| POST | `/lmm/strays/{pid}/stop` | `{}`；先重新确认它还是没人管的引擎，再停止（Ctrl+C，3 秒后 SIGTERM，10 秒后强制结束；Windows 上直接结束它和它启动的进程）。不是的话返回 409 |
 | GET | `/lmm/engines` | `status` 和 `installed` 保留已配置引擎的状态和完整描述。与 `/lmm/status` 一样，`discovered` 单独列出启动或重新检测时发现的其他程序，每项包含 `id`、`name`、`path`、向导预设 `preset`、建议地址 `base_url`（本机预设为 null）。`cli_only` 表示仅找到配套命令行工具。`service_status` 是默认地址的自动探测结果，取值为 `unchecked`、`unreachable`、`auth_required`、`invalid_response` 或 `online`，本机预设为 null。有效的空列表也算在线。服务类型不再按端口推断 |
 | POST | `/lmm/engines/validate` | `{"toml": "..."}` 检查描述文件 |
 | POST | `/lmm/engines` | `{"toml": "..."}` 或 `{"manifest": {...}}`，可带 `program_path`（填路径设置程序，空字符串清除，不带则不变）和 `replaces`（修改时原来的 id）。保存到配置目录并重新检测 |
@@ -233,10 +269,11 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 加载时的内存处理：
 
-- `max_loaded_models` 默认是 1：加载新模型时，先卸载最久没用的模型，再加载
-- 允许多个模型时，内存预算放不下会返回 409，`error.type` 是 `not_enough_memory`，`error.details` 里有 `needed_bytes`、`in_use_bytes`、`budget_bytes` 和 `would_unload`（卸载哪些模型就放得下；为空表示卸载全部也放不下）
-- 带 `"make_room": true` 重试会先卸载 `would_unload` 里的模型；带 `"force": true` 会不管预算直接加载，实例带 `over_budget` 警告
+- `max_loaded_models` 默认是 1：加载新模型时，先卸载别的模型，再加载。顺序是加载失败的、最久没用的，最后才轮到钉住的（要先确认，见 `model_pinned`）
+- 允许多个模型时，内存预算放不下会返回 409，`error.type` 是 `not_enough_memory`，`error.details` 里有 `needed_bytes`、`in_use_bytes`、`budget_bytes` 和 `would_unload`（卸载哪些模型就放得下；为空表示卸载全部也放不下）、`reserved_bytes`（`in_use_bytes` 里正在调参或试启动的引擎占的部分；大于 0 表示等它结束或取消它就放得下），以及 `other_programs`（已从 `budget_bytes` 里扣除的别的程序，没有时为空）
+- 带 `"make_room": true` 重试会先卸载 `would_unload` 里的模型，其中有钉住的时返回 409 `model_pinned`，确认后再加 `replace_pinned: true`；带 `"force": true` 会不管预算直接加载，实例带 `over_budget` 警告
 - splash 这类按 `--max-memory` 运行的引擎，分到的上限少于它想要的一半时，也算放不下
+- 别的程序（Ollama、LM Studio、手动启动的 llama-server 等）里的模型会从预算里扣除，只算占 1 GiB 以上的进程，`config.toml` 里 `count_other_programs = false` 可以关掉。管理器只读取占用，不会让它们卸载。程序名和占用只出现在本机的 `/lmm` 接口和本机客户端的错误说明里，家庭设备只收到 `not_enough_memory` 和固定文字
 - 没人管的引擎（`stray_engine`）占的内存也算在已用里：它们映射的模型文件在系统看来是“可用”的缓存，不算进去就会以为放得下
 
 加载参数（`params` 和 profile 里的 `load`）：
@@ -253,6 +290,65 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 `draft_model` 可以是 `auto`（用检测到的同系列草稿模型）、`none`、草稿模型的 id，或一个路径或 Hugging Face 引用。
 其余键对应引擎描述文件里 `[[params]]` 的 `key`。
+
+### 测速和自动调参
+
+同一时间只运行一个测速或调参任务，再开一个返回 409 `tune_busy`，`error.details` 给出正在运行的 `job`、`kind`、`model_id`。请求体可以省略，所有字段都有默认值；格式不对返回 400 `invalid_request`。任务不存在时，查询和取消返回 404 `unknown_job`。
+
+| 字段 | 说明 |
+| --- | --- |
+| `goal` | 调参目标：`speed` 生成速度（默认）、`ttft` 首个 token 的等待时间、`balanced` 两者各占一半（相对变化的几何平均）、`context` 能加载的最长上下文 |
+| `max_trials` | 最多尝试几组参数，1 到 40，默认 10 |
+| `repeats` | 每组最多测几次，1 到 5，默认 3。前两次的生成速度相差不超过 3%、首个 token 不超过 5% 时不测第三次。`context` 只测一次 |
+| `base` | 起始参数，默认是下次加载会用的参数 |
+
+每组先发一个不计入结果的短请求预热，再用固定的提示词测速，取各次的中位数。提示词开头每次不同，避免命中引擎的提示缓存。一组参数要比目前最好的一组好 2% 以上，并且超过测量本身的波动，才会被选中。启动命令和已测过的完全相同的组合会跳过。调参只给建议，不改保存的参数；要采用时由客户端把最好那组的 `changed` 合并进 `PUT /lmm/models/{id}/profile` 的 `load`。起始参数没有固定上下文时，后面各组都用第一组自动得到的长度，保证可比。`context` 从现在的长度开始往上试，现在的长度加载不了才往下试。
+
+运行时 `GET /lmm/jobs/{id}` 的 `detail` 是当前状态：`phase`（`loading`、`warmup`、`measuring`、`stopping`）、`trial`（第几组，测速为 0）、`planned`（最多几组）、`run`（第几次）、`repeats`、`changed`（这一组改了什么）、`trials`（已测完的各组）、`best_index`，以及 `goal` 和 `engine`。
+
+调参的 `result` 和历史记录是同一个结构，另外带 `best_trial`（`trials` 里最好的那组）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id`、`kind`、`model_id`、`at`、`status`、`app_version` | 记录 ID、`bench` 或 `autotune`、测量时的模型 ID、结束时间（秒）、`done`、`cancelled` 或 `interrupted`（提前结束，任务本身的状态仍是 `done`；`interrupted_by` 是 `loaded`，中途有客户端加载了这个模型，或 `memory`，开始时有的内存被别的模型或程序占了）、管理器版本 |
+| `engine` | `id`、`name`、`version`（引擎没报告版本时为 null） |
+| `goal`、`base`、`best`、`best_index`、`gain` | 目标、起始参数、最好的一组参数、它在 `trials` 里的位置、按目标算比起始参数好多少（1.12 是好 12%） |
+| `complete` | 还有没试的值时为 false（到了 `max_trials`、被取消或被打断） |
+| `base_context` | 目标是 `context` 时，起始参数的上下文长度 |
+| `trials` | 每组的 `changed`、`values`、`draft_model`、`context`、`ok`、`error`、`est_memory_bytes`、`load_secs`、`gain` 和 `bench`。第一组是起始参数（`context` 除外） |
+| `params`、`bench` | 只有测速记录有：模型当时的加载参数和测量结果 |
+
+一次测量（`bench`；测速任务的 `result` 是同样的内容，另外带 `record_id` 和 `engine`）含中位数 `decode_tps`、`ttft_ms`、`total_ms`、`prefill_tps`、`prompt_tokens`、`completion_tokens`、`draft_acceptance`，各次的原始值 `runs`，波动 `decode_noise`、`ttft_noise`（占中位数的比例），以及引擎进程树的峰值内存 `peak_memory_bytes`（和监控的算法一致，每秒采样一次；Windows 另有 `peak_vram_bytes`）。取消测速时没有结果，也不留记录。
+
+### 请求记录
+
+用量和监控共用一张表，测速和调参的每组结果也各写一行。只记来源设备、模型、token 数、速度和状态码，不记对话内容，只有本机管理接口能读。
+
+`GET /lmm/usage?since_ms=&until_ms=&utc_offset_min=540` 返回一段时间的合计，参数都可省略。`since_ms` 含、`until_ms` 不含；`utc_offset_min` 是和 UTC 相差的分钟数，用来按本地日期分天。
+
+| 字段 | 说明 |
+| --- | --- |
+| `totals` | 合计 |
+| `by_day[]` | 每天的合计，带 `day`（`2026-12-25`），从早到晚，没有请求的日子不列 |
+| `by_model[]` | 每个模型的合计，带 `model_id`。改过名的模型，旧 ID 的请求算在新 ID 下 |
+| `by_device[]` | 每台设备的合计，带 `origin`（`local` 本机、`lan` 家庭设备）、`device_id`、`device`。`lan` 且没有 `device_id` 的是用通用密钥的设备 |
+| `retention` | `days`、`max_rows`、现有行数 `rows`、最早一条 `oldest_ms`、`saved`（false 表示文件不可用，只存在内存里） |
+
+每个合计都有 `requests`、`failed`、`stopped`、`prompt_tokens`、`cached_tokens`、`completion_tokens`、`gen_tps`（输出 token 总数除以生成总时间，只算知道速度的请求）、`ttft_ms`（流式请求的平均首字时间）和 `last_ms`。
+
+`GET /lmm/requests` 返回 `requests`（新的在前）和 `next`（下一页传给 `before`，没有更多时为 null）。可用 `model`、`origin`、`device_id`、`result`、`kind`、`run_id`、`since_ms`、`until_ms`、`before`、`limit`（默认 50，最多 500）筛选。
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | 递增的编号 |
+| `kind`、`run_id` | `request`（客户端请求）、`test`（测试对话，`run_id` 即 `test_id`）、`bench`（测速）、`tune`（调参试跑）；后两种的 `run_id` 是[历史记录](#测速和自动调参)的 `id`。不传 `kind` 和 `run_id` 时只返回前两种 |
+| `model_id`、`engine_id` | 请求时的模型 ID 和引擎。网关自己拒绝的请求没有引擎，为空字符串 |
+| `origin`、`device_id`、`device` | 来源，设备名称是请求时的 |
+| `result`、`status` | `done`、`failed` 或 `stopped`（客户端中途停止）；HTTP 状态码，0 表示引擎没有响应 |
+| `started_ms`、`duration_ms`、`ttft_ms` | 开始时间、耗时、首字时间（不流式时为 null）。都不含等模型加载的时间，网关拒绝的请求除外 |
+| `prompt_tokens`、`cached_tokens`、`completion_tokens` | `prompt_tokens` 含缓存命中的部分。`approx_prompt`、`approx_tokens` 为 true 时是估算 |
+| `prompt_tps`、`gen_tps` | 读提示和生成速度，不知道时为 null |
+| `error` | 出错说明。引擎的原文只在内存里保留最近 200 条，之后是 `HTTP 400` 这样的通用说明 |
 
 ### 事件流
 
@@ -272,17 +368,20 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 | --- | --- | --- |
 | `connected` | 每次连上时的第一条，不保存 | `data.boot`、`data.version`；`id` 是连上时最新的事件 id |
 | `resync` | 无法补发漏掉的事件（id 来自上一次运行、太旧或格式不对），或客户端读得太慢被挤掉。不保存 | 收到后应重新读取完整状态。读得太慢时它的 `id` 是当时最新的，后面可能还跟着几条序号更小的事件，可以忽略 |
-| `model_loading` | 开始加载 | `request`（本机）或 `remote_request`（家庭设备触发）；`data.engine_id`、`data.estimated_bytes`、`data.unloaded`（为它卸载的模型） |
+| `model_loading` | 开始加载 | `request`（本机）或 `remote_request`（家庭设备触发）；`data.engine_id`、`data.estimated_bytes`、`data.prompt_cache`（同预览接口）、`data.unloaded`（为它卸载的模型） |
 | `model_ready` | 加载完成 | |
 | `model_failed` | 加载失败或运行中出错 | `load`（加载失败）、`fatal_log`（日志里出现致命错误）、`exited`（引擎退出） |
 | `model_unloading` | 开始停止引擎（最多约 15 秒），之后是 `model_unloaded` | 同 `model_unloaded` |
-| `model_unloaded` | 模型卸载 | `user`（手动或点“清除”）、`cleared`（重新加载前清掉了失败的实例）、`replaced`（达到 `max_loaded_models`，给别的模型让位）、`make_room`（为别的模型腾内存）、`idle`（超过闲置时间）、`quit`（程序退出） |
+| `model_unloaded` | 模型卸载 | `user`（手动或点“清除”）、`cleared`（重新加载前清掉了失败的实例）、`replaced`（达到 `max_loaded_models`，给别的模型让位）、`make_room`（为别的模型腾内存）、`idle`（超过你设置的闲置时间）、`keep_alive`（超过客户端请求的时间）、`client_request`（Ollama 客户端请求卸载）、`quit`（程序退出）。`idle` 和 `keep_alive` 带 `data.idle_limit`（`secs`、`source`）和 `data.loaded_by` |
+| `model_pinned`、`model_unpinned` | 钉住、取消钉住 | |
+| `residency_changed` | 客户端的 `keep_alive` 或 `ttl` 改变了模型的驻留时间 | 新的时限从 `GET /lmm/models` 读取 |
+| `switch_refused` | 客户端要换模型但被拒绝 | `busy`（等到超时当前模型仍在回答）、`pinned`（当前模型钉住了）；`model_id` 是客户端要的模型，`data.remote`、`data.waited_ms` |
 | `model_id_aliased` | 改名或挪动的模型换了 ID，旧 ID 成为别名 | `model_id` 是新 ID，`data.alias` 是旧 ID |
 | `models_changed` | 模型列表可能变了 | `rescan`（重新检测）、`folders`（模型目录变更）、`remote`（已连接服务的模型列表变了） |
 | `profile_changed` | 保存了某个模型的设置 | |
-| `settings_changed` | `PUT /lmm/settings` 之后 | `data.auto_load`、`data.max_loaded_models` |
+| `settings_changed` | `PUT /lmm/settings` 之后 | `data.auto_load`、`data.max_loaded_models`、`data.residency` |
 | `strays_changed` | 没人管的引擎进程有增减 | `data.count` |
-| `job_started`、`job_progress`、`job_finished` | 测速、自动调参、引擎测试 | `bench`、`autotune`、`engine_test`；`job_progress` 的 `message` 是进度行；`job_finished` 的 `data.status` 是 `done` 或 `failed`，结果仍从 `GET /lmm/jobs/{id}` 读取 |
+| `job_started`、`job_progress`、`job_finished` | 测速、自动调参、引擎测试 | `bench`、`autotune`、`engine_test`；`job_progress` 的 `message` 是进度行，测速和调参进入下一步时带 `data.phase`、`trial`、`planned`、`run`、`repeats`；`job_finished` 的 `data.status` 是 `done`、`failed` 或 `cancelled`，结果仍从 `GET /lmm/jobs/{id}` 读取 |
 
 管理器在内存里保留最近 512 条。断线重连时用 `Last-Event-ID` 请求头（浏览器的 `EventSource` 会自动带上）或 `?last_id=` 参数传回最后收到的 id，先收到 `connected`，再收到漏掉的事件，之后是新事件。漏掉的超过 512 条或管理器重启过时，收到一条 `resync`。新连接不补发旧事件。连接空闲时每 15 秒发一行注释保持连接。程序退出时管理器会先关闭所有事件流。
 

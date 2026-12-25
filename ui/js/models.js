@@ -2,7 +2,7 @@
 // The model list: routing, system memory, status and warnings, model cards, loading and unloading.
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
-const TITLES = { models: "模型", folders: "模型目录", connect: "连接客户端", engines: "推理引擎", system: "本机状态" };
+const TITLES = { models: "模型", folders: "模型目录", connect: "连接客户端", engines: "推理引擎", usage: "用量", system: "本机状态" };
 function route() {
   const v = (location.hash || "#models").slice(1);
   const view = TITLES[v] ? v : "models";
@@ -15,6 +15,7 @@ function route() {
   else $("#sharing")?.replaceChildren();
   if (view === "engines") renderEngines();
   if (view === "folders") refreshFolders();
+  if (view === "usage") renderUsage();
   if (view === "system") renderSystem();
 }
 window.addEventListener("hashchange", route);
@@ -59,6 +60,7 @@ async function refreshStatus() {
     lines.push("模型占用 0 GiB");
   }
   lines.push(`模型内存预算 ${gb(m.budget_bytes)}`);
+  if (m.other_programs?.length) lines.push(`其他程序的模型：${programsText(m.other_programs)}${m.other_programs_counted ? "，加载时会从预算里扣除" : ""}`);
   $(".mem").title = lines.join("\n");
   const available = $("#system-available");
   if (available) available.textContent = gb(m.available_bytes);
@@ -208,7 +210,7 @@ function modelCard(m) {
       ${m.mmproj ? "<span>视觉</span>" : ""}
     </div>
     ${!inst && !canRun ? `<div class="small muted">未找到兼容引擎，请先设置程序路径。</div>` : ""}
-    ${err}${live}
+    ${err}${live}${residencyLine(m)}
     <div class="row model-actions">${stateHtml}<span class="spacer"></span>
       ${inst ? `<button class="btn ghost" data-act="monitor" data-id="${esc(m.id)}">监控</button>` : ""}${m.external ? "" : `<button class="btn ghost" data-act="open" data-id="${esc(m.id)}">调参</button>`}${btn}</div>
   </div>`;
@@ -247,7 +249,7 @@ function gpuHint(gpu) {
 }
 
 async function loadModel(id, params, opts = {}) {
-  if (status?.hardware?.gpu && !opts.force && !opts.make_room) {
+  if (status?.hardware?.gpu && !opts.force && !opts.make_room && !opts.replace_pinned) {
     const preview = await api(`/lmm/models/${encodeURIComponent(id)}/preview`, { body: { params } });
     if (preview.gpu?.over_budget && !await ask(gpuHint(preview.gpu), [{ label: "仍然加载", value: true }])) {
       throw new Error("已取消加载");
@@ -260,20 +262,26 @@ async function loadModel(id, params, opts = {}) {
       ? `已卸载 ${swapped.join("、")}，正在加载 ${id}`
       : "正在加载…", 4500);
   } catch (err) {
+    if (err.type === "model_pinned" && !opts.replace_pinned) {
+      if (await confirmReplacePinned(err.details)) return loadModel(id, params, { ...opts, replace_pinned: true });
+      throw new Error("已取消加载");
+    }
     if (err.type !== "not_enough_memory" || opts.force || opts.make_room) {
       const hint = loadHint(err.message);
       if (hint) throw new Error(hint);
       throw err;
     }
     const d = err.details;
-    const head = `内存不够：${id} 需要约 ${gb(d.needed_bytes)}，现在已用 ${gb(d.in_use_bytes)}，上限 ${gb(d.budget_bytes)}。`;
+    const head = `内存不够：${id} 需要约 ${gb(d.needed_bytes)}，现在已用 ${gb(d.in_use_bytes)}，上限 ${gb(d.budget_bytes)}。${d.other_programs?.length ? `\n\n${programsText(d.other_programs)}，已从上限里扣除。在那边卸载模型后再加载，就能用上这部分内存。` : ""}`;
     const force = { label: "仍然加载", value: "force", danger: true };
     const choice = d.would_unload.length
       ? await ask(`${head}\n\n可以先卸载 ${d.would_unload.join("、")} 再加载。仍然加载可能会用到交换空间，速度很慢。`,
           [{ label: "卸载后加载", value: "make_room", primary: true }, force])
+      : d.reserved_bytes
+      ? await ask(`${head}\n\n正在进行的调参或引擎测试占了 ${gb(d.reserved_bytes)}，等它结束或先取消它就能加载。仍然加载可能会用到交换空间，速度很慢。`, [force])
       : await ask(`${head}\n\n即使卸载其他模型也放不下，可以在调参页调小上下文长度。仍然加载可能会用到交换空间，速度很慢。`, [force]);
-    if (choice === "make_room") return loadModel(id, params, { make_room: true });
-    if (choice === "force") return loadModel(id, params, { force: true });
+    if (choice === "make_room") return loadModel(id, params, { ...opts, make_room: true });
+    if (choice === "force") return loadModel(id, params, { ...opts, force: true });
     throw new Error("已取消加载");
   }
 }

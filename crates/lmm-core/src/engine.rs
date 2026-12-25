@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::config::{AppConfig, LoadParams};
 use crate::detect::{CatalogEntry, ModelFormat};
+use crate::prompt_cache::{CacheRule, PromptCache};
 
 pub(crate) const BUILTIN: &[(&str, &str)] =
     &[("llamacpp.toml", include_str!("../../../engines/llamacpp.toml")), ("splash.toml", include_str!("../../../engines/splash.toml"))];
@@ -70,6 +71,22 @@ pub struct EngineManifest {
     pub maps_model_file: bool,
     #[serde(default)]
     pub no_mmap_flags: Vec<String>,
+    /// How to ask the engine to exit over HTTP. Used only where Ctrl+C can't reach the
+    /// engine (Windows); without it the engine is ended at once there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_stop: Option<HttpStop>,
+}
+
+/// An engine's exit request: `POST {path}` on the engine's port.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpStop {
+    pub path: String,
+    /// Flags that turn the request on, added to the start command.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Leave the request (and `args`) out when this flag is missing from `--help`.
+    #[serde(default)]
+    pub requires: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,11 +180,14 @@ pub struct MemInfo {
     pub total_bytes: u64,
     /// Budget still free for the model being loaded.
     pub free_budget_bytes: u64,
+    /// The part of that budget cached prompts may use, when it is less than the whole:
+    /// loaded models' caches may still grow, and other apps hold memory too.
+    pub cache_room_bytes: Option<u64>,
 }
 
 impl MemInfo {
     pub fn total(total_bytes: u64) -> Self {
-        Self { total_bytes, free_budget_bytes: total_bytes }
+        Self { total_bytes, free_budget_bytes: total_bytes, ..Default::default() }
     }
 }
 
@@ -258,6 +278,16 @@ pub struct ParamSpec {
     /// The value caps the engine's memory use; the app then counts this much for the model.
     #[serde(default)]
     pub memory_limit: bool,
+    /// The value caps a prompt cache in MiB that the engine keeps beside the model
+    /// (0 turns it off, -1 is no cap); see `prompt_cache`.
+    #[serde(default)]
+    pub prompt_cache: bool,
+    /// What the engine uses when the flag isn't passed, if its `--help` doesn't say.
+    #[serde(default)]
+    pub engine_default: Option<i64>,
+    /// Flags that make this parameter meaningless (e.g. an embedding server has no prompt cache).
+    #[serde(default)]
+    pub unused_with: Vec<String>,
     /// Other spellings of the flag (e.g. "--ctx-size" for "-c"), recognised when importing a command.
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -303,6 +333,12 @@ impl InstalledEngine {
     }
     pub fn id(&self) -> &str {
         &self.manifest.id
+    }
+
+    /// The exit request to use on this system, if the installed version has it. Unix
+    /// engines get Ctrl+C instead, so nothing changes in their start command.
+    fn http_stop(&self, unix: bool) -> Option<&HttpStop> {
+        self.manifest.http_stop.as_ref().filter(|s| !unix && s.requires.as_deref().is_none_or(|flag| self.supports(flag)))
     }
 
     /// Resolve once, before fitting the context, so the budget uses the same KV
@@ -711,13 +747,18 @@ pub struct LaunchSpec {
     pub context_source: &'static str,
     /// Memory cap passed to the engine, if any.
     pub memory_limit: Option<u64>,
-    /// Estimate including local draft, projector, KV and runtime overhead, before any explicit memory cap.
+    /// Estimate including local draft, projector, KV, prompt cache and runtime overhead, before any explicit memory cap.
     pub uncapped_bytes: u64,
     pub kv_bytes: Option<u64>,
+    /// Memory for cached prompts, when the engine keeps such a cache.
+    pub prompt_cache: Option<PromptCache>,
     pub projector_bytes: u64,
     pub fatal_logs: Vec<String>,
     /// Model files the engine maps into memory (see EngineManifest::maps_model_file).
     pub mapped_files: Vec<PathBuf>,
+    /// Path that makes the engine exit by itself (see EngineManifest::http_stop); None
+    /// where the engine gets Ctrl+C or has no such request.
+    pub stop_path: Option<String>,
 }
 
 impl LaunchSpec {
@@ -862,6 +903,7 @@ pub fn build_launch(
     }
     let projector_bytes = projector.as_ref().and_then(|p| p.metadata().ok()).filter(|m| m.is_file()).map_or(0, |m| m.len());
     let weights = entry.size_bytes.saturating_add(draft_size).saturating_add(projector_bytes);
+    let cache_rule = CacheRule::find(engine, params);
     let mut context: Option<u64> = None;
     let mut context_source = "engine";
     // Resolve a user cap before dependent automatic values, independent of
@@ -908,7 +950,7 @@ pub fn build_launch(
                 });
                 let fitted = if rule.fit && is_context {
                     let max = entry.gguf.as_ref().and_then(|g| g.context_length);
-                    fit_with_weights(entry, params, &p.tune, allocation, weights, preferred.or(max))
+                    fit_with_weights(entry, params, &p.tune, allocation, weights, cache_rule.as_ref(), preferred.or(max))
                 } else {
                     None
                 };
@@ -979,7 +1021,16 @@ pub fn build_launch(
             args.push(subst(a, Some(&v))?);
         }
     }
-    let (uncapped_bytes, kv_bytes) = estimate_for_context(entry, params, weights, context);
+    let http_stop = engine.http_stop(cfg!(unix));
+    args.extend(http_stop.iter().flat_map(|s| s.args.iter().cloned()));
+    let (mut uncapped_bytes, kv_bytes) = estimate_for_context(entry, params, weights, context);
+    let prompt_cache = cache_rule.map(|rule| {
+        let room = (mem.total_bytes > 0).then(|| mem.free_budget_bytes.min(mem.cache_room_bytes.unwrap_or(u64::MAX)));
+        let (cache, flags) = rule.settle(uncapped_bytes, kv_bytes.unwrap_or(0), room);
+        args.extend(flags);
+        uncapped_bytes = uncapped_bytes.saturating_add(cache.bytes);
+        cache
+    });
     if engine.manifest_source == "builtin" {
         for arg in &params.extra_args {
             let flag = arg.split('=').next().unwrap_or_default();
@@ -1042,9 +1093,11 @@ pub fn build_launch(
         memory_limit,
         uncapped_bytes,
         kv_bytes,
+        prompt_cache,
         projector_bytes,
         fatal_logs: m.fatal_logs.clone(),
         mapped_files,
+        stop_path: http_stop.map(|s| s.path.clone()),
     })
 }
 
@@ -1136,7 +1189,7 @@ fn kv_cache_bytes(entry: &CatalogEntry, params: &LoadParams, ctx: u64) -> Option
 /// layout or the budget isn't known.
 pub fn fit_context(entry: &CatalogEntry, params: &LoadParams, steps: &[Value], mem: MemInfo) -> Option<u64> {
     let max = entry.gguf.as_ref()?.context_length;
-    fit_with_weights(entry, params, steps, mem, entry.size_bytes, max)
+    fit_with_weights(entry, params, steps, mem, entry.size_bytes, None, max)
 }
 
 fn fit_with_weights(
@@ -1145,6 +1198,7 @@ fn fit_with_weights(
     steps: &[Value],
     mem: MemInfo,
     weights: u64,
+    cache: Option<&CacheRule>,
     max: Option<u64>,
 ) -> Option<u64> {
     let max = max.filter(|n| *n > 0)?;
@@ -1158,7 +1212,10 @@ fn fit_with_weights(
     cands.sort_unstable();
     cands.dedup();
     let fits = |c: u64| {
-        kv_cache_bytes(entry, params, c).is_some_and(|kv| estimate_bytes(weights, kv).saturating_add(1 << 30) <= mem.free_budget_bytes)
+        kv_cache_bytes(entry, params, c).is_some_and(|kv| {
+            let cached = cache.map_or(0, |rule| rule.set_bytes(kv));
+            estimate_bytes(weights, kv).saturating_add(cached).saturating_add(1 << 30) <= mem.free_budget_bytes
+        })
     };
     // The smallest step is the floor even if it doesn't fit; the load check reports memory.
     let best = cands.iter().rev().copied().find(|c| fits(*c)).unwrap_or(cands[0]);
@@ -1241,7 +1298,8 @@ pub fn params_from_args(m: &EngineManifest, args: &[String]) -> ParsedArgs {
         }
     }
     // The app's own flags, e.g. --port {port} or --model-dir {model_dir_or_file}.
-    for list in [&m.args, &m.path_args] {
+    let stop_args = m.http_stop.as_ref().map(|s| &s.args);
+    for list in [&m.args, &m.path_args].into_iter().chain(stop_args) {
         for (f, takes) in flags_in(list) {
             flags.push((f, Kind::Skip, takes));
         }
@@ -1630,11 +1688,14 @@ pub fn validate_manifest(text: &str) -> Result<EngineManifest> {
     if !m.health_path.starts_with('/') {
         bail!("health_path must start with /");
     }
+    if m.http_stop.as_ref().is_some_and(|s| !s.path.starts_with('/')) {
+        bail!("http_stop.path must start with /");
+    }
     Ok(m)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1785,7 +1846,7 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         assert_eq!(p.unresolved, vec!["--sleep-idle-seconds".to_string()]);
     }
 
-    fn installed(id: &str, help: &str) -> InstalledEngine {
+    pub(crate) fn installed(id: &str, help: &str) -> InstalledEngine {
         let text = BUILTIN.iter().find(|(n, _)| n.starts_with(id)).unwrap().1;
         InstalledEngine {
             manifest: toml::from_str(text).unwrap(),
@@ -1799,7 +1860,7 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         }
     }
 
-    fn entry() -> CatalogEntry {
+    pub(crate) fn entry() -> CatalogEntry {
         CatalogEntry {
             id: "gemma-4-26b".into(),
             display_name: "Gemma 4".into(),
@@ -1933,7 +1994,7 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         p.values.insert("offline".into(), true.into());
         let d = draft.display().to_string();
         // Nothing else loaded: the whole budget (85% of 24 GB) is free.
-        let mem = MemInfo { total_bytes: 24 * GB, free_budget_bytes: 24 * GB * 85 / 100 };
+        let mem = MemInfo { total_bytes: 24 * GB, free_budget_bytes: 24 * GB * 85 / 100, ..Default::default() };
         let spec = build_launch(&eng, &e, &p, Some(&d), 18185, mem).unwrap();
         let wd = w.display().to_string();
         let mm = w.join("mmproj-BF16.gguf").display().to_string();
@@ -1978,7 +2039,7 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
     fn splash_shrinks_to_fit_beside_another_model() {
         let eng = installed("splash", "");
         // 5 GiB of budget left after another model.
-        let mem = MemInfo { total_bytes: 24 * GB, free_budget_bytes: 5 * GB };
+        let mem = MemInfo { total_bytes: 24 * GB, free_budget_bytes: 5 * GB, ..Default::default() };
         let spec = build_launch(&eng, &entry(), &LoadParams::default(), None, 1, mem).unwrap();
         assert!(spec.args.windows(2).any(|w| w == ["--max-memory", "5120M"]), "{:?}", spec.args);
         assert!(spec.args.windows(2).any(|w| w == ["--expert-memory", "2560M"]), "{:?}", spec.args);
@@ -2130,7 +2191,7 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         });
         let mut p = LoadParams::default();
         p.values.insert("cache_type".into(), "q8_0".into());
-        let roomy = MemInfo { total_bytes: 24 * GB, free_budget_bytes: 24 * GB * 85 / 100 };
+        let roomy = MemInfo { total_bytes: 24 * GB, free_budget_bytes: 24 * GB * 85 / 100, ..Default::default() };
         let spec = build_launch(&eng, &e, &p, None, 1, roomy).unwrap();
         assert_eq!((spec.context, spec.context_source), (Some(51200), "fit"));
         let splash = installed("splash", "--max-context");
@@ -2138,11 +2199,12 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         e.gguf.as_mut().unwrap().architecture = Some("qwen4".into());
         let spec = build_launch(&eng, &e, &p, None, 1, roomy).unwrap();
         assert_eq!((spec.context, spec.context_source), (Some(131072), "fit"));
-        let tight = MemInfo { total_bytes: 24 * GB, free_budget_bytes: 18 * GB };
+        let tight = MemInfo { total_bytes: 24 * GB, free_budget_bytes: 18 * GB, ..Default::default() };
         let spec = build_launch(&eng, &e, &p, None, 1, tight).unwrap();
         assert_eq!(spec.context, Some(65536));
         // Nothing fits: the smallest step, and the load check reports the memory.
-        let spec = build_launch(&eng, &e, &p, None, 1, MemInfo { total_bytes: 24 * GB, free_budget_bytes: 4 * GB }).unwrap();
+        let spec =
+            build_launch(&eng, &e, &p, None, 1, MemInfo { total_bytes: 24 * GB, free_budget_bytes: 4 * GB, ..Default::default() }).unwrap();
         assert_eq!(spec.context, Some(8192));
         // A value the user set wins over the architecture-specific default.
         e.gguf.as_mut().unwrap().architecture = Some("gemma4".into());
@@ -2265,5 +2327,38 @@ formats=["gguf"]
 health_path="/health"
 args=["-m","{model_path}"]"#;
         assert!(validate_manifest(bad).is_err());
+    }
+
+    #[test]
+    fn the_exit_request_is_only_for_systems_without_ctrl_c() {
+        let text = r#"id="x"
+name="x"
+executable="x"
+formats=["gguf"]
+health_path="/health"
+args=["--port","{port}"]
+[http_stop]
+path="/exit"
+args=["--allow-exit"]
+requires="--allow-exit""#;
+        let manifest = validate_manifest(text).unwrap();
+        // The flag is the app's own, so a running engine's command doesn't list it as an extra argument.
+        let words: Vec<String> = ["x", "--port", "1", "--allow-exit", "--other"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(params_from_args(&manifest, &words).extra_args, vec!["--other"]);
+        let mut engine = InstalledEngine {
+            manifest,
+            path: "/x".into(),
+            prefix_args: vec![],
+            runtime_dir: None,
+            model_dirs: vec![],
+            version: None,
+            manifest_source: "test".into(),
+            help_text: "--port --allow-exit".into(),
+        };
+        assert!(engine.http_stop(true).is_none());
+        assert_eq!(engine.http_stop(false).unwrap().path, "/exit");
+        engine.help_text = "--port".into();
+        assert!(engine.http_stop(false).is_none(), "this version doesn't have the flag");
+        assert!(validate_manifest(&text.replace("\"/exit\"", "\"exit\"")).is_err());
     }
 }

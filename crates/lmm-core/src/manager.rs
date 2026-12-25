@@ -17,9 +17,15 @@ use crate::detect::running::probe_ports;
 use crate::detect::{self, CatalogEntry, Hardware, ModelFormat, RunningServer};
 use crate::engine::{self, EngineStatus, InstalledEngine, LaunchSpec};
 use crate::events::Draft;
+use crate::monitor::Monitor;
+use crate::other_programs::{Admission, OtherProgram};
 use crate::process::{self, LogBuffer, ProcHandle};
 use crate::remote::Catalog;
 use crate::sharing::{SharedModel, Sharing};
+
+pub(crate) mod residency;
+
+pub use residency::ModelPinned;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "state", content = "detail", rename_all = "lowercase")]
@@ -42,6 +48,8 @@ pub struct Instance {
     pub(crate) client_model: Option<ClientModel>,
     pub(crate) shared_model: Option<SharedModel>,
     remote_load: bool,
+    /// Who loaded it and how long it may stay idle.
+    pub(crate) residency: residency::Residency,
     in_use: AtomicU64,
     pub state: RwLock<InstanceState>,
     pub upstream_model: RwLock<String>,
@@ -50,6 +58,8 @@ pub struct Instance {
     pub command_line: String,
     pub params: LoadParams,
     pub est_memory_bytes: u64,
+    /// The part of that estimate that is prompt cache nobody asked for by name.
+    unasked_cache: u64,
     /// Set once the engine failed; a failed model holds no memory.
     pub failed: AtomicBool,
     pub started_at: u64,
@@ -99,6 +109,8 @@ pub struct LoadOptions {
     pub force: bool,
     /// Unload other models (least recently used first) until this one fits.
     pub make_room: bool,
+    /// Also unload pinned models when they are in the way (the user confirmed it).
+    pub replace_pinned: bool,
 }
 
 pub struct LoadOutcome {
@@ -116,6 +128,11 @@ pub struct NotEnoughMemory {
     pub budget_bytes: u64,
     /// Loaded models whose unloading would make it fit (empty when even that is not enough).
     pub would_unload: Vec<String>,
+    /// The part of `in_use_bytes` that tuning trials and engine tests hold. They can't be
+    /// unloaded, but end by themselves or when the user cancels them.
+    pub reserved_bytes: u64,
+    /// Other programs holding models, already taken off `budget_bytes`. Local clients only.
+    pub other_programs: Vec<OtherProgram>,
 }
 
 impl std::fmt::Display for NotEnoughMemory {
@@ -128,11 +145,21 @@ impl std::fmt::Display for NotEnoughMemory {
             self.in_use_bytes as f64 / GIB,
             self.budget_bytes as f64 / GIB
         )?;
-        if self.would_unload.is_empty() {
+        if self.would_unload.is_empty() && self.reserved_bytes > 0 {
+            write!(
+                f,
+                "A tuning run or engine test holds {:.1} GiB of it; wait until it ends or cancel it, or load with force.",
+                self.reserved_bytes as f64 / GIB
+            )
+        } else if self.would_unload.is_empty() {
             write!(f, "It doesn't fit even with nothing else loaded; lower ctx_size or use a smaller KV cache type, or load with force.")
         } else {
             write!(f, "Unloading {} would make room (load with make_room), or load with force.", self.would_unload.join(", "))
+        }?;
+        if !self.other_programs.is_empty() {
+            write!(f, " The budget leaves out what other programs hold: {}.", crate::other_programs::describe(&self.other_programs))?;
         }
+        Ok(())
     }
 }
 
@@ -173,8 +200,18 @@ fn reclaimable_bytes(resident: u64, mapped: u64, estimate: u64, mapped_is_used: 
 }
 
 impl Instance {
-    /// Memory this model counts against the budget: none once it has failed.
+    /// Memory this model counts against the budget: none once it has failed. A prompt
+    /// cache left at its default counts as far as it has really filled up.
     pub fn held_memory(&self) -> u64 {
+        if self.failed.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let least = self.est_memory_bytes.saturating_sub(self.unasked_cache);
+        self.monitor.memory_bytes().unwrap_or(0).clamp(least, self.est_memory_bytes)
+    }
+
+    /// The most this model may come to hold.
+    fn full_memory(&self) -> u64 {
         if self.failed.load(Ordering::Relaxed) {
             0
         } else {
@@ -230,6 +267,12 @@ pub struct Job {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub started_at: u64,
+    /// Where a speed test or tuning job stands, for clients that show more than `progress`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+    /// Set for jobs the user can cancel.
+    #[serde(skip)]
+    pub(crate) cancel: Option<crate::jobs::CancelFlag>,
 }
 
 /// Memory figures in messages are binary gigabytes, as the OS shows memory.
@@ -327,6 +370,8 @@ pub struct Manager {
     pub http: reqwest::Client,
     /// What the manager did and why; read by `GET /lmm/events`.
     pub events: crate::events::Events,
+    /// Who used which model, how much and how fast; read by `/lmm/usage` and the monitor.
+    pub requests: crate::requests::RequestLog,
     job_seq: AtomicU64,
     /// When this manager process started, as the OS reports it (written to running.json).
     own_start: u64,
@@ -336,6 +381,10 @@ pub struct Manager {
     cleaned: std::sync::Mutex<(Vec<crate::orphans::RunningRecord>, u64)>,
     /// Memory of engines started outside the model list (auto-tuning trials, engine tests).
     reserved: Arc<AtomicU64>,
+    /// When an engine was last stopped (see `settle_memory`).
+    last_stop: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Other programs that hold models in memory.
+    pub(crate) others: crate::other_programs::Tracker,
     /// Published model ids and the aliases of renamed or moved models (model-ids.json).
     pub(crate) ids: std::sync::Mutex<crate::ids::ModelIds>,
     /// Held from `settle_ids` to `commit_ids`, so two scans don't overwrite each other's ids.
@@ -353,7 +402,7 @@ impl Drop for Reservation {
 
 /// Why an engine outside the model list wasn't started.
 pub(crate) fn unlisted_over_budget(required: u64) -> anyhow::Error {
-    anyhow!("needs about {:.1} GiB, more than the memory budget that loaded models leave", required as f64 / GIB)
+    anyhow!("needs about {:.1} GiB, more than the memory budget that loaded models and other programs leave", required as f64 / GIB)
 }
 
 impl Manager {
@@ -373,6 +422,7 @@ impl Manager {
         });
         let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
         let config_dir_for_ids = config_dir.clone();
+        let requests = crate::requests::RequestLog::open(&config_dir);
         let m = Arc::new(Self {
             settings_lock: Mutex::new(()),
             sharing: Mutex::new(Sharing::read(&config_dir)),
@@ -394,11 +444,14 @@ impl Manager {
             clients_changed: tokio::sync::Notify::new(),
             http,
             events: crate::events::Events::new(),
+            requests,
             job_seq: AtomicU64::new(1),
             own_start: tokio::task::spawn_blocking(crate::orphans::own_start).await.unwrap_or(0),
             strays: Default::default(),
             cleaned: std::sync::Mutex::new((cleaned, now())),
             reserved: Arc::default(),
+            last_stop: Default::default(),
+            others: Default::default(),
             ids: std::sync::Mutex::new(crate::ids::ModelIds::load(&config_dir_for_ids)),
             ids_lock: Mutex::new(()),
         });
@@ -522,6 +575,7 @@ impl Manager {
                 inst.insert(
                     id.clone(),
                     Arc::new(Instance {
+                        monitor: Arc::new(Monitor::recording(self.requests.clone(), &id, &engine_id, LogBuffer::default())),
                         model_id: id,
                         engine_id,
                         port: None,
@@ -533,6 +587,7 @@ impl Manager {
                         in_use: AtomicU64::new(0),
                         shared_model: None,
                         remote_load: false,
+                        residency: Default::default(),
                         state: RwLock::new(InstanceState::Ready),
                         upstream_model: RwLock::new(m.clone()),
                         proc_: None,
@@ -540,6 +595,7 @@ impl Manager {
                         command_line: String::new(),
                         params: LoadParams::default(),
                         est_memory_bytes: 0,
+                        unasked_cache: 0,
                         failed: AtomicBool::new(false),
                         started_at: now(),
                         last_used: AtomicU64::new(0),
@@ -549,7 +605,6 @@ impl Manager {
                         context_source: "engine",
                         slots: None,
                         mapped_files: vec![],
-                        monitor: Default::default(),
                     }),
                 );
             }
@@ -558,16 +613,20 @@ impl Manager {
     }
 
     /// Gives published models their ids back after a scan and pins newly published ids:
-    /// shared models, models with saved settings, and every model while a client sync
+    /// shared models, models with saved settings or past speed tests, and every model while a client sync
     /// is on. Returns the new id map; `commit_ids` saves it once the catalog is used.
     pub(crate) async fn settle_ids(&self, catalog: &mut [CatalogEntry]) -> (crate::ids::ModelIds, Vec<crate::ids::Aliased>) {
         let mut ids = self.ids.lock().unwrap().clone();
         let mut published: Vec<String> = crate::sharing::published_ids(&self.config_dir);
         published.extend(self.profiles.read().await.keys().cloned());
         published.extend(crate::clients::load_thresholds(self).unwrap_or_default().into_keys());
+        published.extend(crate::tune::history::model_ids(&self.config_dir));
         if let Ok(settings) = config::load_settings(&self.config_dir) {
             published.extend(settings.launch_scripts.into_keys());
+            published.extend(settings.residency.pinned);
         }
+        // Clients know the ids they have used, and the usage history follows a renamed file.
+        published.extend(self.requests.models().await.unwrap_or_default());
         let syncing = ["opencode-sync.json", "open-webui-sync.json"].iter().any(|f| self.config_dir.join(f).exists());
         let before = self.catalog.read().await.clone();
         if syncing {
@@ -641,6 +700,7 @@ impl Manager {
         *all = next;
         drop(all);
         self.clients_changed.notify_one();
+        self.restart_idle(Some(id)).await;
         self.events.emit(Draft::new("profile_changed", format!("saved settings of {id}")).model(id));
         Ok(())
     }
@@ -682,7 +742,8 @@ impl Manager {
         spec.memory_limit.unwrap_or_else(|| {
             let weights = entry.size_bytes.saturating_add(draft_size).saturating_add(spec.projector_bytes);
             // The plan already includes architecture defaults absent from the caller's raw parameters.
-            engine::estimate_bytes(weights, spec.kv_bytes.unwrap_or(0))
+            let cache = spec.prompt_cache.as_ref().map_or(0, |c| c.bytes);
+            engine::estimate_bytes(weights, spec.kv_bytes.unwrap_or(0)).saturating_add(cache)
         })
     }
 
@@ -692,9 +753,24 @@ impl Manager {
     }
 
     /// The configured ceiling stays stable for model discovery and client
-    /// capabilities. Apply live VM pressure only when admitting a new process.
-    pub async fn admission_budget(&self) -> u64 {
-        let ceiling = self.memory_budget().await;
+    /// capabilities. Other programs' models and live VM pressure apply only when
+    /// admitting a new process.
+    pub async fn admission(&self) -> Admission {
+        let (ceiling, others, other_bytes) = self.admission_ceiling().await;
+        let budget = self.pressure_limit(ceiling).await;
+        Admission { budget, pressure_limited: budget < ceiling, others, other_bytes }
+    }
+
+    /// The configured budget without what other programs' models hold, those programs, and
+    /// how much that takes off.
+    async fn admission_ceiling(&self) -> (u64, Vec<OtherProgram>, u64) {
+        let others = self.other_programs().await;
+        let counted = self.config.read().await.count_other_programs;
+        let other_bytes = if counted { others.iter().map(|p| p.memory_bytes).sum() } else { 0 };
+        (self.memory_budget().await.saturating_sub(other_bytes), others, other_bytes)
+    }
+
+    async fn pressure_limit(&self, ceiling: u64) -> u64 {
         use detect::hardware::Pressure;
         let pressure = detect::hardware::memory_pressure();
         if !self.hardware.unified_memory || pressure == Pressure::Normal {
@@ -936,7 +1012,8 @@ impl Manager {
         let staying = self.others_by_lru(id).await;
         let excess = if max_loaded > 0 { (staying.len() + 1).saturating_sub(max_loaded) } else { 0 };
         let others: u64 = staying.iter().skip(excess).map(|(_, m)| m).sum::<u64>() + self.stray_bytes() + self.reserved_bytes();
-        self.plan_with_budget(id, params, port, budget.saturating_sub(others)).await
+        let leaving: Vec<String> = staying.into_iter().take(excess).map(|(m, _)| m).collect();
+        self.plan_replacing(id, params, port, budget.saturating_sub(others), &leaving).await
     }
 
     pub(crate) async fn plan_with_budget(
@@ -945,6 +1022,37 @@ impl Manager {
         params: &LoadParams,
         port: u16,
         free_budget_bytes: u64,
+    ) -> Result<(LaunchSpec, u64, Vec<String>)> {
+        self.plan_replacing(id, params, port, free_budget_bytes, &[]).await
+    }
+
+    /// The plan as if the whole budget were free and nothing else ran. The same parameters
+    /// always give the same command, whatever the machine's memory looks like right now.
+    pub(crate) async fn plan_alone(&self, id: &str, params: &LoadParams) -> Result<LaunchSpec> {
+        let budget = self.memory_budget().await;
+        Ok(self.plan_in_room(id, params, 1, budget, None).await?.0)
+    }
+
+    /// `leaving` are loaded models that stop before this launch.
+    async fn plan_replacing(
+        &self,
+        id: &str,
+        params: &LoadParams,
+        port: u16,
+        free_budget_bytes: u64,
+        leaving: &[String],
+    ) -> Result<(LaunchSpec, u64, Vec<String>)> {
+        let cache_room = self.cache_room(id, leaving).await;
+        self.plan_in_room(id, params, port, free_budget_bytes, Some(cache_room)).await
+    }
+
+    async fn plan_in_room(
+        &self,
+        id: &str,
+        params: &LoadParams,
+        port: u16,
+        free_budget_bytes: u64,
+        cache_room_bytes: Option<u64>,
     ) -> Result<(LaunchSpec, u64, Vec<String>)> {
         let entry = self.entry(id).await.ok_or_else(|| anyhow!("unknown model {id}"))?;
         if entry.is_draft {
@@ -958,24 +1066,37 @@ impl Manager {
         if let Some(path) = draft.as_deref().map(std::path::Path::new).filter(|p| p.is_absolute()) {
             anyhow::ensure!(path.exists(), "draft model is missing");
         }
-        let mem = engine::MemInfo { total_bytes: self.hardware.total_memory_bytes, free_budget_bytes };
+        let mem = engine::MemInfo { total_bytes: self.hardware.total_memory_bytes, free_budget_bytes, cache_room_bytes };
         let spec = engine::build_launch(&eng, &entry, params, draft.as_deref(), port, mem)?;
         let est = spec.memory_limit.unwrap_or(spec.uncapped_bytes);
         Ok((spec, est, eng.manifest.api.clone()))
     }
 
-    /// Other models this app started, least recently used first.
+    /// Other models this app started: failed ones, then the least recently used, pinned ones last.
     async fn others_by_lru(&self, id: &str) -> Vec<(String, u64)> {
-        let mut v: Vec<(String, u64, u64)> = self
+        let pinned = self.config.read().await.residency.pinned.clone();
+        let mut v: Vec<(String, (bool, bool, u64), u64)> = self
             .instances
             .read()
             .await
             .values()
             .filter(|i| i.managed && i.model_id != id)
-            .map(|i| (i.model_id.clone(), i.last_used.load(Ordering::Relaxed), i.held_memory()))
+            .map(|i| {
+                let running = !i.failed.load(Ordering::Relaxed);
+                let order = (running, running && self.pinned_in(&pinned, &i.model_id), i.last_used.load(Ordering::Relaxed));
+                (i.model_id.clone(), order, i.held_memory())
+            })
             .collect();
-        v.sort_by_key(|(_, used, _)| *used);
+        v.sort_by_key(|(_, order, _)| *order);
         v.into_iter().map(|(m, _, e)| (m, e)).collect()
+    }
+
+    /// Models that loading `id` would unload to stay within `max_loaded_models`.
+    async fn switch_victims(&self, id: &str) -> Vec<String> {
+        let max = self.config.read().await.max_loaded_models;
+        let others = self.others_by_lru(id).await;
+        let excess = if max == 0 { 0 } else { (others.len() + 1).saturating_sub(max) };
+        others.into_iter().take(excess).map(|(m, _)| m).collect()
     }
 
     /// Memory given back by the least recently used models that loading `id`
@@ -988,11 +1109,31 @@ impl Manager {
         others[..excess].iter().filter_map(|(m, _)| instances.get(m)).map(|i| i.reclaimable()).sum()
     }
 
+    /// What a launch of `id` may fill in all, its prompt cache included. Stricter than the
+    /// admission check: loaded models count with their caches full, a forced load still
+    /// leaves other programs their share, and where the GPU shares memory with everything
+    /// else, what is really free right now is the limit.
+    async fn cache_room(&self, id: &str, leaving: &[String]) -> u64 {
+        let ceiling = self.admission_ceiling().await.0;
+        let instances = self.instances.read().await;
+        let (gone, staying): (Vec<_>, Vec<_>) =
+            instances.values().filter(|i| i.managed).partition(|i| i.model_id == id || leaving.contains(&i.model_id));
+        let held =
+            staying.iter().map(|i| i.full_memory()).sum::<u64>().saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
+        let room = ceiling.saturating_sub(held);
+        match detect::hardware::available_memory() {
+            free if free > 0 && self.hardware.unified_memory => room.min(free.saturating_add(gone.iter().map(|i| i.reclaimable()).sum())),
+            _ => room,
+        }
+    }
+
     /// Starts a model. Returns once the process is spawned; readiness is tracked in the background.
     /// With `max_loaded_models` reached, the least recently used models are unloaded first.
     pub async fn load(self: &Arc<Self>, id: &str, overrides: Option<LoadParams>, opts: LoadOptions) -> Result<LoadOutcome> {
         let _g = self.load_lock.lock().await;
-        self.load_locked(id, overrides, opts, None).await
+        let outcome = self.load_locked(id, overrides, opts, None).await?;
+        self.loaded_by_user(&outcome.instance);
+        Ok(outcome)
     }
 
     async fn load_locked(
@@ -1012,14 +1153,19 @@ impl Manager {
                 return Ok(LoadOutcome { instance: i.clone(), unloaded: vec![] });
             }
         }
-        // A failed or stopped instance is replaced.
-        if self.instances.write().await.remove(id).is_some() {
+        // A failed or stopped instance is replaced, once its engine has really ended.
+        let old = self.instances.write().await.remove(id);
+        if let Some(old) = old {
+            if let Some(p) = &old.proc_ {
+                self.stop_engine(p, Duration::from_secs(5)).await;
+            }
             self.events.emit(Draft::new("model_unloaded", unload_message(id, "cleared")).model(id).reason("cleared"));
         }
         let entry = self.entry(id).await.ok_or_else(|| anyhow!("unknown model {id}"))?;
         if entry.is_draft {
             bail!("{id} is a draft model; pick it as the draft of a main model instead");
         }
+        self.settle_memory().await;
 
         let params = self.effective_params(id, overrides).await;
         let cfg = self.config.read().await.clone();
@@ -1033,15 +1179,16 @@ impl Manager {
         // Unloaded because of max_loaded_models; the rest of `unloaded` makes room in memory.
         let replaced = victims.len();
         unloaded.extend(victims.iter().map(|(id, _)| id.clone()));
+        self.check_pinned(&unloaded, opts.replace_pinned).await?;
         self.check_idle(&unloaded).await?;
 
         let taken: Vec<u16> = self.instances.read().await.values().filter_map(|i| i.port).collect();
         let port = process::free_port(cfg.backend_port_start, &taken)?;
-        let budget = self.admission_budget().await;
+        let Admission { budget, others: other_programs, other_bytes, .. } = self.admission().await;
         // Tuning trials and engine tests can't be unloaded to make room, so they always count.
         let mut used = staying.iter().map(|(_, m)| m).sum::<u64>().saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
         let plan_budget = if opts.force { self.memory_budget().await } else { budget };
-        let (mut spec, mut est, mut api) = self.plan_with_budget(id, &params, port, plan_budget.saturating_sub(used)).await?;
+        let (mut spec, mut est, mut api) = self.plan_replacing(id, &params, port, plan_budget.saturating_sub(used), &unloaded).await?;
         let mut warnings = Vec::new();
         let mut n = spec.required_bytes();
         if n > 0 && used.saturating_add(n) > budget {
@@ -1058,9 +1205,10 @@ impl Manager {
             let fits_after = n <= budget && (used - freed).saturating_add(n) <= budget;
             if opts.make_room && fits_after {
                 unloaded.extend(would);
+                self.check_pinned(&unloaded, opts.replace_pinned).await?;
                 self.check_idle(&unloaded).await?;
                 used -= freed;
-                (spec, est, api) = self.plan_with_budget(id, &params, port, budget.saturating_sub(used)).await?;
+                (spec, est, api) = self.plan_replacing(id, &params, port, budget.saturating_sub(used), &unloaded).await?;
                 n = spec.required_bytes();
             } else if !opts.force {
                 return Err(NotEnoughMemory {
@@ -1069,6 +1217,11 @@ impl Manager {
                     in_use_bytes: used,
                     budget_bytes: budget,
                     would_unload: if fits_after { would } else { vec![] },
+                    // Only when it would fit without them (and without what `make_room` can stop).
+                    reserved_bytes: Some(self.reserved_bytes())
+                        .filter(|r| (used - freed).saturating_sub(*r).saturating_add(n) <= budget)
+                        .unwrap_or(0),
+                    other_programs: if other_bytes > 0 { other_programs } else { vec![] },
                 }
                 .into());
             }
@@ -1123,10 +1276,7 @@ impl Manager {
             let reason = if n < replaced { "replaced" } else { "make_room" };
             self.unload_locked(other, !remote, reason).await?;
         }
-        // macOS VM statistics can lag about a second behind a process exit.
-        if !unloaded.is_empty() && self.hardware.unified_memory {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-        }
+        self.settle_memory().await;
         // Measured after the stops above, so a switch compares against the
         // memory the old model gave back, not what it held.
         if !warnings.iter().any(|w| w.code == "over_budget") {
@@ -1146,6 +1296,7 @@ impl Manager {
             in_use: AtomicU64::new(0),
             shared_model: spec.shared_model.clone(),
             remote_load: remote,
+            residency: Default::default(),
             state: RwLock::new(InstanceState::Loading),
             upstream_model: RwLock::new(id.to_string()),
             logs: proc_.logs.clone(),
@@ -1153,6 +1304,7 @@ impl Manager {
             command_line: spec.command_line(),
             params,
             est_memory_bytes: est,
+            unasked_cache: spec.prompt_cache.as_ref().map_or(0, |c| c.unasked_bytes()),
             failed: AtomicBool::new(false),
             started_at: now(),
             last_used: AtomicU64::new(now()),
@@ -1162,7 +1314,7 @@ impl Manager {
             context_source,
             slots,
             mapped_files: spec.mapped_files.clone(),
-            monitor: Default::default(),
+            monitor: Arc::new(Monitor::recording(self.requests.clone(), id, &spec.engine_id, proc_.logs.clone())),
         });
         self.instances.write().await.insert(id.to_string(), inst.clone());
         if !remote {
@@ -1173,7 +1325,9 @@ impl Manager {
             Draft::new("model_loading", format!("{id} is loading with {}", inst.engine_id))
                 .model(id)
                 .reason(if remote { "remote_request" } else { "request" })
-                .data(serde_json::json!({"engine_id": inst.engine_id, "estimated_bytes": est, "unloaded": unloaded})),
+                .data(serde_json::json!({
+                    "engine_id": inst.engine_id, "estimated_bytes": est, "prompt_cache": spec.prompt_cache, "unloaded": unloaded,
+                })),
         );
 
         let me = self.clone();
@@ -1191,6 +1345,8 @@ impl Manager {
                     if let Some(name) = process::upstream_model_name(&me.http, &watch.base_url).await {
                         *watch.upstream_model.write().await = name;
                     }
+                    // The idle time starts now, not when the load began.
+                    watch.residency.restart();
                     *watch.state.write().await = InstanceState::Ready;
                     if !remote {
                         me.clients_changed.notify_one();
@@ -1201,7 +1357,7 @@ impl Manager {
                 Err(e) => {
                     tracing::warn!("{} failed to load: {e}", watch.model_id);
                     watch.failed.store(true, Ordering::Relaxed);
-                    proc_.stop(Duration::from_secs(5)).await;
+                    me.stop_engine(&proc_, Duration::from_secs(5)).await;
                     *watch.state.write().await = InstanceState::Failed(e.to_string());
                     if !remote {
                         me.clients_changed.notify_one();
@@ -1233,7 +1389,7 @@ impl Manager {
                             .model(&watch.model_id)
                             .reason("fatal_log"),
                     );
-                    proc_.stop(Duration::from_secs(5)).await;
+                    me.stop_engine(&proc_, Duration::from_secs(5)).await;
                     return;
                 }
                 if let Some(status) = proc_.exited().await {
@@ -1293,35 +1449,62 @@ impl Manager {
     }
 
     /// Unload with load_lock held and the entire victim set checked. `reason` goes
-    /// into the `model_unloaded` event: user, replaced, make_room or idle.
+    /// into the `model_unloaded` event: user, replaced, make_room, idle, keep_alive or client_request.
     async fn unload_locked(&self, id: &str, notify: bool, reason: &'static str) -> Result<()> {
+        self.unload_locked_with(id, notify, reason, None).await
+    }
+
+    async fn unload_locked_with(&self, id: &str, notify: bool, reason: &'static str, data: Option<serde_json::Value>) -> Result<()> {
         let inst = self.instances.read().await.get(id).cloned().ok_or_else(|| anyhow!("{id} is not loaded"))?;
         if !inst.managed {
             bail!("{id} runs in another program; stop it there");
         }
         *inst.state.write().await = InstanceState::Stopping;
-        self.events.emit(Draft::new("model_unloading", format!("{id} is stopping")).model(id).reason(reason));
+        self.events
+            .emit(Draft { data: data.clone(), ..Draft::new("model_unloading", format!("{id} is stopping")).model(id).reason(reason) });
         if let Some(p) = &inst.proc_ {
-            p.stop(Duration::from_secs(15)).await;
+            self.stop_engine(p, Duration::from_secs(15)).await;
         }
         self.instances.write().await.remove(id);
         self.save_running().await;
         if notify {
             self.clients_changed.notify_one();
         }
-        self.events.emit(Draft::new("model_unloaded", unload_message(id, reason)).model(id).reason(reason));
+        self.events.emit(Draft { data, ..Draft::new("model_unloaded", unload_message(id, reason)).model(id).reason(reason) });
         Ok(())
     }
 
+    /// Stops an engine. Every stop goes through here, so the next launch can tell how
+    /// recent the last one is.
+    pub(crate) async fn stop_engine(&self, proc_: &process::ProcHandle, grace: Duration) {
+        proc_.stop(grace).await;
+        *self.last_stop.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    /// macOS VM statistics can lag about a second behind a process exit. Waits until they
+    /// include the last stop, so a launch that sizes itself by the free memory doesn't
+    /// come out small because of an engine that is already gone.
+    pub(crate) async fn settle_memory(&self) {
+        const LAG: Duration = Duration::from_millis(1200);
+        let stopped = *self.last_stop.lock().unwrap();
+        if let Some(left) = stopped.filter(|_| self.hardware.unified_memory).and_then(|at| LAG.checked_sub(at.elapsed())) {
+            tokio::time::sleep(left).await;
+        }
+    }
+
     /// Stops every model this app started, all at the same time (quitting shouldn't
-    /// take 15 seconds per model).
+    /// take 15 seconds per model), and whatever is being tuned.
     pub async fn unload_all(&self) {
+        tokio::join!(self.stop_measuring(Duration::from_secs(16)), self.unload_models());
+    }
+
+    async fn unload_models(&self) {
         let _g = self.load_lock.lock().await;
         let list: Vec<Arc<Instance>> = self.instances.read().await.values().filter(|i| i.managed).cloned().collect();
         let stops = list.iter().map(|inst| async move {
             *inst.state.write().await = InstanceState::Stopping;
             if let Some(p) = &inst.proc_ {
-                p.stop(Duration::from_secs(15)).await;
+                self.stop_engine(p, Duration::from_secs(15)).await;
             }
         });
         futures_util::future::join_all(stops).await;
@@ -1378,12 +1561,19 @@ impl Manager {
     /// admission budget. Call with `load_lock` held, plan and spawn under it, and keep
     /// the `reserve` guard until the engine has stopped, so loads and other trials see it.
     pub(crate) async fn unlisted_budget(&self) -> (u64, u64) {
-        let budget = self.admission_budget().await;
+        let budget = self.admission().await.budget;
         let used = self.memory_in_use().await.saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
         (budget.saturating_sub(used), budget)
     }
 
-    pub(crate) fn reserve(&self, bytes: u64) -> Reservation {
+    /// Holds an unlisted engine's memory. Its prompt cache at the default size isn't
+    /// counted: a few test prompts don't fill it, as with a loaded model's.
+    pub(crate) fn reserve_for(&self, spec: &LaunchSpec) -> Reservation {
+        let unasked = spec.prompt_cache.as_ref().map_or(0, |c| c.unasked_bytes());
+        self.reserve(spec.memory_limit.unwrap_or(spec.uncapped_bytes.saturating_sub(unasked)))
+    }
+
+    fn reserve(&self, bytes: u64) -> Reservation {
         self.reserved.fetch_add(bytes, Ordering::AcqRel);
         Reservation(self.reserved.clone(), bytes)
     }
@@ -1397,10 +1587,9 @@ impl Manager {
         self.strays.read().unwrap().clone()
     }
 
-    /// Looks for engine processes nobody manages (see `orphans::find_strays`).
-    pub async fn scan_strays(&self) {
-        let engines: Vec<crate::orphans::EngineProgram> = self
-            .engines
+    /// Installed engines as programs, to recognise their processes.
+    pub(crate) async fn engine_programs(&self) -> Vec<crate::orphans::EngineProgram> {
+        self.engines
             .read()
             .await
             .iter()
@@ -1410,7 +1599,12 @@ impl Manager {
                 program: e.path.clone(),
                 prefix_args: e.prefix_args.clone(),
             })
-            .collect();
+            .collect()
+    }
+
+    /// Looks for engine processes nobody manages (see `orphans::find_strays`).
+    pub async fn scan_strays(&self) {
+        let engines = self.engine_programs().await;
         let (ours, files): (Vec<u32>, Vec<PathBuf>) = {
             let inst = self.instances.read().await;
             (inst.values().filter_map(|i| i.proc_.as_ref()?.pid).collect(), inst.values().flat_map(|i| i.mapped_files.clone()).collect())
@@ -1449,24 +1643,13 @@ impl Manager {
         Ok(())
     }
 
-    /// Unloads models whose profile sets an idle limit. Runs every 30 seconds.
-    pub async fn idle_sweeper(self: Arc<Self>) {
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let _guard = self.load_lock.lock().await;
-            let list: Vec<Arc<Instance>> = self.instances.read().await.values().cloned().collect();
-            for i in list.into_iter().filter(|i| i.managed && i.in_use.load(Ordering::Acquire) == 0) {
-                let Some(mins) = self.profile(&i.model_id).await.idle_unload_minutes else { continue };
-                let idle = now().saturating_sub(i.last_used.load(Ordering::Relaxed));
-                if *i.state.read().await == InstanceState::Ready && idle > mins.saturating_mul(60) {
-                    tracing::info!("unloading {} after {} idle minutes", i.model_id, mins);
-                    let _ = self.unload_locked(&i.model_id, !i.remote_load, "idle").await;
-                }
-            }
-        }
+    pub async fn new_job(&self, kind: &str, model_id: &str) -> String {
+        self.add_job(kind, model_id, None).await
     }
 
-    pub async fn new_job(&self, kind: &str, model_id: &str) -> String {
+    /// Nothing waits after the job is in the list, so a dropped caller can't leave one
+    /// there that nobody works on.
+    pub(crate) async fn add_job(&self, kind: &str, model_id: &str, cancel: Option<crate::jobs::CancelFlag>) -> String {
         let id = format!("job{}", self.job_seq.fetch_add(1, Ordering::Relaxed));
         self.jobs.write().await.insert(
             id.clone(),
@@ -1479,6 +1662,8 @@ impl Manager {
                 result: None,
                 error: None,
                 started_at: now(),
+                detail: None,
+                cancel,
             },
         );
         self.events
@@ -1544,6 +1729,7 @@ impl Manager {
     pub(crate) async fn reserve_loaded(&self, id: &str) -> Result<RequestLease> {
         let _guard = self.load_lock.lock().await;
         let inst = self.instances.read().await.get(id).cloned().ok_or(ModelUnavailable)?;
+        self.used_by(&inst, &residency::Caller::Local);
         Ok(RequestLease::acquire(inst))
     }
 
@@ -1552,6 +1738,7 @@ impl Manager {
         let lease = {
             let _guard = self.load_lock.lock().await;
             let loaded = self.load_locked(id, None, LoadOptions::default(), None).await?;
+            self.used_by(&loaded.instance, &residency::Caller::Local);
             RequestLease::acquire(loaded.instance)
         };
         let timeout = Duration::from_secs(self.config.read().await.load_timeout_secs);
@@ -1601,6 +1788,15 @@ impl Manager {
         Some(eng.manifest.api.iter().any(|a| a == api))
     }
 
+    async fn by_upstream_name(&self, name: &str) -> Option<Arc<Instance>> {
+        for i in self.instances.read().await.values() {
+            if *i.upstream_model.read().await == name {
+                return Some(i.clone());
+            }
+        }
+        None
+    }
+
     /// Finds the instance for a request, loading it if auto_load allows.
     pub async fn instance_for(self: &Arc<Self>, model: &str, remote: bool) -> Result<RequestLease> {
         self.checked_instance_for(model, remote, |_| Ok(())).await
@@ -1616,11 +1812,27 @@ impl Manager {
     ) -> Result<RequestLease> {
         let model = self.resolve_id(model).await;
         let model = model.as_str();
-        let lease = {
-            let _guard = self.load_lock.lock().await;
+        let caller = if remote { residency::Caller::Remote(crate::sharing::caller()?) } else { residency::Caller::Local };
+        let start = std::time::Instant::now();
+        let deadline = start + self.config.read().await.residency.switch_wait();
+        let mut check = Some(check);
+        let mut checked = None;
+        // Once, or again while the model to replace is still answering, up to `switch_wait_secs`.
+        let lease = loop {
+            let guard = self.load_lock.lock().await;
             let shared = if remote {
                 let (approved, info) = crate::sharing::approved(self, model).await.ok_or(ModelUnavailable)?;
-                check(&info)?;
+                if let Some(check) = check.take() {
+                    check(&info)?;
+                }
+                let options = (info.reasoning, info.explicit_variants);
+                // The request was already changed to fit other options; let the client ask again.
+                if checked.as_ref().is_some_and(|before| *before != options) {
+                    let e = ModelBusy.into();
+                    self.report_refused_switch(model, &caller, &e, start.elapsed());
+                    return Err(e);
+                }
+                checked = Some(options);
                 Some(approved)
             } else {
                 None
@@ -1628,12 +1840,7 @@ impl Manager {
             let mut found = self.instances.read().await.get(model).cloned();
             // Only local clients may use an upstream alias.
             if !remote && found.is_none() {
-                for i in self.instances.read().await.values() {
-                    if *i.upstream_model.read().await == model {
-                        found = Some(i.clone());
-                        break;
-                    }
-                }
+                found = self.by_upstream_name(model).await;
             }
             let inst = match found {
                 Some(i) if remote && i.shared_model != shared => return Err(ModelUnavailable.into()),
@@ -1642,10 +1849,22 @@ impl Manager {
                     if (!remote && !self.config.read().await.auto_load) || self.entry(model).await.is_none() {
                         return Err(ModelUnavailable.into());
                     }
-                    self.load_locked(model, None, LoadOptions::default(), shared.as_ref()).await?.instance
+                    match self.load_locked(model, None, LoadOptions::default(), shared.as_ref()).await {
+                        Ok(loaded) => loaded.instance,
+                        Err(e) if e.is::<ModelBusy>() && std::time::Instant::now() < deadline => {
+                            drop(guard);
+                            self.wait_for_switch(model, deadline).await;
+                            continue;
+                        }
+                        Err(e) => {
+                            self.report_refused_switch(model, &caller, &e, start.elapsed());
+                            return Err(e);
+                        }
+                    }
                 }
             };
-            RequestLease::acquire(inst)
+            self.used_by(&inst, &caller);
+            break RequestLease::acquire(inst);
         };
         let timeout = Duration::from_secs(self.config.read().await.load_timeout_secs);
         self.wait_ready(&lease, timeout).await?;
@@ -1663,7 +1882,7 @@ impl Manager {
 }
 
 /// The `reason` of job events: the job's kind, as a static string.
-fn job_kind(kind: &str) -> &'static str {
+pub(crate) fn job_kind(kind: &str) -> &'static str {
     match kind {
         "bench" => "bench",
         "autotune" => "autotune",
@@ -1677,6 +1896,8 @@ fn unload_message(id: &str, reason: &str) -> String {
         "replaced" => format!("{id} was unloaded to make way for another model (max_loaded_models)"),
         "make_room" => format!("{id} was unloaded to free memory for another model"),
         "idle" => format!("{id} was unloaded after its idle limit"),
+        "keep_alive" => format!("{id} was unloaded when the time a client asked for ran out"),
+        "client_request" => format!("{id} was unloaded because a client asked for it"),
         "quit" => format!("{id} was unloaded because the app is quitting"),
         "cleared" => format!("{id}'s failed instance was cleared before loading it again"),
         _ => format!("{id} was unloaded"),
@@ -1684,12 +1905,12 @@ fn unload_message(id: &str, reason: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const GIB_BYTES: u64 = 1 << 30;
 
-    fn test_manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
+    pub(crate) fn test_manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
         let llama = engine::BUILTIN.iter().find(|(n, _)| *n == "llamacpp.toml").unwrap().1;
         let eng = InstalledEngine {
             manifest: toml::from_str(llama).unwrap(),
@@ -1743,17 +1964,20 @@ mod tests {
             clients_changed: tokio::sync::Notify::new(),
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             events: crate::events::Events::new(),
+            requests: crate::requests::RequestLog::in_memory(),
             job_seq: AtomicU64::new(1),
             own_start: 0,
             strays: Default::default(),
             cleaned: std::sync::Mutex::new((vec![], 0)),
             reserved: Arc::default(),
+            last_stop: Default::default(),
+            others: Default::default(),
             ids: Default::default(),
             ids_lock: Mutex::new(()),
         })
     }
 
-    fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
+    pub(super) fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
         let inst = Instance {
             model_id: id.into(),
             engine_id: "llamacpp".into(),
@@ -1766,6 +1990,7 @@ mod tests {
             in_use: AtomicU64::new(0),
             shared_model: None,
             remote_load: false,
+            residency: Default::default(),
             state: RwLock::new(InstanceState::Ready),
             upstream_model: RwLock::new(id.into()),
             proc_: None,
@@ -1773,6 +1998,7 @@ mod tests {
             command_line: String::new(),
             params: LoadParams::default(),
             est_memory_bytes: est,
+            unasked_cache: 0,
             failed: AtomicBool::new(false),
             started_at: 0,
             last_used: AtomicU64::new(last_used),
@@ -1877,6 +2103,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn models_in_other_programs_come_off_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        // 27.2 GiB of budget; the model needs about 10.8 GiB.
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        let whole = mgr.memory_budget().await;
+        mgr.set_other_programs(&[("Ollama", 12 * GIB_BYTES), ("LM Studio Bionic", 6 * GIB_BYTES)]).await;
+        let admission = mgr.admission().await;
+        assert_eq!((admission.budget, admission.other_bytes), (whole - 18 * GIB_BYTES, 18 * GIB_BYTES));
+        assert!(!admission.pressure_limited);
+        // Tuning trials and engine tests go by the same budget.
+        assert_eq!(mgr.unlisted_budget().await.0, whole - 18 * GIB_BYTES);
+
+        let err = mgr.load("big", None, LoadOptions::default()).await.err().unwrap();
+        let short = err.downcast_ref::<NotEnoughMemory>().expect("not enough memory");
+        assert_eq!(short.budget_bytes, admission.budget);
+        assert_eq!(short.other_programs, admission.others);
+        assert!(short.would_unload.is_empty());
+        assert!(short.to_string().contains("Ollama (about 12.0 GiB), LM Studio Bionic (about 6.0 GiB)"), "{short}");
+        // Loading anyway stays the user's choice.
+        let err = mgr.load("big", None, LoadOptions { force: true, ..Default::default() }).await.err().unwrap();
+        assert!(err.to_string().contains("engine executable is missing"), "{err}");
+
+        // Switched off in config.toml: still listed, no longer counted.
+        mgr.config.write().await.count_other_programs = false;
+        let admission = mgr.admission().await;
+        assert_eq!((admission.budget, admission.other_bytes, admission.others.len()), (whole, 0, 2));
+        let err = mgr.load("big", None, LoadOptions::default()).await.err().unwrap();
+        assert!(err.to_string().contains("engine executable is missing"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_loaded_model_holds_its_prompt_cache_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        let budget = mgr.memory_budget().await;
+        // Alone, llama.cpp's own 8 GiB default fits beside the model.
+        let (spec, est, _) = mgr.plan_for_limit("big", &LoadParams::default(), 1, budget).await.unwrap();
+        assert_eq!(spec.prompt_cache.as_ref().unwrap().source, "engine");
+        let entry = mgr.entry("big").await.unwrap();
+        assert_eq!(Manager::estimate_memory(&entry, &LoadParams::default(), 0, &spec), est);
+        // Less room leaves less cache, not a refused load.
+        let trial = mgr.reserve(12 * GIB_BYTES);
+        let (spec, _, _) = mgr.plan_for_limit("big", &LoadParams::default(), 1, budget).await.unwrap();
+        let cache = spec.prompt_cache.as_ref().unwrap();
+        assert_eq!((cache.source, cache.limit_mib), ("auto", 3328));
+        assert!(spec.required_bytes() <= budget - 12 * GIB_BYTES);
+        // Tuning compares commands to skip values that change nothing, so its plan must not
+        // follow what happens to be free, or the cache size would make every value look new.
+        let alone = mgr.plan_alone("big", &LoadParams::default()).await.unwrap();
+        assert_eq!(alone.prompt_cache.as_ref().unwrap().source, "engine");
+        drop(trial);
+        assert_eq!(mgr.plan_alone("big", &LoadParams::default()).await.unwrap().args, alone.args);
+        // A trial's default cache stays nearly empty, so it doesn't keep a load out.
+        let _trial = mgr.reserve_for(&alone);
+        assert_eq!(mgr.reserved_bytes(), est - 8 * GIB_BYTES);
+
+        // When that is what keeps a model out, the error says so instead of blaming the model.
+        let _more = mgr.reserve(12 * GIB_BYTES);
+        let err = mgr.load("big", None, LoadOptions::default()).await.err().unwrap();
+        let short = err.downcast_ref::<NotEnoughMemory>().unwrap();
+        assert_eq!(short.reserved_bytes, mgr.reserved_bytes());
+        assert!(short.to_string().contains("A tuning run or engine test holds"), "{short}");
+    }
+
+    #[tokio::test]
+    async fn a_default_cache_does_not_keep_a_second_model_out() {
+        let dir = tempfile::tempdir().unwrap();
+        // 27.2 GiB: two models of about 10.8 GiB fit, with 5.6 GiB to spare.
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        mgr.config.write().await.max_loaded_models = 0;
+        let budget = mgr.memory_budget().await;
+        let first = |unasked_cache| {
+            let mut i = Arc::into_inner(loaded("first", 18 * GIB_BYTES, 1, 9 * GIB_BYTES, 0)).unwrap();
+            i.unasked_cache = unasked_cache;
+            Arc::new(i)
+        };
+        // The first runs with llama.cpp's 8 GiB default, still empty.
+        mgr.instances.write().await.insert("first".into(), first(8 * GIB_BYTES));
+        assert_eq!(mgr.memory_in_use().await, 10 * GIB_BYTES);
+        let (spec, _, _) = mgr.plan_for_limit("big", &LoadParams::default(), 1, budget).await.unwrap();
+        assert!(spec.required_bytes() <= budget - 10 * GIB_BYTES);
+        // The first model's cache may still fill up, so the second gets none.
+        assert_eq!(spec.prompt_cache.unwrap().limit_mib, 0);
+        // When the first makes room, its share is free for the new model's cache.
+        let (spec, _, _) = mgr.plan_replacing("big", &LoadParams::default(), 1, budget, &["first".into()]).await.unwrap();
+        assert_eq!(spec.prompt_cache.unwrap().source, "engine");
+        // A cache the user asked for counts in full.
+        mgr.instances.write().await.insert("first".into(), first(0));
+        assert_eq!(mgr.memory_in_use().await, 18 * GIB_BYTES);
+
+        // A forced load is planned with the whole budget, but its cache still leaves other programs their share.
+        mgr.instances.write().await.clear();
+        mgr.set_other_programs(&[("Ollama", 14 * GIB_BYTES)]).await;
+        let (spec, _, _) = mgr.plan_with_budget("big", &LoadParams::default(), 1, budget).await.unwrap();
+        assert_eq!(spec.prompt_cache.unwrap().limit_mib, 1280);
+    }
+
+    #[tokio::test]
     async fn messages_api_is_known_before_loading() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
@@ -1888,6 +2212,29 @@ mod tests {
         assert_eq!(mgr.serves_api("big", true, "openai").await, None);
         // Nothing was started to find out.
         assert!(mgr.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_follows_a_renamed_model() {
+        use crate::requests::{Entry, Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        let gguf = Some(crate::detect::gguf::GgufInfo { name: Some("Big".into()), ..Default::default() });
+        mgr.catalog.write().await[0].gguf.clone_from(&gguf);
+        // A model that only ever served requests: nothing saved, shared or synced.
+        mgr.requests.add(Entry::new(Kind::Request, None, "big", "llamacpp", Default::default()));
+        let mut catalog = mgr.catalog.read().await.clone();
+        let settled = mgr.settle_ids(&mut catalog).await;
+        mgr.commit_ids(settled).await;
+        let mut next = catalog.clone();
+        next[0].id = "big-renamed".into();
+        next[0].path = Some(dir.path().join("big-renamed.gguf"));
+        let settled = mgr.settle_ids(&mut next).await;
+        *mgr.catalog.write().await = next;
+        mgr.commit_ids(settled).await;
+        mgr.requests.add(Entry::new(Kind::Request, None, "big-renamed", "llamacpp", Default::default()));
+        let rows = crate::requests::recent(&mgr, "big-renamed", 10).await;
+        assert_eq!(rows.iter().map(|r| r.model_id.as_str()).collect::<Vec<_>>(), ["big-renamed", "big"]);
     }
 
     #[tokio::test]

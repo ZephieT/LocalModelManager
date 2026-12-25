@@ -1,5 +1,5 @@
 "use strict";
-// The model drawer: test chat, parameters, speed test and tuning, logs.
+// The model drawer: test chat, parameters, logs. Speed tests and tuning are in tune.js.
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
 let detail = null;
@@ -29,7 +29,7 @@ function showTab(t) {
   tab = t;
   $("#d-body").scrollTop = 0;
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
-  $("#drawer-panel").classList.toggle("wide", t === "monitor");
+  $("#drawer-panel").classList.toggle("wide", t === "monitor" || t === "tune");
   if (t === "monitor") renderMonitor();
   if (t === "test") renderTestChat();
   if (t === "params") renderParams();
@@ -283,6 +283,18 @@ function wireImport() {
   });
 }
 
+// The prompt cache as its own part of the estimate, so its share is easy to see.
+function cacheText(c) {
+  const size = gb(c.bytes);
+  if (c.limit_mib < 0) return `提示缓存不限大小，按 ${size} 估算`;
+  if (c.source === "auto") {
+    const whole = gb(c.engine_default_mib * MiB);
+    return c.bytes ? `提示缓存上限 ${size}（内存不够，已从引擎默认的 ${whole} 调小）` : `提示缓存已关闭（内存不够，引擎默认是 ${whole}）`;
+  }
+  if (!c.bytes) return c.source === "set" ? "提示缓存已关闭" : "";
+  return `提示缓存上限 ${size}${c.source === "engine" ? "（引擎默认）" : ""}`;
+}
+
 function renderParams() {
   const d = detail;
   const eng = engineFor(d);
@@ -314,7 +326,7 @@ function renderParams() {
     <form id="sform" class="form">
       ${[["temperature", "温度"], ["top_p", "top_p"], ["top_k", "top_k"], ["min_p", "min_p"], ["repeat_penalty", "重复惩罚"], ["max_tokens", "最大输出 token"]]
         .map(([k, l]) => `<label>${l}</label><input class="glass-input" type="number" step="any" name="${k}" value="${esc(s[k] ?? "")}" placeholder="不设置">`).join("")}
-      <label>闲置自动卸载（分钟）</label><input class="glass-input" type="number" name="idle" value="${esc(d.profile?.idle_unload_minutes ?? "")}" placeholder="不卸载">
+      <label title="填 0 表示这个模型不自动卸载，全局设置和客户端请求的时间都不影响它">闲置自动卸载（分钟）</label><input class="glass-input" type="number" name="idle" value="${esc(d.profile?.idle_unload_minutes ?? "")}" placeholder="${status?.residency?.idle_unload_minutes ? `客户端加载时按全局的 ${status.residency.idle_unload_minutes} 分钟` : "不卸载"}">
     </form>
     <details class="command"><summary>启动命令</summary><pre class="code" id="cmd">…</pre></details>
     <div id="est"></div>
@@ -333,8 +345,11 @@ function renderParams() {
       $("#cmd").textContent = r.command_line;
       const parts = [`预计占用 ${gb(r.est_memory_bytes)}`, `预算 ${gb(r.budget_bytes)}`, `已用 ${gb(r.in_use_bytes)}`];
       if (r.required_bytes > r.est_memory_bytes) parts.push(`至少需要 ${gb(r.required_bytes)} 预算`);
+      if (r.other_programs_bytes) parts.push(`${programsText(r.other_programs)}，已从预算里扣除`);
       if (r.pressure_limited) parts.push("系统内存压力较高，已临时降低加载预算");
       if (r.kv_bytes) parts.push(`KV 缓存 ${gb(r.kv_bytes)}`);
+      const cached = r.prompt_cache && cacheText(r.prompt_cache);
+      if (cached) parts.push(cached);
       if (r.projector_bytes) parts.push(`视觉投影 ${gb(r.projector_bytes)}`);
       if (r.gpu) parts.push(`${r.gpu.adapter.name} 专用显存估算 ${gb(r.gpu.estimated_bytes)}，参考预算 ${gb(r.gpu.adapter.budget_bytes)}`);
       $("#est").innerHTML = parts.map((part) => `<span>${esc(part)}</span>`).join("");
@@ -432,85 +447,6 @@ async function saveProfile() {
     idle_unload_minutes: num(sf.idle.value),
   };
   detail.profile = await api(`/lmm/models/${encodeURIComponent(current)}/profile`, { method: "PUT", body: profile });
-}
-
-function renderTune() {
-  $("#d-body").innerHTML = `
-    <div class="row">
-      <button class="btn" id="bench">开始测速</button>
-      <span class="muted" id="bench-hint">测速需加载模型</span>
-    </div>
-    <h4>调参目标</h4>
-    <div class="row">
-      <select class="glass-input" id="goal" aria-label="调参目标"><option value="speed">最快生成速度</option><option value="context">最长上下文</option></select>
-      <label for="trials">最多尝试</label>
-      <input class="glass-input" type="number" id="trials" value="10" min="2" max="40" style="width:80px">
-      <button class="btn primary" id="tune" title="反复加载模型并测速，手动采用结果">开始调参</button>
-    </div>
-    <p class="muted" id="tune-hint">调参前请卸载模型</p>
-    <div id="job" style="margin-top:14px"></div>`;
-  tuneButtons();
-  $("#bench").addEventListener("click", () => runJob(`/lmm/models/${encodeURIComponent(current)}/bench`, {}));
-  $("#tune").addEventListener("click", () =>
-    runJob(`/lmm/models/${encodeURIComponent(current)}/autotune`, { goal: $("#goal").value, max_trials: parseInt($("#trials").value, 10) || 10 }));
-}
-
-// Speed tests need a loaded model and tuning an unloaded one. Called again when the
-// model's state changes, so the chosen goal, trial count and any job output stay.
-function tuneButtons() {
-  const bench = $("#bench"), tune = $("#tune");
-  if (!bench || !tune || !detail) return;
-  const loaded = detail.instance?.state === "ready";
-  bench.disabled = !loaded;
-  $("#bench-hint").hidden = loaded;
-  tune.disabled = !!detail.instance;
-  $("#tune-hint").hidden = !detail.instance;
-}
-
-async function runJob(path, body) {
-  const box = $("#job") || $("#d-body");
-  try {
-    const { job } = await api(path, { body });
-    for (;;) {
-      // Listen before reading, so an event that arrives during the read isn't missed.
-      // The timeout covers a closed event stream.
-      const next = nextEvent((e) => e.job_id === job, eventStream.connected ? 5000 : 1000);
-      const j = await api(`/lmm/jobs/${job}`);
-      box.innerHTML = jobHtml(j);
-      if (j.status !== "running") {
-        const apply = $("#apply");
-        if (apply) apply.addEventListener("click", async () => {
-          apply.disabled = true;
-          try {
-            const profile = { ...detail.profile, load: { ...detail.profile.load, ...j.result.best } };
-            detail.profile = await api(`/lmm/models/${encodeURIComponent(current)}/profile`, { method: "PUT", body: profile });
-            toast("已采用，下次加载时生效");
-          } catch (e) {
-            toast(e.message, 5000);
-            apply.disabled = false;
-          }
-        });
-        break;
-      }
-      await next;
-    }
-  } catch (e) { box.innerHTML = `<p style="color:var(--bad)">${esc(e.message)}</p>`; }
-}
-
-function jobHtml(j) {
-  const lines = (j.progress || []).map((l) => `<div>${esc(logText(l))}</div>`).join("");
-  let res = "";
-  if (j.status === "failed") res = `<p style="color:var(--bad)">${esc(logText(j.error))}</p>`;
-  if (j.status === "done" && j.result) {
-    const r = j.result;
-    if (r.decode_tps !== undefined) {
-      res = `<dl class="kv"><dt>生成速度</dt><dd>${r.decode_tps?.toFixed?.(1) ?? "–"} token/秒</dd><dt>首个 token</dt><dd>${r.ttft_ms?.toFixed?.(0) ?? "–"} 毫秒</dd>
-        <dt>预填充速度</dt><dd>${r.prefill_tps?.toFixed?.(0) ?? "–"} token/秒</dd><dt>草稿接受率</dt><dd>${r.draft_acceptance != null ? (r.draft_acceptance * 100).toFixed(0) + "%" : "–"}</dd></dl>`;
-    } else if (r.best) {
-      res = `<p>最佳参数：<code>${esc(JSON.stringify(r.best))}</code></p><button class="btn primary" id="apply">采用这组参数</button>`;
-    }
-  }
-  return `<div class="glass-inset logs" style="min-height:120px">${lines || "开始…"}</div>${res}`;
 }
 
 let logsRun = 0;

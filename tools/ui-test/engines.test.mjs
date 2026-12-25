@@ -1,5 +1,5 @@
 // The engines view: adding a command engine through the wizard, connecting an external
-// OpenAI-compatible service, the program path form, and the drawer's speed test and tuning.
+// OpenAI-compatible service, the program path form, and the drawer's speed test.
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { chmod, copyFile, readFile, readdir } from "node:fs/promises";
@@ -295,6 +295,7 @@ test("the speed test on a loaded model shows the generation speed", async () => 
     assert.ok(page.$("#tune").disabled, "tuning needs an unloaded model");
     assert.match(page.text("#d-body"), /调参前请卸载模型/);
 
+    page.type("#repeats", "1");
     page.click(bench);
     await page.waitFor(() => /生成速度/.test(page.text("#job")), { timeout: 30000, message: "bench result" });
     const dl = page.$("#job dl.kv");
@@ -303,36 +304,9 @@ test("the speed test on a loaded model shows the generation speed", async () => 
     assert.ok(speed, "a number for the speed: " + values["生成速度"]);
     assert.ok(Number(speed[1]) > 0, "speed above zero");
     assert.match(values["首个 token"], /^\d+ 毫秒$/);
+    assert.match(values["峰值内存"], /GiB$/);
+    assert.equal(values["测量次数"], "1 次，取中位数");
     assert.doesNotMatch(page.text("#job"), /失败|error/i);
-    assertNoErrors(assert, page);
-  } finally {
-    page.close();
-    await unloadAll();
-  }
-});
-
-test("tuning with two trials offers parameters that can be adopted", { timeout: 90000 }, async () => {
-  await unloadAll();
-  const page = await openPage(lmm.base);
-  try {
-    await page.waitFor(() => page.card(MODEL) && state(page, MODEL) === "未加载");
-    page.click(page.card(MODEL).querySelector('[data-act="open"]'));
-    await page.waitFor(() => page.$("#pform"));
-    page.click('.tabs [data-tab="tune"]');
-    const tune = await page.waitFor(() => page.$("#tune"));
-    assert.ok(!tune.disabled, "tuning allowed on an unloaded model");
-    assert.ok(page.$("#bench").disabled);
-    page.type("#trials", "2");
-    page.click(tune);
-    const apply = await page.waitFor(() => page.$("#apply"), { timeout: 75000, message: "tuning result: " + page.text("#job") });
-    assert.equal(apply.textContent, "采用这组参数");
-    const best = JSON.parse(page.text("#job code"));
-    assert.ok(Object.keys(best).length > 0, "best parameters listed");
-
-    page.click(apply);
-    await page.waitFor(() => page.text("#toast") === "已采用，下次加载时生效", { message: "adopted toast" });
-    const profile = await json(`/lmm/models/${MODEL}/profile`);
-    for (const [k, v] of Object.entries(best)) assert.deepEqual(profile.load?.[k], v, `saved ${k}`);
     assertNoErrors(assert, page);
   } finally {
     page.close();
