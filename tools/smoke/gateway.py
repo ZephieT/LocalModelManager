@@ -476,7 +476,9 @@ def check_residency(base, client, key, lan):
         error = json.load(refused)["error"]
         assert refused.status == 409 and error["type"] == "model_pinned" and refused.headers["x-should-retry"] == "false"
         assert (A in json.dumps(error)) != lan
-    assert isinstance(call(client, "/api/chat", chat(B), key=key, expected=409)["error"], str)
+    with call(client, "/api/chat", chat(B), key=key, stream=True) as refused:
+        assert refused.status == 409 and refused.headers["x-should-retry"] == "false" and isinstance(json.load(refused)["error"], str)
+    assert "pinned" in call(base, generate, unload, expected=403)["error"]
     assert call(base, f"/lmm/models/{B}/load", {}, expected=409)["error"]["details"]["models"] == [A]
     assert call(base, f"/lmm/models/{B}/load", {"replace_pinned": True})["unloaded"] == [A]
     call(base, f"/lmm/models/{A}/pin", {"pinned": False}, method="PUT")

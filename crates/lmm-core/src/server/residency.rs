@@ -17,9 +17,8 @@ use crate::{config, sharing};
 /// Seconds a client should wait before it asks again for a model that couldn't be switched to.
 const RETRY_AFTER: HeaderValue = HeaderValue::from_static("5");
 
-/// Longest settings the app accepts: 30 days idle, five minutes of waiting.
+/// Longest idle time the app accepts: 30 days.
 const MAX_IDLE_MINUTES: u64 = 30 * 24 * 60;
-const MAX_SWITCH_WAIT_SECS: u64 = 300;
 
 /// The fields a request uses to say how long the model should stay, taken out of its
 /// body: `keep_alive` (Ollama) and `ttl` (LM Studio). Values that make no sense are ignored.
@@ -157,7 +156,7 @@ impl Patch {
         if self.idle_unload_minutes.is_some_and(|n| n > MAX_IDLE_MINUTES) {
             return Err("idle_unload_minutes must be at most 43200 (30 days); 0 turns it off");
         }
-        if self.switch_wait_secs.is_some_and(|n| n > MAX_SWITCH_WAIT_SECS) {
+        if self.switch_wait_secs.is_some_and(|n| n > config::MAX_SWITCH_WAIT_SECS) {
             return Err("switch_wait_secs must be at most 300; 0 refuses at once");
         }
         settings.residency.idle_unload_minutes = self.idle_unload_minutes.or(settings.residency.idle_unload_minutes);

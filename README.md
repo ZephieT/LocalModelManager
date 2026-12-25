@@ -192,7 +192,7 @@ LM Studio 的模型目录（`~/.lmstudio/models`、`~/.cache/lm-studio/models`�
 | 接收端的多个客户端 | [添加另一台管理器](#接收端也运行管理器)，在接收端分别开启自动同步 |
 | 本机 Open WebUI | 在“连接客户端”的 Open WebUI 卡片中点击“连接”，然后刷新 Open WebUI |
 | 本机 OpenCode 2 | 在“连接客户端”的 OpenCode 卡片中点击“连接”，写入后在 OpenCode 的模型列表选择 Local Model Manager 下的模型 |
-| 只支持 Ollama 的工具 | `http://127.0.0.1:11500`（`/api/tags`、`/api/chat`、`/api/generate`） |
+| 只支持 Ollama 的工具 | `http://127.0.0.1:11500`（`/api/tags`、`/api/chat`、`/api/generate`、`/api/embed`） |
 | Anthropic 格式的工具 | `http://127.0.0.1:11500`（`/v1/messages`，引擎本身要支持） |
 | 脚本或其他推理客户端 | 用 `/v1/models` 列出模型，或用 `/v1/model/info` 查询[模型能力](docs/API.md#共享模型能力) |
 | 本机管理工具 | 从回环地址调用 [管理接口](docs/API.md#管理接口-lmm) |

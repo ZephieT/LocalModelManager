@@ -59,6 +59,7 @@ fn a_local_client_may_pass_the_default_but_not_the_models_limit() {
     assert_eq!(r.limit(None, 0), None);
     assert_eq!(r.limit(None, 30), default(1800));
     assert_eq!(r.limit(Some(5), 30), model(300));
+    assert_eq!(r.limit(Some(0), 30), None, "0 is never for this model");
 
     r.set_keep(&Caller::Local, Keep::Secs(3600));
     assert_eq!(r.limit(None, 0), request(3600));
@@ -87,7 +88,6 @@ fn a_shared_device_can_only_shorten_the_load_it_alone_uses() {
     assert_eq!(r.limit(None, 30), default(1800), "can't keep it for good");
     r.set_keep(&a, Keep::Secs(60));
     assert_eq!(r.limit(None, 30), request(60));
-    assert_eq!(r.limit(Some(0), 30), model(0));
 
     // Another device didn't load it, and once it uses the model neither has a say.
     r.set_keep(&b, Keep::Secs(1));
@@ -222,6 +222,19 @@ async fn a_pinned_model_is_replaced_only_when_the_user_says_so() {
 }
 
 #[tokio::test]
+async fn a_crashed_pinned_model_is_in_nobodys_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = with_loaded(dir.path(), &[("dead", 50), ("alive", 100)]).await;
+    mgr.set_pinned("dead", true).await.unwrap();
+    instance(&mgr, "dead").await.failed.store(true, Ordering::Relaxed);
+    // It goes before a model that still answers, although it is pinned and newer.
+    mgr.config.write().await.max_loaded_models = 2;
+    assert_eq!(mgr.switch_victims("big").await, ["dead"]);
+    let err = mgr.instance_for("big", false).await.err().unwrap();
+    assert!(err.to_string().contains("engine executable is missing"), "{err}");
+}
+
+#[tokio::test]
 async fn a_switch_waits_for_the_answer_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = with_loaded(dir.path(), &[("a", 0)]).await;
@@ -264,9 +277,11 @@ async fn an_ollama_unload_request_respects_pins_and_running_answers() {
     assert!(mgr.release("a", &Caller::Local).await.unwrap_err().is::<ModelBusy>());
     drop(lease);
     mgr.set_pinned("a", true).await.unwrap();
-    assert!(mgr.release("a", &Caller::Local).await.unwrap_err().is::<ModelPinned>());
+    assert!(mgr.release("a", &Caller::Local).await.unwrap_err().is::<NotYours>());
     mgr.set_pinned("a", false).await.unwrap();
-    mgr.release("a", &Caller::Local).await.unwrap();
+    // Also by the name the engine reports, which local clients may use.
+    *instance(&mgr, "a").await.upstream_model.write().await = "engine-name".into();
+    mgr.release("engine-name", &Caller::Local).await.unwrap();
     assert!(loaded_ids(&mgr).await.is_empty());
     assert_eq!(unloads(&mgr)[0].1, "client_request");
 }

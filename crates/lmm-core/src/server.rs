@@ -1133,15 +1133,15 @@ async fn ollama_error(resp: Response) -> Response {
     if status.is_success() {
         return resp;
     }
-    let retry = resp.headers().get(header::RETRY_AFTER).cloned();
+    let retry: Vec<_> = ["retry-after", "x-should-retry"].into_iter().filter_map(|h| Some((h, resp.headers().get(h)?.clone()))).collect();
     let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap_or_default();
     let message = serde_json::from_slice::<Value>(&body)
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
         .unwrap_or_else(|| status.canonical_reason().unwrap_or("request failed").to_lowercase());
     let mut resp = (status, Json(json!({ "error": message }))).into_response();
-    if let Some(retry) = retry {
-        resp.headers_mut().insert(header::RETRY_AFTER, retry);
+    for (name, value) in retry {
+        resp.headers_mut().insert(name, value);
     }
     resp
 }

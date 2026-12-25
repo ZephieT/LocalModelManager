@@ -55,7 +55,7 @@ test("the global idle time shows as a countdown on models a client loaded", asyn
     // The drawer says what an empty per-model limit means now.
     page.click(page.card(A).querySelector('[data-act="open"]'));
     await page.waitFor(() => page.$('#sform [name="idle"]'));
-    assert.equal(page.$('#sform [name="idle"]').placeholder, "按全局设置，15 分钟");
+    assert.equal(page.$('#sform [name="idle"]').placeholder, "客户端加载时按全局的 15 分钟");
     assertNoErrors(assert, page);
   } finally {
     page.close();

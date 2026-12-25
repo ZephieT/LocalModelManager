@@ -975,18 +975,22 @@ impl Manager {
         Ok((spec, est, eng.manifest.api.clone()))
     }
 
-    /// Other models this app started, least recently used first and pinned ones last.
+    /// Other models this app started: failed ones, then the least recently used, pinned ones last.
     async fn others_by_lru(&self, id: &str) -> Vec<(String, u64)> {
         let pinned = self.config.read().await.residency.pinned.clone();
-        let mut v: Vec<(String, u64, u64)> = self
+        let mut v: Vec<(String, (bool, bool, u64), u64)> = self
             .instances
             .read()
             .await
             .values()
             .filter(|i| i.managed && i.model_id != id)
-            .map(|i| (i.model_id.clone(), i.last_used.load(Ordering::Relaxed), i.held_memory()))
+            .map(|i| {
+                let running = !i.failed.load(Ordering::Relaxed);
+                let order = (running, running && self.pinned_in(&pinned, &i.model_id), i.last_used.load(Ordering::Relaxed));
+                (i.model_id.clone(), order, i.held_memory())
+            })
             .collect();
-        v.sort_by_key(|(m, used, _)| (self.pinned_in(&pinned, m), *used));
+        v.sort_by_key(|(_, order, _)| *order);
         v.into_iter().map(|(m, _, e)| (m, e)).collect()
     }
 
@@ -1559,6 +1563,7 @@ impl Manager {
     pub(crate) async fn reserve_loaded(&self, id: &str) -> Result<RequestLease> {
         let _guard = self.load_lock.lock().await;
         let inst = self.instances.read().await.get(id).cloned().ok_or(ModelUnavailable)?;
+        self.used_by(&inst, &residency::Caller::Local);
         Ok(RequestLease::acquire(inst))
     }
 
@@ -1617,6 +1622,15 @@ impl Manager {
         Some(eng.manifest.api.iter().any(|a| a == api))
     }
 
+    async fn by_upstream_name(&self, name: &str) -> Option<Arc<Instance>> {
+        for i in self.instances.read().await.values() {
+            if *i.upstream_model.read().await == name {
+                return Some(i.clone());
+            }
+        }
+        None
+    }
+
     /// Finds the instance for a request, loading it if auto_load allows.
     pub async fn instance_for(self: &Arc<Self>, model: &str, remote: bool) -> Result<RequestLease> {
         self.checked_instance_for(model, remote, |_| Ok(())).await
@@ -1634,7 +1648,7 @@ impl Manager {
         let model = model.as_str();
         let caller = if remote { residency::Caller::Remote(crate::sharing::caller()?) } else { residency::Caller::Local };
         let start = std::time::Instant::now();
-        let deadline = start + Duration::from_secs(self.config.read().await.residency.switch_wait_secs);
+        let deadline = start + self.config.read().await.residency.switch_wait();
         let mut check = Some(check);
         let mut checked = None;
         // Once, or again while the model to replace is still answering, up to `switch_wait_secs`.
@@ -1642,13 +1656,17 @@ impl Manager {
             let guard = self.load_lock.lock().await;
             let shared = if remote {
                 let (approved, info) = crate::sharing::approved(self, model).await.ok_or(ModelUnavailable)?;
-                match check.take() {
-                    Some(check) => check(&info)?,
-                    // The options were checked against another plan; let the client ask again.
-                    None if checked.as_ref() != Some(&info) => return Err(ModelBusy.into()),
-                    None => {}
+                if let Some(check) = check.take() {
+                    check(&info)?;
                 }
-                checked = Some(info);
+                let options = (info.reasoning, info.explicit_variants);
+                // The request was already changed to fit other options; let the client ask again.
+                if checked.as_ref().is_some_and(|before| *before != options) {
+                    let e = ModelBusy.into();
+                    self.report_refused_switch(model, &caller, &e, start.elapsed());
+                    return Err(e);
+                }
+                checked = Some(options);
                 Some(approved)
             } else {
                 None
@@ -1656,12 +1674,7 @@ impl Manager {
             let mut found = self.instances.read().await.get(model).cloned();
             // Only local clients may use an upstream alias.
             if !remote && found.is_none() {
-                for i in self.instances.read().await.values() {
-                    if *i.upstream_model.read().await == model {
-                        found = Some(i.clone());
-                        break;
-                    }
-                }
+                found = self.by_upstream_name(model).await;
             }
             let inst = match found {
                 Some(i) if remote && i.shared_model != shared => return Err(ModelUnavailable.into()),

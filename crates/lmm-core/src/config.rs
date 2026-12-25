@@ -116,6 +116,15 @@ impl Default for ResidencyConfig {
     }
 }
 
+/// Longest wait for a switch. The app refuses more; a larger value in config.toml counts as this.
+pub(crate) const MAX_SWITCH_WAIT_SECS: u64 = 300;
+
+impl ResidencyConfig {
+    pub(crate) fn switch_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.switch_wait_secs.min(MAX_SWITCH_WAIT_SECS))
+    }
+}
+
 impl AppConfig {
     pub fn local_openai_url(&self) -> String {
         format!("http://127.0.0.1:{}/v1", self.gateway_port)
@@ -222,7 +231,7 @@ pub struct ModelProfile {
     pub load: LoadParams,
     pub sampling: SamplingDefaults,
     /// Unload after this many idle minutes, also when loaded by hand
-    /// (None = the global default for models a client loaded, else never).
+    /// (None = the global default for models a client loaded, else never; 0 = never).
     pub idle_unload_minutes: Option<u64>,
     /// Fields a newer version wrote, kept when this one saves.
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]

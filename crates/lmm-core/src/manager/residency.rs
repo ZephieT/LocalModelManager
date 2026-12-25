@@ -4,7 +4,8 @@
 //! 1. A pinned model is never unloaded by a timer, and a client's request for
 //!    another model doesn't replace it.
 //! 2. A model the user loaded stays until the user's own limit for that model
-//!    (`idle_unload_minutes` in its profile) runs out.
+//!    (`idle_unload_minutes` in its profile; 0 is never) runs out. A client on
+//!    this computer can still ask to unload it (Ollama's `keep_alive: 0` without a prompt).
 //! 3. A model a client's request loaded uses that limit, else the global default.
 //! 4. A request's `keep_alive` or `ttl` changes the limit of a model a client
 //!    loaded. A local client may go past the global default but not past the limit
@@ -144,14 +145,15 @@ impl Residency {
         matches!(&self.0.lock().unwrap().origin, Origin::Remote(Some(owner)) if owner == device)
     }
 
-    fn set_keep(&self, caller: &Caller, keep: Keep) {
-        let allowed = match caller {
-            Caller::Local => self.0.lock().unwrap().origin == Origin::Client,
-            Caller::Remote(id) => self.owned_by(id),
+    /// Returns whether that changed anything.
+    fn set_keep(&self, caller: &Caller, keep: Keep) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let allowed = match (&s.origin, caller) {
+            (Origin::Client, Caller::Local) => true,
+            (Origin::Remote(Some(owner)), Caller::Remote(id)) => owner == id,
+            _ => false,
         };
-        if allowed {
-            self.0.lock().unwrap().keep = Some(keep);
-        }
+        allowed && s.keep.replace(keep) != Some(keep)
     }
 
     /// Starts the idle time again.
@@ -161,11 +163,13 @@ impl Residency {
 
     fn limit(&self, model_minutes: Option<u64>, default_minutes: u64) -> Option<Limit> {
         let s = self.0.lock().unwrap();
-        let of_model = model_minutes.map(|m| Limit { secs: m.saturating_mul(60), source: "model" });
+        // 0 keeps this model whatever the global default says.
+        let of_model = model_minutes.filter(|m| *m > 0).map(|m| Limit { secs: m.saturating_mul(60), source: "model" });
         if s.origin == Origin::User {
             return of_model;
         }
-        let of_default = (default_minutes > 0).then(|| Limit { secs: default_minutes.saturating_mul(60), source: "default" });
+        let of_default =
+            (default_minutes > 0 && model_minutes.is_none()).then(|| Limit { secs: default_minutes.saturating_mul(60), source: "default" });
         let base = of_model.or(of_default);
         // Only a local client may go past the global default, and nobody past the model's own limit.
         let only_shorter = of_model.is_some() || matches!(s.origin, Origin::Remote(_));
@@ -216,13 +220,13 @@ impl std::fmt::Display for ModelPinned {
 
 impl std::error::Error for ModelPinned {}
 
-/// A shared device asked to unload a model that others use or loaded.
+/// A client asked to unload a model that isn't its to unload.
 #[derive(Debug)]
-pub(crate) struct NotYours;
+pub(crate) struct NotYours(&'static str);
 
 impl std::fmt::Display for NotYours {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("only the device that loaded this model can unload it, while nobody else uses it")
+        f.write_str(self.0)
     }
 }
 
@@ -278,7 +282,10 @@ impl Manager {
             return Ok(());
         }
         let pinned = self.config.read().await.residency.pinned.clone();
-        let models: Vec<String> = victims.iter().filter(|v| self.pinned_in(&pinned, v)).cloned().collect();
+        let instances = self.instances.read().await;
+        // A pin keeps a running model, not what is left of a crashed one.
+        let failed = |id: &String| instances.get(id).is_some_and(|i| i.failed.load(Ordering::Relaxed));
+        let models: Vec<String> = victims.iter().filter(|v| self.pinned_in(&pinned, v) && !failed(v)).cloned().collect();
         if models.is_empty() {
             return Ok(());
         }
@@ -327,7 +334,10 @@ impl Manager {
     /// Applies a request's `keep_alive` or `ttl` as far as its sender may set one.
     pub(crate) fn keep_for(&self, lease: &RequestLease, caller: &Caller, keep: Option<Keep>) {
         if let Some(keep) = keep.filter(|_| lease.managed) {
-            lease.residency.set_keep(caller, keep);
+            if lease.residency.set_keep(caller, keep) {
+                let id = &lease.model_id;
+                self.events.emit(Draft::new("residency_changed", format!("a client changed how long {id} stays loaded")).model(id));
+            }
         }
     }
 
@@ -339,15 +349,25 @@ impl Manager {
         if matches!(caller, Caller::Remote(_)) && crate::sharing::approved(self, id).await.is_none() {
             return Err(ModelUnavailable.into());
         }
-        let Some(inst) = self.instances.read().await.get(id).cloned() else {
+        let mut found = self.instances.read().await.get(id).cloned();
+        if found.is_none() && *caller == Caller::Local {
+            found = self.by_upstream_name(id).await;
+        }
+        let Some(inst) = found else {
             return if self.entry(id).await.is_some() { Ok(()) } else { Err(ModelUnavailable.into()) };
         };
         if let Caller::Remote(device) = caller {
             if !inst.residency.owned_by(device) {
-                return Err(NotYours.into());
+                return Err(NotYours("only the device that loaded this model can unload it, while nobody else uses it").into());
             }
         }
-        self.check_pinned(std::slice::from_ref(id), false).await?;
+        if !inst.managed {
+            return Err(NotYours("this model runs in another program; unload it there").into());
+        }
+        let id = &inst.model_id;
+        if self.check_pinned(std::slice::from_ref(id), false).await.is_err() {
+            return Err(NotYours("this model is pinned on this computer and stays loaded").into());
+        }
         self.check_idle(std::slice::from_ref(id)).await?;
         self.unload_locked(id, !inst.remote_load, "client_request").await
     }

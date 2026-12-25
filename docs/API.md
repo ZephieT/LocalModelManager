@@ -42,9 +42,9 @@
 
 模型空闲多久后自动卸载，由下面几条按顺序决定。空闲从最后一个请求结束（或加载完成）时算起，每次自动卸载都发一条带原因的 `model_unloaded` 事件。
 
-1. **钉住的模型**不会被计时器卸载，也不会被客户端的请求换掉（返回 409 `model_pinned`，响应头 `x-should-retry: false`，本机请求的 `error.details.models` 列出是哪些）。用户仍可手动卸载。钉住只影响已加载的模型，程序启动时不会自动加载它
-2. **用户手动加载的模型**只看它自己保存的 `idle_unload_minutes`，没设就一直留着。换模型时仍会被替换，和以前一样
-3. **客户端请求触发加载的模型**先看模型自己的 `idle_unload_minutes`，没设时用全局的 `residency.idle_unload_minutes`（默认 0，不自动卸载）
+1. **钉住的模型**不会被计时器卸载，也不会被客户端的请求换掉（返回 409 `model_pinned`，响应头 `x-should-retry: false`，本机请求的 `error.details.models` 列出是哪些；Ollama 接口只返回文字和响应头）。用户仍可手动卸载。钉住只影响已加载的模型，程序启动时不会自动加载它
+2. **用户手动加载的模型**只看它自己保存的 `idle_unload_minutes`，没设或设为 0 就一直留着。换模型时仍会被替换，和以前一样。本机的 Ollama 客户端也可以明确请求卸载它（见 [Ollama 风格](#ollama-风格)）
+3. **客户端请求触发加载的模型**先看模型自己的 `idle_unload_minutes`，没设时用全局的 `residency.idle_unload_minutes`（默认 0，不自动卸载）。模型自己设为 0 表示不受全局设置影响
 4. **请求里的 `keep_alive` 或 `ttl`** 只对客户端触发加载的模型有效，最后一个带这个字段的请求算数。本机客户端可以比全局时间长或短，但不能超过模型自己保存的时间
 
 `keep_alive` 按 Ollama 的写法：秒数、`"5m"`、`"1h30m"`，0 表示回答完就卸载，负数表示不自动卸载。`ttl` 是 LM Studio 的写法，单位为秒。两个字段在 `/v1` 和 `/api` 的推理接口上都能用，不会转给本机引擎；转发到外部服务时，`/v1` 接口原样带上。写法无效时忽略，不报错。
@@ -178,7 +178,7 @@ Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabl
 
 `/api/embed` 接受 `input`（一段文字或一组文字）和 `dimensions`，返回 `embeddings`；旧的 `/api/embeddings` 接受一个 `prompt`，返回 `embedding`。两者都转给引擎的 `/v1/embeddings`，引擎要支持嵌入（llama.cpp 需要用 `--embeddings` 启动，可写在额外命令行参数里）。`truncate` 被忽略，文字太长时返回引擎的错误。
 
-不带内容的请求按 Ollama 的约定处理：`/api/generate` 没有 `prompt`、`/api/chat` 没有 `messages`、`/api/embed` 没有 `input` 时只加载模型，返回 `done_reason: "load"`（嵌入接口返回空列表）。前两个接口再带上 `keep_alive: 0` 时卸载模型，返回 `done_reason: "unload"`；模型正在回答时返回 409，钉住时返回 409 `model_pinned`。本机的 `/api/ps` 带 `expires_at`，不会自动卸载的模型给出约 100 年后的时间。
+不带内容的请求按 Ollama 的约定处理：`/api/generate` 没有 `prompt`、`/api/chat` 没有 `messages`、`/api/embed` 没有 `input` 时只加载模型，返回 `done_reason: "load"`（嵌入接口返回空列表）。前两个接口再带上 `keep_alive: 0` 时卸载模型，返回 `done_reason: "unload"`；模型正在回答时返回 409，钉住或在外部服务里运行时返回 403。本机的 `/api/ps` 带 `expires_at`，不会自动卸载的模型给出约 100 年后的时间。
 
 `/api/tags` 返回可供缓存的元数据摘要。`/api/show` 返回相同的 `details`、有效的 `model_info.general.context_length` 和 `capabilities`。可调思考的模型包含 `thinking` 能力。默认值可确定时返回 `thinking.values` 和 `thinking.default`。[聊天](https://docs.ollama.com/api/chat)和[生成](https://docs.ollama.com/api/generate)均可传 `think` 选择布尔开关或模型支持的强度字符串。`null` 和省略该字段都会使用引擎默认值。引擎返回的思考内容分别放在 `message.thinking` 和 `thinking`。
 
@@ -307,6 +307,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 | `model_unloading` | 开始停止引擎（最多约 15 秒），之后是 `model_unloaded` | 同 `model_unloaded` |
 | `model_unloaded` | 模型卸载 | `user`（手动或点“清除”）、`cleared`（重新加载前清掉了失败的实例）、`replaced`（达到 `max_loaded_models`，给别的模型让位）、`make_room`（为别的模型腾内存）、`idle`（超过你设置的闲置时间）、`keep_alive`（超过客户端请求的时间）、`client_request`（Ollama 客户端请求卸载）、`quit`（程序退出）。`idle` 和 `keep_alive` 带 `data.idle_limit`（`secs`、`source`）和 `data.loaded_by` |
 | `model_pinned`、`model_unpinned` | 钉住、取消钉住 | |
+| `residency_changed` | 客户端的 `keep_alive` 或 `ttl` 改变了模型的驻留时间 | 新的时限从 `GET /lmm/models` 读取 |
 | `switch_refused` | 客户端要换模型但被拒绝 | `busy`（等到超时当前模型仍在回答）、`pinned`（当前模型钉住了）；`model_id` 是客户端要的模型，`data.remote`、`data.waited_ms` |
 | `model_id_aliased` | 改名或挪动的模型换了 ID，旧 ID 成为别名 | `model_id` 是新 ID，`data.alias` 是旧 ID |
 | `models_changed` | 模型列表可能变了 | `rescan`（重新检测）、`folders`（模型目录变更）、`remote`（已连接服务的模型列表变了） |

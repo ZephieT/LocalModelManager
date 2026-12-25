@@ -17,7 +17,7 @@ function countdown(at) {
 function residencyLine(m) {
   const inst = m.instance;
   const running = inst?.managed && inst.state !== "failed";
-  if (m.external || (!running && !m.pinned)) return "";
+  if (m.external || inst?.state === "stopping" || (!running && !m.pinned)) return "";
   const stay = m.residency;
   const limit = stay?.idle_limit;
   let text = "";
@@ -29,7 +29,7 @@ function residencyLine(m) {
     title = `时长来自${REMINDER[limit.source] || "设置"}`;
     text = stay.unload_at
       ? `<span data-unload-at="${Number(stay.unload_at)}">${countdown(stay.unload_at)}</span>`
-      : `空闲 ${fmtDur(limit.secs)}后自动卸载`;
+      : limit.secs ? `空闲 ${fmtDur(limit.secs)}后自动卸载` : "回答完就自动卸载";
   } else if (stay?.loaded_by === "user" && status?.residency?.idle_unload_minutes > 0) {
     text = "手动加载，不会自动卸载";
     title = "全局的闲置时间只对客户端触发加载的模型生效。";
@@ -53,7 +53,12 @@ document.addEventListener("click", async (e) => {
 
 setInterval(() => {
   if (document.hidden) return;
-  for (const el of document.querySelectorAll("[data-unload-at]")) el.textContent = countdown(Number(el.dataset.unloadAt));
+  for (const el of document.querySelectorAll("[data-unload-at]")) {
+    const at = Number(el.dataset.unloadAt);
+    el.textContent = countdown(at);
+    // Close to the end, check whether a request has moved it.
+    if (at - Date.now() / 1000 < 5) refreshSoon();
+  }
 }, 1000);
 
 // Asks before a load replaces pinned models. Resolves to true when the user agrees.
