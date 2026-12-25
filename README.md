@@ -145,6 +145,7 @@ api_key = ""                # 只影响本机推理客户端，可用 Bearer 或
 model_dirs = ["/Volumes/SSD/models"]   # 额外的模型目录
 backend_port_start = 18100  # 引擎进程从这个端口开始分配
 memory_budget_fraction = 0.85
+count_other_programs = true # 加载前从预算里扣掉 Ollama、LM Studio 等程序里模型占的内存；false 表示只显示、不扣除
 max_loaded_models = 1       # 同时加载几个模型：1 表示加载新模型时先卸载当前的；0 表示不限
 probe_ports = [8000, 8080, 1234, 11434, 10000]  # 启动时探测已在运行的服务
 cors_origins = []           # 浏览器里的网页客户端要直接调用网关时，填它的来源

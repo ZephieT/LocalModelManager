@@ -46,6 +46,7 @@ function renderSystem() {
       ${h.gpu ? `<dt>专用显存</dt><dd>${esc(h.gpu.name)}，${gb(h.gpu.total_bytes)}</dd>` : ""}
       <dt>内存</dt><dd>${gb(h.total_memory_bytes)}，可用 <span id="system-available">${gb(status.memory.available_bytes)}</span>${h.unified_memory ? "（统一内存）" : ""}</dd>
       <dt>模型内存上限</dt><dd>${gb(status.memory.budget_bytes)}</dd>
+      ${status.memory.other_programs?.length ? `<dt>其他程序的模型</dt><dd id="other-programs">${esc(programsText(status.memory.other_programs))}</dd>` : ""}
       <dt>模型加载</dt><dd><label title="关闭后，加载新模型会卸载当前模型"><input type="checkbox" id="multi" ${status.max_loaded_models === 1 ? "" : "checked"}>
         允许同时加载多个模型</label></dd>
       <dt>配置目录</dt><dd><code>${esc(status.config_dir)}</code> <button class="btn small" id="open-config">打开目录</button>

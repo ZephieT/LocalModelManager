@@ -17,6 +17,7 @@ use crate::detect::running::probe_ports;
 use crate::detect::{self, CatalogEntry, Hardware, ModelFormat, RunningServer};
 use crate::engine::{self, EngineStatus, InstalledEngine, LaunchSpec};
 use crate::events::Draft;
+use crate::other_programs::{Admission, OtherProgram};
 use crate::process::{self, LogBuffer, ProcHandle};
 use crate::remote::Catalog;
 use crate::sharing::{SharedModel, Sharing};
@@ -50,6 +51,8 @@ pub struct Instance {
     pub command_line: String,
     pub params: LoadParams,
     pub est_memory_bytes: u64,
+    /// The part of that estimate that is prompt cache nobody asked for by name.
+    unasked_cache: u64,
     /// Set once the engine failed; a failed model holds no memory.
     pub failed: AtomicBool,
     pub started_at: u64,
@@ -116,6 +119,8 @@ pub struct NotEnoughMemory {
     pub budget_bytes: u64,
     /// Loaded models whose unloading would make it fit (empty when even that is not enough).
     pub would_unload: Vec<String>,
+    /// Other programs holding models, already taken off `budget_bytes`. Local clients only.
+    pub other_programs: Vec<OtherProgram>,
 }
 
 impl std::fmt::Display for NotEnoughMemory {
@@ -132,7 +137,11 @@ impl std::fmt::Display for NotEnoughMemory {
             write!(f, "It doesn't fit even with nothing else loaded; lower ctx_size or use a smaller KV cache type, or load with force.")
         } else {
             write!(f, "Unloading {} would make room (load with make_room), or load with force.", self.would_unload.join(", "))
+        }?;
+        if !self.other_programs.is_empty() {
+            write!(f, " The budget leaves out what other programs hold: {}.", crate::other_programs::describe(&self.other_programs))?;
         }
+        Ok(())
     }
 }
 
@@ -173,8 +182,18 @@ fn reclaimable_bytes(resident: u64, mapped: u64, estimate: u64, mapped_is_used: 
 }
 
 impl Instance {
-    /// Memory this model counts against the budget: none once it has failed.
+    /// Memory this model counts against the budget: none once it has failed. A prompt
+    /// cache left at its default counts as far as it has really filled up.
     pub fn held_memory(&self) -> u64 {
+        if self.failed.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let least = self.est_memory_bytes.saturating_sub(self.unasked_cache);
+        self.monitor.memory_bytes().unwrap_or(0).clamp(least, self.est_memory_bytes)
+    }
+
+    /// The most this model may come to hold.
+    fn full_memory(&self) -> u64 {
         if self.failed.load(Ordering::Relaxed) {
             0
         } else {
@@ -336,6 +355,8 @@ pub struct Manager {
     cleaned: std::sync::Mutex<(Vec<crate::orphans::RunningRecord>, u64)>,
     /// Memory of engines started outside the model list (auto-tuning trials, engine tests).
     reserved: Arc<AtomicU64>,
+    /// Other programs that hold models in memory.
+    pub(crate) others: crate::other_programs::Tracker,
     /// Published model ids and the aliases of renamed or moved models (model-ids.json).
     pub(crate) ids: std::sync::Mutex<crate::ids::ModelIds>,
     /// Held from `settle_ids` to `commit_ids`, so two scans don't overwrite each other's ids.
@@ -353,7 +374,7 @@ impl Drop for Reservation {
 
 /// Why an engine outside the model list wasn't started.
 pub(crate) fn unlisted_over_budget(required: u64) -> anyhow::Error {
-    anyhow!("needs about {:.1} GiB, more than the memory budget that loaded models leave", required as f64 / GIB)
+    anyhow!("needs about {:.1} GiB, more than the memory budget that loaded models and other programs leave", required as f64 / GIB)
 }
 
 impl Manager {
@@ -399,6 +420,7 @@ impl Manager {
             strays: Default::default(),
             cleaned: std::sync::Mutex::new((cleaned, now())),
             reserved: Arc::default(),
+            others: Default::default(),
             ids: std::sync::Mutex::new(crate::ids::ModelIds::load(&config_dir_for_ids)),
             ids_lock: Mutex::new(()),
         });
@@ -540,6 +562,7 @@ impl Manager {
                         command_line: String::new(),
                         params: LoadParams::default(),
                         est_memory_bytes: 0,
+                        unasked_cache: 0,
                         failed: AtomicBool::new(false),
                         started_at: now(),
                         last_used: AtomicU64::new(0),
@@ -682,7 +705,8 @@ impl Manager {
         spec.memory_limit.unwrap_or_else(|| {
             let weights = entry.size_bytes.saturating_add(draft_size).saturating_add(spec.projector_bytes);
             // The plan already includes architecture defaults absent from the caller's raw parameters.
-            engine::estimate_bytes(weights, spec.kv_bytes.unwrap_or(0))
+            let cache = spec.prompt_cache.as_ref().map_or(0, |c| c.bytes);
+            engine::estimate_bytes(weights, spec.kv_bytes.unwrap_or(0)).saturating_add(cache)
         })
     }
 
@@ -692,9 +716,24 @@ impl Manager {
     }
 
     /// The configured ceiling stays stable for model discovery and client
-    /// capabilities. Apply live VM pressure only when admitting a new process.
-    pub async fn admission_budget(&self) -> u64 {
-        let ceiling = self.memory_budget().await;
+    /// capabilities. Other programs' models and live VM pressure apply only when
+    /// admitting a new process.
+    pub async fn admission(&self) -> Admission {
+        let (ceiling, others, other_bytes) = self.admission_ceiling().await;
+        let budget = self.pressure_limit(ceiling).await;
+        Admission { budget, pressure_limited: budget < ceiling, others, other_bytes }
+    }
+
+    /// The configured budget without what other programs' models hold, those programs, and
+    /// how much that takes off.
+    async fn admission_ceiling(&self) -> (u64, Vec<OtherProgram>, u64) {
+        let others = self.other_programs().await;
+        let counted = self.config.read().await.count_other_programs;
+        let other_bytes = if counted { others.iter().map(|p| p.memory_bytes).sum() } else { 0 };
+        (self.memory_budget().await.saturating_sub(other_bytes), others, other_bytes)
+    }
+
+    async fn pressure_limit(&self, ceiling: u64) -> u64 {
         use detect::hardware::Pressure;
         let pressure = detect::hardware::memory_pressure();
         if !self.hardware.unified_memory || pressure == Pressure::Normal {
@@ -936,7 +975,8 @@ impl Manager {
         let staying = self.others_by_lru(id).await;
         let excess = if max_loaded > 0 { (staying.len() + 1).saturating_sub(max_loaded) } else { 0 };
         let others: u64 = staying.iter().skip(excess).map(|(_, m)| m).sum::<u64>() + self.stray_bytes() + self.reserved_bytes();
-        self.plan_with_budget(id, params, port, budget.saturating_sub(others)).await
+        let leaving: Vec<String> = staying.into_iter().take(excess).map(|(m, _)| m).collect();
+        self.plan_replacing(id, params, port, budget.saturating_sub(others), &leaving).await
     }
 
     pub(crate) async fn plan_with_budget(
@@ -945,6 +985,18 @@ impl Manager {
         params: &LoadParams,
         port: u16,
         free_budget_bytes: u64,
+    ) -> Result<(LaunchSpec, u64, Vec<String>)> {
+        self.plan_replacing(id, params, port, free_budget_bytes, &[]).await
+    }
+
+    /// `leaving` are loaded models that stop before this launch.
+    async fn plan_replacing(
+        &self,
+        id: &str,
+        params: &LoadParams,
+        port: u16,
+        free_budget_bytes: u64,
+        leaving: &[String],
     ) -> Result<(LaunchSpec, u64, Vec<String>)> {
         let entry = self.entry(id).await.ok_or_else(|| anyhow!("unknown model {id}"))?;
         if entry.is_draft {
@@ -958,7 +1010,8 @@ impl Manager {
         if let Some(path) = draft.as_deref().map(std::path::Path::new).filter(|p| p.is_absolute()) {
             anyhow::ensure!(path.exists(), "draft model is missing");
         }
-        let mem = engine::MemInfo { total_bytes: self.hardware.total_memory_bytes, free_budget_bytes };
+        let cache_room_bytes = Some(self.cache_room(id, leaving).await);
+        let mem = engine::MemInfo { total_bytes: self.hardware.total_memory_bytes, free_budget_bytes, cache_room_bytes };
         let spec = engine::build_launch(&eng, &entry, params, draft.as_deref(), port, mem)?;
         let est = spec.memory_limit.unwrap_or(spec.uncapped_bytes);
         Ok((spec, est, eng.manifest.api.clone()))
@@ -986,6 +1039,24 @@ impl Manager {
         let excess = if max == 0 { 0 } else { (others.len() + 1).saturating_sub(max) };
         let instances = self.instances.read().await;
         others[..excess].iter().filter_map(|(m, _)| instances.get(m)).map(|i| i.reclaimable()).sum()
+    }
+
+    /// What a launch of `id` may fill in all, its prompt cache included. Stricter than the
+    /// admission check: loaded models count with their caches full, a forced load still
+    /// leaves other programs their share, and where the GPU shares memory with everything
+    /// else, what is really free right now is the limit.
+    async fn cache_room(&self, id: &str, leaving: &[String]) -> u64 {
+        let ceiling = self.admission_ceiling().await.0;
+        let instances = self.instances.read().await;
+        let (gone, staying): (Vec<_>, Vec<_>) =
+            instances.values().filter(|i| i.managed).partition(|i| i.model_id == id || leaving.contains(&i.model_id));
+        let held =
+            staying.iter().map(|i| i.full_memory()).sum::<u64>().saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
+        let room = ceiling.saturating_sub(held);
+        match detect::hardware::available_memory() {
+            free if free > 0 && self.hardware.unified_memory => room.min(free.saturating_add(gone.iter().map(|i| i.reclaimable()).sum())),
+            _ => room,
+        }
     }
 
     /// Starts a model. Returns once the process is spawned; readiness is tracked in the background.
@@ -1037,11 +1108,11 @@ impl Manager {
 
         let taken: Vec<u16> = self.instances.read().await.values().filter_map(|i| i.port).collect();
         let port = process::free_port(cfg.backend_port_start, &taken)?;
-        let budget = self.admission_budget().await;
+        let Admission { budget, others: other_programs, other_bytes, .. } = self.admission().await;
         // Tuning trials and engine tests can't be unloaded to make room, so they always count.
         let mut used = staying.iter().map(|(_, m)| m).sum::<u64>().saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
         let plan_budget = if opts.force { self.memory_budget().await } else { budget };
-        let (mut spec, mut est, mut api) = self.plan_with_budget(id, &params, port, plan_budget.saturating_sub(used)).await?;
+        let (mut spec, mut est, mut api) = self.plan_replacing(id, &params, port, plan_budget.saturating_sub(used), &unloaded).await?;
         let mut warnings = Vec::new();
         let mut n = spec.required_bytes();
         if n > 0 && used.saturating_add(n) > budget {
@@ -1060,7 +1131,7 @@ impl Manager {
                 unloaded.extend(would);
                 self.check_idle(&unloaded).await?;
                 used -= freed;
-                (spec, est, api) = self.plan_with_budget(id, &params, port, budget.saturating_sub(used)).await?;
+                (spec, est, api) = self.plan_replacing(id, &params, port, budget.saturating_sub(used), &unloaded).await?;
                 n = spec.required_bytes();
             } else if !opts.force {
                 return Err(NotEnoughMemory {
@@ -1069,6 +1140,7 @@ impl Manager {
                     in_use_bytes: used,
                     budget_bytes: budget,
                     would_unload: if fits_after { would } else { vec![] },
+                    other_programs: if other_bytes > 0 { other_programs } else { vec![] },
                 }
                 .into());
             }
@@ -1153,6 +1225,7 @@ impl Manager {
             command_line: spec.command_line(),
             params,
             est_memory_bytes: est,
+            unasked_cache: spec.prompt_cache.as_ref().map_or(0, |c| c.unasked_bytes()),
             failed: AtomicBool::new(false),
             started_at: now(),
             last_used: AtomicU64::new(now()),
@@ -1173,7 +1246,9 @@ impl Manager {
             Draft::new("model_loading", format!("{id} is loading with {}", inst.engine_id))
                 .model(id)
                 .reason(if remote { "remote_request" } else { "request" })
-                .data(serde_json::json!({"engine_id": inst.engine_id, "estimated_bytes": est, "unloaded": unloaded})),
+                .data(serde_json::json!({
+                    "engine_id": inst.engine_id, "estimated_bytes": est, "prompt_cache": spec.prompt_cache, "unloaded": unloaded,
+                })),
         );
 
         let me = self.clone();
@@ -1378,7 +1453,7 @@ impl Manager {
     /// admission budget. Call with `load_lock` held, plan and spawn under it, and keep
     /// the `reserve` guard until the engine has stopped, so loads and other trials see it.
     pub(crate) async fn unlisted_budget(&self) -> (u64, u64) {
-        let budget = self.admission_budget().await;
+        let budget = self.admission().await.budget;
         let used = self.memory_in_use().await.saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
         (budget.saturating_sub(used), budget)
     }
@@ -1397,10 +1472,9 @@ impl Manager {
         self.strays.read().unwrap().clone()
     }
 
-    /// Looks for engine processes nobody manages (see `orphans::find_strays`).
-    pub async fn scan_strays(&self) {
-        let engines: Vec<crate::orphans::EngineProgram> = self
-            .engines
+    /// Installed engines as programs, to recognise their processes.
+    pub(crate) async fn engine_programs(&self) -> Vec<crate::orphans::EngineProgram> {
+        self.engines
             .read()
             .await
             .iter()
@@ -1410,7 +1484,12 @@ impl Manager {
                 program: e.path.clone(),
                 prefix_args: e.prefix_args.clone(),
             })
-            .collect();
+            .collect()
+    }
+
+    /// Looks for engine processes nobody manages (see `orphans::find_strays`).
+    pub async fn scan_strays(&self) {
+        let engines = self.engine_programs().await;
         let (ours, files): (Vec<u32>, Vec<PathBuf>) = {
             let inst = self.instances.read().await;
             (inst.values().filter_map(|i| i.proc_.as_ref()?.pid).collect(), inst.values().flat_map(|i| i.mapped_files.clone()).collect())
@@ -1748,6 +1827,7 @@ mod tests {
             strays: Default::default(),
             cleaned: std::sync::Mutex::new((vec![], 0)),
             reserved: Arc::default(),
+            others: Default::default(),
             ids: Default::default(),
             ids_lock: Mutex::new(()),
         })
@@ -1773,6 +1853,7 @@ mod tests {
             command_line: String::new(),
             params: LoadParams::default(),
             est_memory_bytes: est,
+            unasked_cache: 0,
             failed: AtomicBool::new(false),
             started_at: 0,
             last_used: AtomicU64::new(last_used),
@@ -1874,6 +1955,89 @@ mod tests {
         // With the trial gone the load passes the memory check and stops at the missing program.
         let err = mgr.load("big", None, LoadOptions::default()).await.err().unwrap();
         assert!(err.to_string().contains("engine executable is missing"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn models_in_other_programs_come_off_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        // 27.2 GiB of budget; the model needs about 10.8 GiB.
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        let whole = mgr.memory_budget().await;
+        mgr.set_other_programs(&[("Ollama", 12 * GIB_BYTES), ("LM Studio Bionic", 6 * GIB_BYTES)]).await;
+        let admission = mgr.admission().await;
+        assert_eq!((admission.budget, admission.other_bytes), (whole - 18 * GIB_BYTES, 18 * GIB_BYTES));
+        assert!(!admission.pressure_limited);
+        // Tuning trials and engine tests go by the same budget.
+        assert_eq!(mgr.unlisted_budget().await.0, whole - 18 * GIB_BYTES);
+
+        let err = mgr.load("big", None, LoadOptions::default()).await.err().unwrap();
+        let short = err.downcast_ref::<NotEnoughMemory>().expect("not enough memory");
+        assert_eq!(short.budget_bytes, admission.budget);
+        assert_eq!(short.other_programs, admission.others);
+        assert!(short.would_unload.is_empty());
+        assert!(short.to_string().contains("Ollama (about 12.0 GiB), LM Studio Bionic (about 6.0 GiB)"), "{short}");
+        // Loading anyway stays the user's choice.
+        let err = mgr.load("big", None, LoadOptions { force: true, ..Default::default() }).await.err().unwrap();
+        assert!(err.to_string().contains("engine executable is missing"), "{err}");
+
+        // Switched off in config.toml: still listed, no longer counted.
+        mgr.config.write().await.count_other_programs = false;
+        let admission = mgr.admission().await;
+        assert_eq!((admission.budget, admission.other_bytes, admission.others.len()), (whole, 0, 2));
+        let err = mgr.load("big", None, LoadOptions::default()).await.err().unwrap();
+        assert!(err.to_string().contains("engine executable is missing"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_loaded_model_holds_its_prompt_cache_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        let budget = mgr.memory_budget().await;
+        // Alone, llama.cpp's own 8 GiB default fits beside the model.
+        let (spec, est, _) = mgr.plan_for_limit("big", &LoadParams::default(), 1, budget).await.unwrap();
+        assert_eq!(spec.prompt_cache.as_ref().unwrap().source, "engine");
+        let entry = mgr.entry("big").await.unwrap();
+        assert_eq!(Manager::estimate_memory(&entry, &LoadParams::default(), 0, &spec), est);
+        // Less room leaves less cache, not a refused load.
+        let trial = mgr.reserve(12 * GIB_BYTES);
+        let (spec, _, _) = mgr.plan_for_limit("big", &LoadParams::default(), 1, budget).await.unwrap();
+        let cache = spec.prompt_cache.as_ref().unwrap();
+        assert_eq!((cache.source, cache.limit_mib), ("auto", 3328));
+        assert!(spec.required_bytes() <= budget - 12 * GIB_BYTES);
+        drop(trial);
+    }
+
+    #[tokio::test]
+    async fn a_default_cache_does_not_keep_a_second_model_out() {
+        let dir = tempfile::tempdir().unwrap();
+        // 27.2 GiB: two models of about 10.8 GiB fit, with 5.6 GiB to spare.
+        let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+        mgr.config.write().await.max_loaded_models = 0;
+        let budget = mgr.memory_budget().await;
+        let first = |unasked_cache| {
+            let mut i = Arc::into_inner(loaded("first", 18 * GIB_BYTES, 1, 9 * GIB_BYTES, 0)).unwrap();
+            i.unasked_cache = unasked_cache;
+            Arc::new(i)
+        };
+        // The first runs with llama.cpp's 8 GiB default, still empty.
+        mgr.instances.write().await.insert("first".into(), first(8 * GIB_BYTES));
+        assert_eq!(mgr.memory_in_use().await, 10 * GIB_BYTES);
+        let (spec, _, _) = mgr.plan_for_limit("big", &LoadParams::default(), 1, budget).await.unwrap();
+        assert!(spec.required_bytes() <= budget - 10 * GIB_BYTES);
+        // The first model's cache may still fill up, so the second gets none.
+        assert_eq!(spec.prompt_cache.unwrap().limit_mib, 0);
+        // When the first makes room, its share is free for the new model's cache.
+        let (spec, _, _) = mgr.plan_replacing("big", &LoadParams::default(), 1, budget, &["first".into()]).await.unwrap();
+        assert_eq!(spec.prompt_cache.unwrap().source, "engine");
+        // A cache the user asked for counts in full.
+        mgr.instances.write().await.insert("first".into(), first(0));
+        assert_eq!(mgr.memory_in_use().await, 18 * GIB_BYTES);
+
+        // A forced load is planned with the whole budget, but its cache still leaves other programs their share.
+        mgr.instances.write().await.clear();
+        mgr.set_other_programs(&[("Ollama", 14 * GIB_BYTES)]).await;
+        let (spec, _, _) = mgr.plan_with_budget("big", &LoadParams::default(), 1, budget).await.unwrap();
+        assert_eq!(spec.prompt_cache.unwrap().limit_mib, 1280);
     }
 
     #[tokio::test]

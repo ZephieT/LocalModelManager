@@ -28,6 +28,8 @@ function ask(text, buttons) {
     box.classList.remove("hidden");
   });
 }
+// Other programs holding models, as "Ollama 占用约 5.2 GiB、LM Studio 占用约 2 GiB".
+const programsText = (list) => (list || []).map((p) => `${p.name} 占用约 ${gb(p.memory_bytes)}`).join("、");
 const STATE = { ready: "运行中", loading: "加载中", failed: "失败", stopping: "正在停止" };
 // Warning codes from the daemon, in the app's language.
 function warnText(w) {

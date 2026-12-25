@@ -16,6 +16,8 @@
  │ remote.rs   接收端外部服务目录和自动刷新     │
  │ clients.rs  模型能力和本机客户端同步         │
  │ engine.rs   引擎描述文件、拼命令、导入参数   │
+ │ prompt_cache.rs  引擎提示缓存占的内存        │
+ │ other_programs.rs  别的程序里的模型占多少    │
  │ process.rs  启动/健康检查/停止引擎进程       │
  │ job.rs      Windows：每个引擎一个作业对象    │
  │ tune.rs     测速和自动调参                   │
@@ -50,7 +52,7 @@
 
 只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
 
-`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`engines`（添加引擎、外部服务、设置路径、测速和调参）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
 
 ## 客户端请求回放
 
@@ -154,7 +156,9 @@ Windows 加载预览由 `detect/gpu.rs` 单独通过 DXGI 读取本地显存预�
 ## 内存估算
 
 `engine::build_launch` 对主模型、实际选用的草稿与视觉投影、KV 缓存求和，预留 8% 运行开销。
+引擎另有提示缓存时（`prompt_cache.rs`），再加上它的上限；默认值放不下就由管理器调小，规则见 [ENGINES.md](ENGINES.md#提示缓存)。
 自动上下文另留 1 GiB。设置进程内存上限后，占用估算按上限计算，启动所需预算至少为未封顶估算的一半。预览、加载和自动调参都通过 `LaunchSpec::required_bytes` 判断。自动调参的每次试跑和“添加引擎”的测试启动不在模型列表里，但和加载一样在加载锁内检查剩余预算，只用已加载模型留下的预算。它们运行期间占用的内存记在 `Manager::reserved` 里，加载、预览和别的试跑都会扣掉这部分；它们不能被卸载来腾地方。
+别的程序里的模型由 `other_programs.rs` 识别：每次预览、加载和读取状态时扫描进程（3 秒内复用），按 `engines/inference-programs.toml` 和已安装引擎的程序认出 Ollama、LM Studio 等，子进程算在最外层的程序名下，本程序启动的引擎和没人管的引擎不重复算。只算占 1 GiB 以上的进程，较小的窗口和空闲服务和其他应用一样由预算之外的内存承担。`Manager::admission` 把这部分从配置预算里扣掉，再按系统压力取较小值，加载、预览、调参试跑和引擎测试都用它。`memory_budget` 和对客户端公布的容量不受影响。
 可用内存统一按总内存减去已用计算（Mac 上已用是 App 内存、联动内存和压缩内存之和，和活动监视器一致），侧栏、「本机状态」、加载警告和顶部提示用的都是这个数。Apple 芯片上，系统报告内存压力警告或严重压力时，可用内存加受管理进程停止后能收回的内存（Mac 上映射的模型文件加载后被 GPU 锁定、算在已用里，所以一并计入；其他系统上它们属于文件缓存，已在可用内存中，不重复计入），再扣除 1 GiB，作为临时预算上限。单模型模式在警告级别切换时，原模型会先退出，沿用配置预算。严重压力下切换仍受限。客户端公布的容量不随压力读数来回变化。
 系统可以回收缓存，预估也无法覆盖所有计算缓冲区的峰值。
 
@@ -195,6 +199,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 管理接口 | `server.rs` 的 `/lmm` 路由，同时更新 [API.md](API.md) |
 | 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
 | 内存估算 | `engine::kv_cache_bytes`、`engine::estimate_bytes`、引擎 TOML 的 `memory_limit` |
+| 识别别的推理程序 | `engines/inference-programs.toml`，规则表达不了的改 `other_programs.rs` |
 | 自动调参 | `tune.rs` |
 | Windows 停止引擎 | `job.rs`、`process.rs` 的 `stop`；引擎的退出接口写在 TOML 的 `[http_stop]` |
 | Windows 防火墙提示 | `firewall.rs`、`ui/js/connect.js` 的 `firewallNote` |

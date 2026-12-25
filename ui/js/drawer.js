@@ -283,6 +283,18 @@ function wireImport() {
   });
 }
 
+// The prompt cache as its own part of the estimate, so its share is easy to see.
+function cacheText(c) {
+  const size = gb(c.bytes);
+  if (c.limit_mib < 0) return `提示缓存不限大小，按 ${size} 估算`;
+  if (c.source === "auto") {
+    const whole = gb(c.engine_default_mib * MiB);
+    return c.bytes ? `提示缓存上限 ${size}（内存不够，已从引擎默认的 ${whole} 调小）` : `提示缓存已关闭（内存不够，引擎默认是 ${whole}）`;
+  }
+  if (!c.bytes) return c.source === "set" ? "提示缓存已关闭" : "";
+  return `提示缓存上限 ${size}${c.source === "engine" ? "（引擎默认）" : ""}`;
+}
+
 function renderParams() {
   const d = detail;
   const eng = engineFor(d);
@@ -333,8 +345,11 @@ function renderParams() {
       $("#cmd").textContent = r.command_line;
       const parts = [`预计占用 ${gb(r.est_memory_bytes)}`, `预算 ${gb(r.budget_bytes)}`, `已用 ${gb(r.in_use_bytes)}`];
       if (r.required_bytes > r.est_memory_bytes) parts.push(`至少需要 ${gb(r.required_bytes)} 预算`);
+      if (r.other_programs_bytes) parts.push(`${programsText(r.other_programs)}，已从预算里扣除`);
       if (r.pressure_limited) parts.push("系统内存压力较高，已临时降低加载预算");
       if (r.kv_bytes) parts.push(`KV 缓存 ${gb(r.kv_bytes)}`);
+      const cached = r.prompt_cache && cacheText(r.prompt_cache);
+      if (cached) parts.push(cached);
       if (r.projector_bytes) parts.push(`视觉投影 ${gb(r.projector_bytes)}`);
       if (r.gpu) parts.push(`${r.gpu.adapter.name} 专用显存估算 ${gb(r.gpu.estimated_bytes)}，参考预算 ${gb(r.gpu.adapter.budget_bytes)}`);
       $("#est").innerHTML = parts.map((part) => `<span>${esc(part)}</span>`).join("");

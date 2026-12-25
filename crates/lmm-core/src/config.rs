@@ -59,6 +59,8 @@ pub struct AppConfig {
     pub stream_idle_timeout_secs: u64,
     /// Fraction of total memory the app plans to use for models (0.0 to 1.0).
     pub memory_budget_fraction: f64,
+    /// Leave what models in other programs (Ollama, LM Studio, ...) hold out of that budget.
+    pub count_other_programs: bool,
     /// How many models this app keeps loaded at once. 1 (the default) unloads the
     /// current model when another one is loaded; 0 means no limit.
     pub max_loaded_models: usize,
@@ -86,6 +88,7 @@ impl Default for AppConfig {
             load_timeout_secs: 600,
             stream_idle_timeout_secs: 600,
             memory_budget_fraction: 0.85,
+            count_other_programs: true,
             max_loaded_models: 1,
             custom_models: Vec::new(),
         }

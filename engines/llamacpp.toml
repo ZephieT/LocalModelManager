@@ -138,7 +138,12 @@ type = "int"
 args = ["--cache-ram", "{value}"]
 requires = "--cache-ram"
 min = -1
-help = "0 关闭额外的提示缓存，-1 表示不限制。"
+# Kept in memory beside the model, so it counts in the estimate. The default comes from the
+# build's --help; this one is for builds that don't say (8192 since the flag exists).
+prompt_cache = true
+engine_default = 8192
+unused_with = ["--embedding", "--embeddings", "--rerank", "--reranking"]
+help = "切换对话时保留之前的提示，回到旧对话不用重新读一遍。留空时用引擎默认的 8192，放不下就自动调小。0 关闭，-1 表示不限制。"
 
 [[params]]
 key = "threads"

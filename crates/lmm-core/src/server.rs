@@ -1775,6 +1775,8 @@ async fn status(State(mgr): State<Shared>) -> Response {
             "measured_mapped_bytes": measured.2,
             "available_bytes": crate::detect::hardware::available_memory(),
             "total_bytes": mgr.hardware.total_memory_bytes,
+            "other_programs": mgr.other_programs().await,
+            "other_programs_counted": cfg.count_other_programs,
         },
         "max_loaded_models": cfg.max_loaded_models,
         "auto_load": cfg.auto_load,
@@ -2856,21 +2858,25 @@ async fn gpu_preview(mgr: &Manager, id: &str, spec: &engine::LaunchSpec) -> Opti
         return None;
     }
     let gpu = tokio::task::spawn_blocking(crate::detect::gpu::adapter).await.ok()??;
-    gpu.estimate(entry.size_bytes, spec.uncapped_bytes, layers, count)
+    // Cached prompts stay in system memory.
+    let cache = spec.prompt_cache.as_ref().map_or(0, |c| c.bytes);
+    gpu.estimate(entry.size_bytes, spec.uncapped_bytes.saturating_sub(cache), layers, count)
 }
 
 /// Shows the command line and memory estimate for given parameters without starting anything.
 async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: Option<Json<LoadBody>>) -> Response {
     let overrides = body.and_then(|j| j.0.params);
     let params = mgr.effective_params(&id, overrides).await;
-    let budget = mgr.admission_budget().await;
+    let admission = mgr.admission().await;
+    let budget = admission.budget;
     match mgr.plan_for_limit(&id, &params, 0, budget).await {
         Ok((spec, est, _)) => Json(json!({
             "engine": spec.engine_id, "command_line": spec.command_line(),
             "est_memory_bytes": est, "required_bytes": spec.required_bytes(), "budget_bytes": budget,
-            "pressure_limited": budget < mgr.memory_budget().await,
+            "pressure_limited": admission.pressure_limited,
+            "other_programs": admission.others, "other_programs_bytes": admission.other_bytes,
             "in_use_bytes": mgr.memory_in_use().await,
-            "kv_bytes": spec.kv_bytes, "projector_bytes": spec.projector_bytes,
+            "kv_bytes": spec.kv_bytes, "prompt_cache": spec.prompt_cache, "projector_bytes": spec.projector_bytes,
             "memory_warning": mgr.launch_warning(&spec, est, mgr.eviction_reclaim(&id).await),
             "gpu": gpu_preview(&mgr, &id, &spec).await,
         }))
@@ -2992,16 +2998,22 @@ mod tests {
                 in_use_bytes: 0,
                 budget_bytes: 1 << 33,
                 would_unload: vec![],
+                other_programs: vec![crate::other_programs::OtherProgram {
+                    name: "Ollama".into(),
+                    memory_bytes: 1 << 33,
+                    processes: vec![],
+                }],
             })
         };
         let (status, v) = body(request_error(short(), true)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(v["error"]["code"], "not_enough_memory");
-        assert!(!v["error"]["message"].as_str().unwrap().contains("GiB"));
+        // A shared device learns neither figures nor what runs on this machine.
+        assert!(!v.to_string().contains("GiB") && !v.to_string().contains("Ollama"));
         let (status, v) = body(request_error(short(), false)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(v["error"]["code"], "not_enough_memory");
-        assert!(v["error"]["message"].as_str().unwrap().contains("GiB"));
+        assert!(v["error"]["message"].as_str().unwrap().contains("Ollama (about 8.0 GiB)"));
         let (_, v) = body(request_error(anyhow::anyhow!("boom"), true)).await;
         assert!(v["error"].get("code").is_none());
     }

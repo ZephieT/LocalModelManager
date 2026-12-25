@@ -288,7 +288,7 @@ pub fn is_engine_process(p: &ProcInfo, e: &EngineProgram) -> bool {
     e.prefix_args.first().is_none_or(|a| p.cmd.iter().any(|c| c == a))
 }
 
-fn is_generic(name: &str) -> bool {
+pub(crate) fn is_generic(name: &str) -> bool {
     let n = name.trim_end_matches(".exe");
     ["python", "python3", "node", "bash", "sh", "zsh", "env", "uv"].iter().any(|g| n == *g || n.starts_with("python3."))
 }
