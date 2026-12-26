@@ -3,3 +3,4 @@
 .DS_Store
 app/src-tauri/gen
 node_modules/
+__pycache__/

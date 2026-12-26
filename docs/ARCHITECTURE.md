@@ -14,6 +14,8 @@
  │ events.rs   事件流：做了什么、为什么         │
  │ requests.rs 请求记录表：用量、监控、测速     │
  │ sharing.rs  家庭共享授权和局域网监听         │
+ │ network.rs  哪些地址能监听、能接受谁         │
+ │ pairing.rs  配对码：生成、兑换、向对方兑换   │
  │ remote.rs   接收端外部服务目录和自动刷新     │
  │ clients.rs  模型能力和本机客户端同步         │
  │ engine.rs   引擎描述文件、拼命令、导入参数   │
@@ -233,6 +235,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 支持新的推理引擎 | 只写 `engines/*.toml`（格式见 [ENGINES.md](ENGINES.md)），通常不用改 Rust |
 | 新参数、默认值、自动规则 | 对应引擎的 TOML：`[[params]]`、`auto`、`memory_limit` |
 | 共享模型能力与推理参数 | `clients.rs`、`reasoning.rs`、`sharing.rs`、`server.rs` |
+| 共享监听的网络、配对码 | `network.rs`、`pairing.rs`、`sharing.rs`，界面在 `ui/js/connect.js` 和 `engines.js` |
 | 接收端目录刷新和客户端配置 | `remote.rs`、`manager.rs`、`opencode.rs`、`open_webui.rs` |
 | OpenCode 直连插件 | [插件源码](../tools/opencode/lmm-remote.js) 和 [客户端联调](../tools/smoke/opencode_remote.py) |
 | 新的客户端接口 | `server.rs` 的 `gateway` 路由 |
@@ -273,7 +276,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
 | `profiles.json` | 每个模型保存的参数 | app，用户点“保存”或“采用这组参数”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
-| `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |
+| `sharing.json` | 共享开关、Tailscale 和 IPv6 开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |
 | `sharing.key` | 共享端的独立 256 位密钥。Unix 文件权限为 0600，Windows 使用当前用户的 DPAPI 保护 | 首次启用或重新生成 |
 | `model-ids.json` | 已公开的模型 ID 固定在哪个文件上，以及改名、挪动后的旧 ID 别名（`ids.rs`）。旧版本不读它 | 管理器自己，扫描后 |
 | `tune-history.json` | 每个模型最近 30 次测速和调参的结果。损坏时改名留存并重新开始，不影响其他功能。旧版本不读它 | 管理器自己，测完后 |
@@ -284,7 +287,10 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 ## 安全
 
 - 本机路由仅在 `127.0.0.1` 注册，`api_key` 仅控制本机推理。旧版 `bind` 只用于提示迁移。
-- `sharing.rs` 每五秒核对私有 IPv4 接口。各地址使用单独的推理路由和共享密钥，复用同一管理器。请求按实际连接来源做检查。Windows 上，`firewall.rs` 用 `INetFwMgr::IsPortAllowed` 只读查询防火墙是否放行本程序，结果在 `/lmm/sharing` 的 `firewall` 里；收到过其他设备的请求就算放行。程序从不添加或修改防火墙规则。模型文件和内置引擎身份必须与授权记录一致。
+- `sharing.rs` 每五秒核对可监听的地址：总是包括私有 IPv4，打开开关后加上 Tailscale 和私有 IPv6。各地址使用单独的推理路由和共享密钥，复用同一管理器。请求按实际连接来源做检查。Windows 上，`firewall.rs` 用 `INetFwMgr::IsPortAllowed` 只读查询防火墙是否放行本程序，结果在 `/lmm/sharing` 的 `firewall` 里；收到过局域网里其他设备的请求就算放行。程序从不添加或修改防火墙规则。模型文件和内置引擎身份必须与授权记录一致。
+- `network.rs` 决定地址属于哪个网络。每个监听只属于一个网络，只接受同一网络的来源，所以打开一个开关不会放宽另一个。100.64.0.0/10 也是运营商和其他 VPN 会用的地址段，只看地址不够：Linux 和 Windows 上网卡名必须是 Tailscale 的，macOS 上网卡必须同时有 Tailscale 的 IPv6 地址，运营商网段里的邻居会被拒绝。私有 IPv6 只用隧道以外网卡上 `fd` 开头的地址，来源要在同一 /64。Windows 上 sysinfo 不列出没有物理地址的网卡，Tailscale 网卡另外用 `GetAdaptersAddresses` 读取
+- `POST /pair` 不经过 `lan_guard` 的密钥检查，由 `pair_guard` 检查来源网络并拒绝所有带 `Origin` 的请求。`Pairing` 只在内存里保存配对码的摘要，用常量时间比较；配对码先作废再添加设备，全程持有同一把锁。日志、访问记录、`sharing.json` 和状态接口都不含配对码和密钥。交换本身和之后带密钥的请求一样不加密，加密由 Tailscale 负责
+- 网关转发用的 HTTP 客户端不跟随重定向，否则被连接的服务可以让请求打到本机的管理接口
 - 设置写入、模型参数写入和客户端同步分别串行化。已验证的旧 JSON 保存为 `.json.bak`，新内容通过同目录临时文件原子替换。损坏的配置须在本机修复，原件保存在带唯一后缀的 `.json.damaged-…` 文件中。
 - `/lmm` 管理接口拒绝跨源请求，写操作要求 `Content-Type: application/json`，防止网页偷偷加载模型
 - Tauri 权限只开放给 `127.0.0.1` / `localhost` 上的页面，可拖动窗口、最大化、设置主题、打开文件选择框，以及用默认浏览器打开公开仓库的版本发布页

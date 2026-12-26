@@ -5,9 +5,19 @@
 
 ## 家庭共享入口
 
-在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接，须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
+在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接。打开 `tailscale` 后也监听本机的 Tailscale 地址，只接受 Tailscale 地址的连接；打开 `ipv6` 后也监听 `fd` 开头的私有 IPv6 地址，只接受同一 /64 网段的连接。两项默认关闭，不在允许范围内的来源返回 403。请求须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
 
 共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时先等一会儿，仍不空闲就返回 409、`error.type = "model_busy"` 和 `Retry-After`；要换掉的模型被钉住时返回 409 和 `model_pinned`，见[驻留时间](#驻留时间)。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
+
+### 配对
+
+`POST /pair` 是共享入口里唯一不需要密钥的接口，把配对码换成一台设备的密钥。请求体 `{"code":"12345678"}`，最大 1 KiB，不接受带 `Origin` 的请求（包括 `cors_origins` 里的来源）。
+
+- 成功返回 200 和 `{"key":"…","lmm_api":2}`，禁止缓存。这个密钥和「添加设备」生成的一样，只能使用共享端为它选的模型
+- 没有等待中的配对码、配对码不对、已过期或已用过，都返回 403 和 `error.code = "pairing_rejected"`，不区分原因
+- 配对码对但没能添加设备（例如名称刚被占用）返回 409 和 `pairing_unavailable`，配对码同样作废
+
+配对码是 8 位数字，5 分钟内有效，只能用一次，输错 5 次作废，只保存在共享端的内存里。同一时间只有一个。关闭共享或修改共享的模型会取消它。1.1 及以前的共享端没有这个接口，返回 404。
 
 ## 接口版本
 
@@ -196,13 +206,16 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`。`firewall` 是 Windows 防火墙的状态：`allowed`、`not_allowed`（没有放行本程序，或当前网络是公用网络）、`unknown`（查不到），收到过其他设备的请求时为 `allowed`，其他系统为 null。`capabilities` 按可选 ID 返回 `name`、`context`、`vision` 和 `efforts` |
+| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`（局域网、Tailscale、IPv6 的顺序）、同样顺序的 `listening`（每项有 `url` 和 `network`：`lan`、`tailscale`、`ipv6`）、两个开关 `tailscale` 和 `ipv6`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`（`no_tailscale`、`no_ipv6` 表示开关打开了但没找到对应的地址，不影响其他地址）。`firewall` 是 Windows 防火墙的状态：`allowed`、`not_allowed`（没有放行本程序，或当前网络是公用网络）、`unknown`（查不到），收到过局域网里其他设备的请求时为 `allowed`，其他系统为 null。`capabilities` 按可选 ID 返回 `name`、`context`、`vision` 和 `efforts` |
 | GET | `/lmm/sharing/recent` | 本机内存中最新 50 次共享访问，倒序返回 `started_ms`、`address`、`api`、`inference`、已核对的 `model` 和 `effort`、HTTP `status`、`result`（pending/running/done/stopped/failed）。关闭共享时清空 |
 | POST | `/lmm/sharing/devices` | `{"name":"书房","models":["model-a"]}`，开启共享后创建。名称唯一、最多 48 字符，最多 64 台。返回 `id` 和仅此一次可见的 `key`。`GET /lmm/sharing` 的 `devices` 只含 `id`、`name`、`models`；最近访问的 `device` 为请求时的设备名称 |
 | PUT | `/lmm/sharing/devices/{id}` | 同创建时的请求体，替换名称和允许的模型，保留原凭据。至少选择一个有效的共享模型。名称或范围冲突返回 409 |
 | DELETE | `/lmm/sharing/devices/{id}` | 撤销设备密钥。后续请求返回 401，已认证但未授权的模型返回 404 |
+| POST | `/lmm/sharing/pairing` | 请求体同创建设备，返回 `id`、只显示这一次的 `code`、`expires_in_secs`、`tries_left`。新的配对码会取代旧的。名称或范围冲突返回 409 |
+| GET | `/lmm/sharing/pairing` | `{"pairing":null}`，或当前配对的 `id`、`name`、`state`（`waiting`、`done`、`expired`、`blocked` 输错太多次、`failed` 没能添加设备）、`expires_in_secs`、`tries_left`。不返回配对码 |
+| DELETE | `/lmm/sharing/pairing` | `{"id":"…"}` 取消这一次配对，`{}` 取消当前的 |
 | POST | `/lmm/models/{id}/test` | `{"prompt":"你好","effort":"off"}`。使用模型详情的 `efforts`，可省略档位。显式按需加载，最多输入 1024 字符、生成 128 token。返回 Chat Completions 流，`x-lmm-load-ms` 为等待就绪时间，`x-lmm-test-id` 对应监控记录的 `test_id` |
-| PUT | `/lmm/sharing` | `{"enabled":true,"models":["model-a"]}` 覆盖共享选择。首次开启需要选择模型。`{"enabled":false}` 关闭共享并保留选择和密钥 |
+| PUT | `/lmm/sharing` | `{"enabled":true,"models":["model-a"]}` 覆盖共享选择。首次开启需要选择模型。`{"enabled":false}` 关闭共享并保留选择和密钥。可以同时带 `tailscale` 和 `ipv6`（布尔值），省略时不变 |
 | POST | `/lmm/sharing/key/reveal` | `{}` 在开启时返回 `{"key":"…"}`，响应禁止缓存 |
 | POST | `/lmm/sharing/key/rotate` | `{}` 生成并返回新密钥，响应禁止缓存，旧密钥立即失效 |
 | POST | `/lmm/config/recover` | `{"name":"settings.json","action":"restore"}` 恢复已验证的备份，`reset` 重置。仅接受问题列表中的文件，成功返回状态 |
@@ -253,8 +266,9 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | GET | `/lmm/engines/{id}/manifest` | 一个引擎的描述文件原文、`user_file`、`overrides_builtin`、`program_path`、`in_use` |
 | DELETE | `/lmm/engines/{id}` | `{}`；只删自己加的（或对内置引擎的修改），正在运行模型时返回 409 |
 | GET | `/lmm/remotes` | 外部服务的 `name`、`base_url`、`has_key`、`source`（`app` 或 `config`）、`models`、`service_status` 和 `lmm_catalog`。识别到另一台管理器时 `lmm_catalog` 为 true。系统约每 10 秒刷新其目录。`found` 为自动探测到的服务 |
-| POST | `/lmm/remotes/test` | `{"base_url": "...", "api_key": "..."}` 测试连接，返回规范化的地址、模型列表和布尔值 `lmm_catalog`。本机回环网关地址会被拒绝 |
+| POST | `/lmm/remotes/test` | `{"base_url": "...", "api_key": "..."}` 测试连接，返回规范化的地址、模型列表和布尔值 `lmm_catalog`。本机的网关地址和共享地址会被拒绝 |
 | POST | `/lmm/remotes` | `{"name": "...", "base_url": "...", "api_key": "..."}` 通过检测后按名称添加或替换 `settings.json` 中的连接，返回 `ok`、`name`、`base_url`、`models`、`lmm_catalog`。更换凭据时需提交新密钥 |
+| POST | `/lmm/remotes/pair` | `{"name":"书房","address":"192.168.1.5","code":"1234 5678"}` 用另一台管理器的配对码建立连接，按名称添加或替换。`address` 可以是 IP、主机名或完整地址，省略端口时用 11500。返回 `ok`、`name`、`base_url`、`models`，不返回密钥。失败时 `error.code` 为 `invalid_name`、`invalid_address`、`invalid_code`、`own_address`、`not_writable`（以上都没有用掉配对码）、`unreachable`、`no_answer`、`refused`、`unsupported`、`rejected`、`unavailable` 或 `save_failed` |
 | DELETE | `/lmm/remotes/{name}` | `{}`；只能删界面里加的 |
 
 接收端只对已识别的管理器定时刷新。共享端不可达、凭据失效或响应无效时，该连接暂时没有可用模型。`GET /lmm/remotes` 的 `servers[].service_status` 分别为 `unreachable`、`auth_required` 或 `invalid_response`。有效的空目录仍为 `online`。恢复后接收端重新同步，已删除的连接停止刷新。

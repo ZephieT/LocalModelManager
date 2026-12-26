@@ -4,7 +4,8 @@ import { Model, Plugin, Provider } from "@opencode/plugin"
 
 const providerID = Provider.ID.make("lmm-remote")
 const name = "Local Model Manager (LAN)"
-const address = /^http:\/\/(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}(?::\d{1,5})?(?:\/v1)?\/?$/
+// Private IPv4, Tailscale (100.64.0.0/10) and private IPv6 (fc00::/7, Tailscale's included).
+const address = /^http:\/\/(?:(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}|\[f[cd][0-9a-f]{2}:[0-9a-f:]+\])(?::\d{1,5})?(?:\/v1)?\/?$/
 const levels = new Set(["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"])
 
 function variants(reasoning) {

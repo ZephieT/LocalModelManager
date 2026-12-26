@@ -319,6 +319,7 @@ body.native .modal { padding-top: 46px; }
 .wz-form { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 14px; }
 .wz-form label, .wz-form > div { display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--muted); min-width: 0; }
 .wz-form .wide { grid-column: 1 / -1; }
+.wz-modes { align-self: flex-start; }
 .wz-form .glass-input { color: var(--text); font-size: 13.5px; }
 .wz-form .glass-input[disabled] { opacity: .55; }
 .chk { flex-direction: row !important; align-items: center; gap: 6px !important; color: var(--text) !important; font-size: 13.5px !important; cursor: pointer; }
@@ -367,6 +368,10 @@ body.native .modal { padding-top: 46px; }
 .device-dialog { max-width: min(440px, 90vw); padding: 22px; color: var(--text); background: var(--panel); border: 1px solid var(--edge); border-radius: var(--radius); }
 .device-dialog::backdrop { background: rgba(0,0,0,.3); }
 .device-dialog code { display: block; margin-bottom: 18px; user-select: text; -webkit-user-select: text; }
+.device-dialog .pair-code { margin: 14px 0 4px; font-size: 34px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; }
+.device-dialog .pair-left { margin: 0 0 14px; text-align: center; }
+.device-dialog .pair-address { margin: 6px 0; }
+.device-dialog .pair-address code { margin: 0; }
 .device-row, .device-dialog .switch-row { margin-top: 10px; }
 .device-row, .device-dialog { overflow-wrap: anywhere; }
 #test-prompt { margin-bottom: 12px; }
