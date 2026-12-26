@@ -7,7 +7,7 @@
 
 在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接。打开 `tailscale` 后也监听本机的 Tailscale 地址，只接受 Tailscale 地址的连接；打开 `ipv6` 后也监听 `fd` 开头的私有 IPv6 地址，只接受同一 /64 网段的连接。两项默认关闭，不在允许范围内的来源返回 403。请求须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
 
-共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时先等一会儿，仍不空闲就返回 409、`error.type = "model_busy"` 和 `Retry-After`；要换掉的模型被钉住时返回 409 和 `model_pinned`，见[驻留时间](#驻留时间)。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。桌面程序正要重启安装更新时，新的推理请求返回 503 和 `error.code = "updating"`，带 `Retry-After: 30`，本机接口也一样（Ollama 接口只返回文字）。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
+共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时先等一会儿，仍不空闲就返回 409、`error.type = "model_busy"` 和 `Retry-After`；要换掉的模型被钉住时返回 409 和 `model_pinned`，见[驻留时间](#驻留时间)。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。桌面程序正要重启安装更新时，新的推理请求返回 503 和 `error.code = "updating"`，带 `Retry-After: 30`，本机接口也一样（Ollama 接口只返回文字）。这期间也不接受加载模型、测速、自动调参和引擎测试，已经在回答的请求不受影响。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
 
 ### 配对
 
