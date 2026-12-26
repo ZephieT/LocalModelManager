@@ -2315,6 +2315,7 @@ async fn model_rows(mgr: &Shared) -> Vec<Value> {
         row["instance"] = serde_json::to_value(inst).unwrap_or(Value::Null);
         row["aliases"] = json!(mgr.aliases_of(&e.id));
         row["pinned"] = json!(mgr.is_pinned(&e.id).await);
+        row["embedding"] = json!(e.gguf.as_ref().is_some_and(|g| g.is_embedding()));
         if let Some(i) = instances.get(&e.id) {
             row["residency"] = json!(mgr.residency_view(i).await);
         }
@@ -2907,15 +2908,16 @@ async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: 
     let params = mgr.effective_params(&id, overrides).await;
     let admission = mgr.admission().await;
     let budget = admission.budget;
-    match mgr.plan_for_limit(&id, &params, 0, budget).await {
-        Ok((spec, est, _)) => Json(json!({
+    match mgr.arrange(&id, &params, 0, budget).await {
+        Ok(crate::manager::side::Arrangement { spec, est, leaving, note, .. }) => Json(json!({
             "engine": spec.engine_id, "command_line": spec.command_line(),
             "est_memory_bytes": est, "required_bytes": spec.required_bytes(), "budget_bytes": budget,
             "pressure_limited": admission.pressure_limited,
             "other_programs": admission.others, "other_programs_bytes": admission.other_bytes,
             "in_use_bytes": mgr.memory_in_use().await,
             "kv_bytes": spec.kv_bytes, "prompt_cache": spec.prompt_cache, "projector_bytes": spec.projector_bytes,
-            "memory_warning": mgr.launch_warning(&spec, est, mgr.eviction_reclaim(&id).await),
+            "memory_warning": mgr.launch_warning(&spec, est, mgr.reclaim_of(&leaving).await),
+            "unloads": leaving, "embedding": spec.embedding, "embedding_slot": note,
             "gpu": gpu_preview(&mgr, &id, &spec).await,
         }))
         .into_response(),

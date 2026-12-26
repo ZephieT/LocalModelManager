@@ -72,6 +72,10 @@ async function readTestReply(response, output) {
 }
 
 function renderTestChat() {
+  if (detail.embedding) {
+    $("#d-body").innerHTML = '<p class="muted">嵌入模型把文字转成向量，给知识库检索用，不能聊天。请在客户端的嵌入设置里选它。</p>';
+    return;
+  }
   const id = current;
   const path = `/lmm/models/${encodeURIComponent(id)}`;
   const efforts = detail.efforts || [];
@@ -350,6 +354,8 @@ function renderParams() {
       if (r.kv_bytes) parts.push(`KV 缓存 ${gb(r.kv_bytes)}`);
       const cached = r.prompt_cache && cacheText(r.prompt_cache);
       if (cached) parts.push(cached);
+      const slot = embeddingSlotText(r);
+      if (slot && !slot.warn) parts.push(slot.text);
       if (r.projector_bytes) parts.push(`视觉投影 ${gb(r.projector_bytes)}`);
       if (r.gpu) parts.push(`${r.gpu.adapter.name} 专用显存估算 ${gb(r.gpu.estimated_bytes)}，参考预算 ${gb(r.gpu.adapter.budget_bytes)}`);
       $("#est").innerHTML = parts.map((part) => `<span>${esc(part)}</span>`).join("");
@@ -367,6 +373,12 @@ function renderParams() {
           apply.onclick = () => { input.value = r.gpu.suggested_layers; preview(); };
           warning.append(" ", apply);
         }
+      }
+      if (slot?.warn && !inst) {
+        const warning = document.createElement("div");
+        warning.className = "warn-line";
+        warning.textContent = slot.text;
+        $("#est").appendChild(warning);
       }
       if (r.memory_warning && !inst) {
         const warning = document.createElement("div");

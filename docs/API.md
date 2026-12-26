@@ -60,6 +60,8 @@
 
 使用同一个通用密钥的设备按 IP 地址区分，单独授权的设备按设备区分。
 
+需要不到 1.5 GiB 的嵌入模型单独占一个位置，和聊天模型同时驻留，不计入 `max_loaded_models`，规则见[嵌入模型的位置](#嵌入模型的位置)。
+
 换模型时，如果当前模型还在回答，请求最多等 `residency.switch_wait_secs` 秒（默认 10，0 表示不等）。等到就继续加载，超时返回 409 `model_busy` 和 `Retry-After: 5`。不排队，也不保证先来先得。界面上的手动加载不等，直接提示。
 
 ### OpenAI 兼容
@@ -222,14 +224,14 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/rescan` | 重新检测引擎、模型和外部服务 |
 | GET | `/lmm/model-dirs` | 返回最近一次扫描的 `folders`，每项含 `path`、`source`、`state` 和去重后的主模型数 `models`、草稿数 `drafts` |
 | POST | `/lmm/model-dirs` | `{"action":"add","path":"~/Models"}` 添加目录并返回最新扫描结果。对来源为 `app` 的目录可用 `remove`，对 `folder` 可用 `pause` 或 `resume`，路径取自查询结果 |
-| GET | `/lmm/models` | 全部模型及其运行状态。`pinned` 表示是否钉住。本程序启动的模型带 `residency`：`loaded_by`（`user`、`client` 或 `remote`）、`idle_limit`（`secs` 和来源 `source`：`model`、`default`、`request`；不会自动卸载时为 null）、`unload_at`（没人再用时的卸载时间，Unix 秒；加载中、回答中或没有时限时为 null）。来自另一台管理器的模型带有 `remote_capabilities`，包含 `context`、`efforts`、`vision`。未提供能力的外部模型该字段为 `null` |
+| GET | `/lmm/models` | 全部模型及其运行状态。`pinned` 表示是否钉住，`embedding` 表示文件里写明是嵌入模型，`instance.beside` 表示它占着[嵌入模型的位置](#嵌入模型的位置)。本程序启动的模型带 `residency`：`loaded_by`（`user`、`client` 或 `remote`）、`idle_limit`（`secs` 和来源 `source`：`model`、`default`、`request`；不会自动卸载时为 null）、`unload_at`（没人再用时的卸载时间，Unix 秒；加载中、回答中或没有时限时为 null）。来自另一台管理器的模型带有 `remote_capabilities`，包含 `context`、`efforts`、`vision`。未提供能力的外部模型该字段为 `null` |
 | GET | `/lmm/models/{id}` | 单个模型，包括保存的参数、可用引擎的参数表、`effective`（下次加载实际会传的参数，`sources` 标出每项是 `saved`、`script`（来自记住的启动脚本）还是 `auto`；`script_path` 是记住的脚本；`context_source` 是上下文长度的来源：`set` 你设的、`script` 启动脚本、`fit` 按内存自动、`auto` 固定默认、`engine` 没传由引擎决定）和 `running`（正在运行的进程用的参数，没运行时是 null） |
 | POST | `/lmm/models/{id}/load` | `{"params": {...}, "make_room": false, "force": false, "replace_pinned": false}`；params 可省略，省略时用保存的参数。要换掉钉住的模型时返回 409 `model_pinned`，用户确认后带 `replace_pinned: true` 重试。对已加载的模型调用等于由用户接手，客户端的时限不再生效。返回实例信息，`unloaded` 列出为它卸载的模型，`warnings` 列出 `over_budget`、`memory_capped`、`memory_pressure_risk` 等提示 |
 | POST | `/lmm/models/{id}/unload` | `{}` 仅卸载空闲模型，忙时返回 409。用户确认后传 `{"force":true}` 中断请求并卸载 |
 | PUT | `/lmm/models/{id}/pin` | `{"pinned": true}` 钉住，`false` 取消。保存到 settings.json，重启和重新加载后仍有效。返回 `{"id": "…", "pinned": true}`。模型不需要已加载；外部服务的模型返回 409 |
 | GET | `/lmm/models/{id}/logs` | 引擎进程最后 500 行输出 |
 | GET/PUT | `/lmm/models/{id}/profile` | 保存的加载参数、默认采样参数、闲置卸载时间。llama.cpp 的 `load.ctx_checkpoints` 控制每槽检查点个数，`load.cache_ram` 指定额外提示缓存上限（MiB，0 关闭），`load.mmproj` 可传投影文件路径或 `auto` |
-| POST | `/lmm/models/{id}/preview` | 返回启动命令、内存估计和预算，不启动。`est_memory_bytes` 为占用估算，`required_bytes` 为启动所需预算，`budget_bytes` 为本次预算，`pressure_limited` 表示系统内存压力是否降低了上限。`other_programs` 列出别的程序里的模型（`name`、`memory_bytes`），`other_programs_bytes` 是已经从 `budget_bytes` 里扣掉的部分。`kv_bytes` 为 KV 缓存估算（未知时为 null），`prompt_cache` 为已计入估算的提示缓存：`bytes`、`limit_mib`（-1 为不限）、`source`（`set` 用户、脚本或模型默认值给的，`engine` 引擎默认值，`auto` 默认值放不下、由管理器调小）和 `engine_default_mib`，引擎没有这种缓存时为 null。`projector_bytes` 为选中的视觉投影文件大小。`memory_warning` 在 Apple 芯片上预估占用超过系统当前可用值（加上为了不超过 `max_loaded_models` 会先停掉的模型腾出的内存）且引擎未设内存上限时返回 `memory_pressure_risk`，其余情况为 null。加载时这个检查在停掉旧模型之后进行 |
+| POST | `/lmm/models/{id}/preview` | 返回启动命令、内存估计和预算，不启动。`est_memory_bytes` 为占用估算，`required_bytes` 为启动所需预算，`budget_bytes` 为本次预算，`pressure_limited` 表示系统内存压力是否降低了上限。`other_programs` 列出别的程序里的模型（`name`、`memory_bytes`），`other_programs_bytes` 是已经从 `budget_bytes` 里扣掉的部分。`kv_bytes` 为 KV 缓存估算（未知时为 null），`prompt_cache` 为已计入估算的提示缓存：`bytes`、`limit_mib`（-1 为不限）、`source`（`set` 用户、脚本或模型默认值给的，`engine` 引擎默认值，`auto` 默认值放不下、由管理器调小）和 `engine_default_mib`，引擎没有这种缓存时为 null。`unloads` 列出加载时会先卸载的模型，`embedding` 表示会按嵌入方式启动，`embedding_slot` 见[嵌入模型的位置](#嵌入模型的位置)。`projector_bytes` 为选中的视觉投影文件大小。`memory_warning` 在 Apple 芯片上预估占用超过系统当前可用值（加上为了不超过 `max_loaded_models` 会先停掉的模型腾出的内存）且引擎未设内存上限时返回 `memory_pressure_risk`，其余情况为 null。加载时这个检查在停掉旧模型之后进行 |
 | POST | `/lmm/models/{id}/import` | `{"command": "启动命令或整个启动脚本"}`、`{"path": "~/bin/start-model"}`（读这台电脑上的脚本，能解析 `$0` 和引入的配置文件）或 `{"scan": true}`（在正在运行的进程里找用这个模型的）；返回读出的 `engine`、`values`、`draft_model`、`extra_args`，`read`（读出的项数，和界面提示里的数一致）、`matched`（认出的参数个数，也算上值读不出的，用来判断是哪个引擎），以及 `unresolved`（用了读不出的变量的参数）。参数本身不保存；按 `path` 读成功时会记住这个脚本（`remembered: true`），以后加载时没保存的参数从它读 |
 | DELETE | `/lmm/models/{id}/script` | `{}`；不再从记住的启动脚本读参数 |
 | GET | `/lmm/models/{id}/monitor?logs_since=N&recent=N` | 实时监控：`active`、`live`（进行中的请求：`phase` 是 `prompt` 读提示或 `generating` 生成中，`elapsed_ms`、`tokens`、`ttft_ms`、`gen_tps`（首字以来的平均）、`current_tps`（最近 5 秒，停住时为 0）、`prompt_estimate`，最早一个请求还带 llama.cpp 日志里的 `prompt_done`/`prompt_total`）、`paged_out`（`in_memory_bytes`、`peak_bytes`，模型文件被挤出内存时才有）、`slots`、`queued`、`totals`、`last`、`recent`（这个模型最近的请求，含以前加载时的，字段同 `/lmm/requests`；`totals` 和 `last` 只算这次加载）、`process`（最近一次采样）、`resources`（每 2 秒一个点，保留最近 150 个点，字段见下文）、`context`（`size`、`source`、`set`、`engine_reported`、`model_max`、`last_tokens`）、`logs`（`lines`，`next` 传回 `logs_since` 只拿新行） |
@@ -272,6 +274,29 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 - 别的程序（Ollama、LM Studio、手动启动的 llama-server 等）里的模型会从预算里扣除，只算占 1 GiB 以上的进程，`config.toml` 里 `count_other_programs = false` 可以关掉。管理器只读取占用，不会让它们卸载。程序名和占用只出现在本机的 `/lmm` 接口和本机客户端的错误说明里，家庭设备只收到 `not_enough_memory` 和固定文字
 - 没人管的引擎（`stray_engine`）占的内存也算在已用里：它们映射的模型文件在系统看来是“可用”的缓存，不算进去就会以为放得下
 
+#### 嵌入模型的位置
+
+`max_loaded_models` 大于 0 时，一个总共需要不到 1.5 GiB 的嵌入模型可以和聊天模型同时驻留，不计入这个数。用另一个小嵌入模型时替换前一个。`config.toml` 的 `[residency]` 里 `embedding_slot = false` 关掉它。
+
+- 聊天模型优先：它拿到的上下文和内存上限不会因为嵌入模型变小。做不到时，加载聊天模型会先卸载嵌入模型，`model_unloaded` 的原因是 `make_room`。嵌入模型正在回答时按换模型处理，先等再返回 `model_busy`
+- 电脑上有小嵌入模型时，聊天模型没设上限的提示缓存会给它留出位置
+- 钉住的嵌入模型没加载时也留着位置，聊天模型自动选的上下文可以因此变短。它已加载而两个仍放不下时返回 `model_pinned`
+- 嵌入模型放不进剩下的内存时，和以前一样替换聊天模型
+
+预览里的 `embedding_slot` 没有相关内容时为 null，否则有 `state`、嵌入模型的 `model_id`、`bytes` 和 `pinned`：
+
+| `state` | 预览的是 | 含义 |
+| --- | --- | --- |
+| `beside` | 嵌入模型 | 和已加载的聊天模型同时驻留 |
+| `no_room` | 嵌入模型 | 够小，但剩下的内存放不下，会替换 `unloads` 里的模型 |
+| `too_large` | 嵌入模型 | 需要 1.5 GiB 以上，按普通模型处理 |
+| `stays` | 聊天模型 | 已加载的嵌入模型留下 |
+| `leaves` | 聊天模型 | 先卸载嵌入模型 |
+| `reserved` | 聊天模型 | 给钉住、没加载的嵌入模型留了位置 |
+| `no_room` | 聊天模型 | 这台电脑上的嵌入模型放不进来，用到时会互相替换 |
+
+`leaves` 和 `no_room` 带 `reason`：`memory` 是放不下，`performance` 是放得下但聊天模型的上下文或内存上限会变小。`context_alone` 只在钉住的嵌入模型让自动选的上下文变短时出现，是单独加载时的上下文。
+
 加载参数（`params` 和 profile 里的 `load`）：
 
 ```json
@@ -289,7 +314,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 ### 测速和自动调参
 
-同一时间只运行一个测速或调参任务，再开一个返回 409 `tune_busy`，`error.details` 给出正在运行的 `job`、`kind`、`model_id`。请求体可以省略，所有字段都有默认值；格式不对返回 400 `invalid_request`。任务不存在时，查询和取消返回 404 `unknown_job`。
+同一时间只运行一个测速或调参任务，再开一个返回 409 `tune_busy`，`error.details` 给出正在运行的 `job`、`kind`、`model_id`。请求体可以省略，所有字段都有默认值；格式不对返回 400 `invalid_request`。任务不存在时，查询和取消返回 404 `unknown_job`。嵌入模型不生成文字，测速和调参返回 409 `embedding_model`。
 
 | 字段 | 说明 |
 | --- | --- |

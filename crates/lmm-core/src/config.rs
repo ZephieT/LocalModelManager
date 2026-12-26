@@ -108,6 +108,9 @@ pub struct ResidencyConfig {
     /// How many seconds a request for another model waits for the loaded one to finish
     /// answering before it gets 409. 0 refuses at once.
     pub switch_wait_secs: u64,
+    /// A small embedding model (under 1.5 GiB) stays beside the chat model instead of
+    /// replacing it, and doesn't count towards `max_loaded_models`.
+    pub embedding_slot: bool,
     /// Models that stay loaded, set in the app.
     #[serde(skip)]
     pub pinned: BTreeSet<String>,
@@ -115,7 +118,7 @@ pub struct ResidencyConfig {
 
 impl Default for ResidencyConfig {
     fn default() -> Self {
-        Self { idle_unload_minutes: 0, switch_wait_secs: 10, pinned: BTreeSet::new() }
+        Self { idle_unload_minutes: 0, switch_wait_secs: 10, embedding_slot: true, pinned: BTreeSet::new() }
     }
 }
 

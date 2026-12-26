@@ -155,6 +155,7 @@ stream_idle_timeout_secs = 600  # 引擎开始回答后，这么多秒没有新�
 [residency]
 idle_unload_minutes = 0     # 客户端触发加载的模型空闲几分钟后卸载，0 表示不自动卸载
 switch_wait_secs = 10       # 换模型时，最多等当前模型回答完几秒，0 表示不等
+embedding_slot = true       # 需要不到 1.5 GiB 的嵌入模型和聊天模型同时驻留；false 表示和别的模型一样互相替换
 
 [engine_paths]              # 找不到程序时手动指定：可以写程序本身，也可以写运行时文件夹
 llamacpp = "/opt/homebrew/bin/llama-server"

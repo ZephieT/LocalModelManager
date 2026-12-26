@@ -12,6 +12,10 @@ let tuneRecords = [];
 function renderTune() {
   tuneJob = null;
   tuneRecords = [];
+  if (detail.embedding) {
+    $("#d-body").innerHTML = '<p class="muted">测速和自动调参量的是生成文字的速度，嵌入模型不生成文字，所以用不上。</p>';
+    return;
+  }
   $("#d-body").innerHTML = `
     <div class="row">
       <button class="btn" id="bench">开始测速</button>

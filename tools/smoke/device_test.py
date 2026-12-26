@@ -41,7 +41,7 @@ STATE = {}             # what the installed app was doing before
 NAMES = {
     0: "收尾", 1: "带着模型退出", 2: "自动加载时界面马上刷新", 3: "隐藏窗口时不轮询", 8: "主题重开后保持", 9: "旧配置直接能用", 10: "模型文件改名",
     12: "家庭共享上的 Claude Code 请求", 13: "接口和配置版本", 14: "提示缓存的估算", 15: "别的程序里的模型", 16: "切换模型时的启动命令", 17: "自动调参和页面排版",
-    18: "取消调参", 19: "调参中途退出", 20: "keep_alive 0", 21: "闲置倒计时和钉住", 22: "换模型时等待", 23: "嵌入接口", 24: "不流式请求的速度", 25: "用量记录",
+    18: "取消调参", 19: "调参中途退出", 20: "keep_alive 0", 21: "闲置倒计时和钉住", 22: "换模型时等待", 23: "嵌入接口", 24: "不流式请求的速度", 25: "用量记录", 26: "嵌入模型和聊天模型同时驻留",
 }
 
 
@@ -440,7 +440,7 @@ def pick():
         p.pre[i] = d if s == 200 else {"error": d}
     fits = lambda i: p.pre[i].get("required_bytes", 1 << 60) <= p.pre[i].get("budget_bytes", 0)
     eng = lambda i: p.pre[i].get("engine")
-    llama = sorted((i for i in p.all if eng(i) == "llamacpp" and fits(i)), key=lambda i: p.all[i]["size_bytes"])
+    llama = sorted((i for i in p.all if eng(i) == "llamacpp" and fits(i) and not p.all[i].get("embedding")), key=lambda i: p.all[i]["size_bytes"])
     p.splash = next((i for i in p.all if eng(i) == "splash"), None)
     p.a = llama[0] if llama else None
     # A model whose cache isn't set to 0 by its own defaults shows whether a switch turns it off.
@@ -688,6 +688,36 @@ def t_embed(p):
     v = d.get("embeddings") if isinstance(d, dict) else None
     ok = s == 200 and v and len(v) == 2 and len(v[0]) > 100 or (not MAC and s == 200)
     check(23, bool(ok), f"/api/embed 返回 {len(v or [])} 个向量，每个 {len(v[0]) if v else 0} 维", f"{s} {str(d)[:300]}")
+    unload_all()
+
+
+def t_beside(p):
+    small = [m for m in models().values() if m.get("embedding") and m["size_bytes"] < 1.5 * GIB]
+    if not small:
+        return rec(26, "SKIP", "这台电脑上没有小于 1.5 GiB 的嵌入模型（GGUF）")
+    e = min(small, key=lambda m: m["size_bytes"])["id"]
+    unload_all()
+    ctx = lambda: re.search(r" -c (\d+)", call(path_of(p.a) + "/preview", {})[2]["command_line"])
+    alone = ctx()
+    s1, _, d = chat(p.a, n=8)
+    s2, _, v = call("/api/embed", {"model": e, "input": ["今天天气很好", "外面阳光明媚", "数据库连接失败"]})
+    if s1 != 200 or s2 != 200:
+        return check(26, False, "", f"聊天 {s1} {str(d)[:200]}；嵌入 {s2} {str(v)[:200]}")
+    dot = lambda a, b: sum(x * y for x, y in zip(a, b)) / (sum(x * x for x in a) * sum(y * y for y in b)) ** 0.5
+    near, far = dot(v["embeddings"][0], v["embeddings"][1]), dot(v["embeddings"][0], v["embeddings"][2])
+    up = lambda: {mid: m["instance"] for mid, m in models().items() if m.get("instance") and m["instance"].get("managed")}
+    before = up()
+    for _ in range(3):
+        chat(p.a, n=8)
+        call("/api/embed", {"model": e, "input": "再查一次"})
+    now = up()
+    same = set(before) == set(now) == {p.a, e} and all(before[m]["started_at"] == now[m]["started_at"] for m in now)
+    held = (get(path_of(e) + "/monitor").get("process") or {}).get("memory_bytes") or 0
+    est = now.get(e, {}).get("est_memory_bytes") or 0
+    note = f"{e} 实测 {held / GIB:.2f} GiB，估算 {est / GIB:.2f} GiB；意思相近的两句 {near:.2f}，不相关的 {far:.2f}"
+    check(26, same and (near > far or not MAC), f"轮流用了三次都没换模型。{note}", f"加载着的：{sorted(now)}。{note}")
+    beside = ctx()
+    check(26, (alone and alone[1]) == (beside and beside[1]), "嵌入模型留着时，聊天模型预览的上下文和单独加载时一样", f"-c {alone and alone[1]} → {beside and beside[1]}")
     unload_all()
 
 
@@ -1237,6 +1267,7 @@ def main():
         step([24, 17], t_speed, p)
         step([12], t_lan)
         step([23], t_embed, p)
+        step([26], t_beside, p)
         step([10], t_rename, p)
         step([15], t_other, p)
         step([17], t_tune, p)

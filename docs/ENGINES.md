@@ -183,6 +183,23 @@ unused_with = ["--embeddings"] # 额外参数里有其中一个时，引擎用�
 
 llama.cpp 的默认值 8192 MiB 按构建 13005（`0a069810e`）的源码核对过。
 
+### 嵌入模型
+
+GGUF 的 `<架构>.pooling_type` 是 1 到 3 时，这个文件是嵌入模型（4 是重排模型，不算）。引擎描述文件用 `[embedding]` 说明怎么启动它：
+
+```toml
+[embedding]
+args = ["--embeddings"]                    # 加到启动命令里
+requires = "--embeddings"                  # 可选：help 输出里没有这个参数时，按普通模型启动
+flags = ["--embedding", "--embeddings"]    # 用户在额外参数里写了其中一个，就算他自己配置好了：照样按嵌入方式启动，不再加 args 和 values
+[embedding.values]                         # 用户没设时用的参数值，不超过模型自己的上下文上限
+ctx_size = 2048
+batch_size = 2048
+ubatch_size = 2048
+```
+
+没有 `[embedding]` 的引擎照普通模型启动。llama.cpp 里，除了用最后一个 token 池化的模型，一段文字要放进一个物理批，所以批大小和上下文一样长。
+
 ### 按模型架构指定加载参数
 
 引擎描述文件可以给某种 GGUF 架构设置默认参数。下面的参数适用于 Apple 芯片上的 llama.cpp。

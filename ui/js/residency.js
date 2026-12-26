@@ -46,7 +46,8 @@ document.addEventListener("click", async (e) => {
   b.disabled = true;
   try {
     await api(`/lmm/models/${encodeURIComponent(id)}/pin`, { method: "PUT", body: { pinned } });
-    toast(pinned ? "已钉住，它会一直留在内存里，直到你手动卸载" : "已取消钉住");
+    const embedding = models.find((m) => m.id === id)?.embedding;
+    toast(!pinned ? "已取消钉住" : embedding ? "已钉住，以后加载聊天模型时会尽量给它留出内存" : "已钉住，它会一直留在内存里，直到你手动卸载");
   } catch (err) { toast(err.message, 6000); }
   await tick();
 });
@@ -60,6 +61,29 @@ setInterval(() => {
     if (at - Date.now() / 1000 < 5) refreshSoon();
   }
 }, 1000);
+
+// What a load does about the slot for a small embedding model, from the preview.
+// Returns { text, warn } or null when there is nothing to say.
+function embeddingSlotText(r) {
+  const s = r.embedding_slot;
+  if (!s) return null;
+  const who = `嵌入模型 ${s.model_id}（约 ${gb(s.bytes)}）`;
+  const shorter = s.context_alone ? `，自动选的上下文因此变短，单独加载时是 ${Number(s.context_alone).toLocaleString("en-US")} 个 token` : "";
+  switch (s.state) {
+    case "beside": return { text: "可以和聊天模型同时驻留" };
+    case "too_large": return { text: "需要 1.5 GiB 以上，按普通模型加载，不能和聊天模型同时驻留。上下文设得大时，调小后可能就够小了" };
+    case "stays": return { text: `${who}会一起留在内存里${shorter}`, warn: !!shorter };
+    case "reserved": return { text: `已给钉住的${who}留出内存${shorter}`, warn: !!shorter };
+    case "leaves": return { warn: true, text: s.reason === "performance"
+      ? `留着${who}会让这个模型的上下文或内存上限变小，所以加载时会先卸载它。想让它一直留着，可以钉住它。`
+      : `内存放不下${who}，加载时会先卸载它。` };
+    case "no_room":
+      if (r.embedding) return { warn: true, text: `内存放不下它和已加载的模型${r.unloads?.length ? `，加载时会先卸载 ${r.unloads.join("、")}` : ""}。` };
+      if (s.pinned) return { warn: true, text: `内存只够这个模型自己用，没法给钉住的${who}留位置。用到它时，两个模型会互相替换。` };
+      return { text: `内存只够这个模型自己用。用到${who}时，两个模型会互相替换${s.reason === "performance" ? "，钉住嵌入模型可以给它留出位置" : ""}` };
+    default: return null;
+  }
+}
 
 // Asks before a load replaces pinned models. Resolves to true when the user agrees.
 function confirmReplacePinned(details) {

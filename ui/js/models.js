@@ -193,8 +193,9 @@ function modelCard(m) {
       : '<a class="btn primary" href="#engines">设置引擎</a>';
     if (st === "failed") btn = `<button class="btn ghost" data-act="unload" data-id="${esc(m.id)}">清除</button>` + btn;
   }
-  const live = inst && (inst.port || inst.active || inst.last_gen_tps != null)
+  const live = inst && (inst.port || inst.beside || inst.active || inst.last_gen_tps != null)
     ? `<div class="model-activity">
+        ${inst.beside && st !== "failed" ? '<span title="需要不到 1.5 GiB 的嵌入模型单独占一个位置，内存放得下时和聊天模型一起驻留">和聊天模型同时驻留</span>' : ""}
         ${inst.port ? `<span>端口 ${esc(inst.port)}</span>` : ""}
         ${inst.active ? `<span>${inst.active} 个请求进行中</span>` : ""}
         ${inst.last_gen_tps != null ? `<span>上次 ${fmtTps(inst.last_gen_tps)} tok/s</span>` : ""}
@@ -208,6 +209,7 @@ function modelCard(m) {
       ${specs.map((value) => `<span>${esc(value)}</span>`).join("")}
       ${m.draft_candidates?.length ? "<span>草稿可用</span>" : ""}
       ${m.mmproj ? "<span>视觉</span>" : ""}
+      ${m.embedding ? '<span title="把文字转成向量，给知识库检索用，不能聊天">嵌入</span>' : ""}
     </div>
     ${!inst && !canRun ? `<div class="small muted">未找到兼容引擎，请先设置程序路径。</div>` : ""}
     ${err}${live}${residencyLine(m)}

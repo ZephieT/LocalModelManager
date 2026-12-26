@@ -111,7 +111,7 @@ Windows 上每个引擎有自己的作业对象（`job.rs`）。引擎以挂起�
 
 网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。
 
-驻留规则在 `manager/residency.rs`：每个实例的 `Residency` 记着谁加载的、谁用过、请求要求留多久，`limit` 按[接口说明](API.md#驻留时间)里的顺序算出时限。`idle_sweeper` 每秒看一次有没有到期的，到期才拿加载锁，拿到后再核对一遍。钉住的模型存在 `settings.json`，`others_by_lru` 把它们排在最后，`check_pinned` 在停掉任何模型之前拦下。换模型遇到忙时，`checked_instance_for` 放开加载锁等待，空闲或超时后重新走一遍检查（包括共享授权）。请求字段的读取、不带内容的 Ollama 请求和 409 响应在 `server/residency.rs`，Ollama 嵌入接口在 `server/embed.rs`。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
+驻留规则在 `manager/residency.rs`：每个实例的 `Residency` 记着谁加载的、谁用过、请求要求留多久，`limit` 按[接口说明](API.md#驻留时间)里的顺序算出时限。`idle_sweeper` 每秒看一次有没有到期的，到期才拿加载锁，拿到后再核对一遍。钉住的模型存在 `settings.json`，`others_by_lru` 把它们排在最后，`check_pinned` 在停掉任何模型之前拦下。换模型遇到忙时，`checked_instance_for` 放开加载锁等待，空闲或超时后重新走一遍检查（包括共享授权）。请求字段的读取、不带内容的 Ollama 请求和 409 响应在 `server/residency.rs`，Ollama 嵌入接口在 `server/embed.rs`。加载前停哪些模型、留哪些，由 `manager/side.rs` 的 `arrange` 一处决定，预览、加载和换模型等待都用它，所以预览说的和实际做的一致。它给小嵌入模型单留一个位置，规则见[接口说明](API.md#嵌入模型的位置)。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
 
 ## 参数的三种来源
 
@@ -239,6 +239,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 管理接口 | `server.rs` 的 `/lmm` 路由，同时更新 [API.md](API.md) |
 | 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
 | 自动卸载、钉住、换模型等待 | `manager/residency.rs`、`server/residency.rs`、`ui/js/residency.js` |
+| 嵌入模型和聊天模型同时驻留 | `manager/side.rs`、`ui/js/residency.js` 的 `embeddingSlotText`；怎么启动嵌入模型写在引擎 TOML 的 `[embedding]` |
 | 内存估算 | `engine::kv_cache_bytes`、`engine::estimate_bytes`、引擎 TOML 的 `memory_limit` |
 | 识别别的推理程序 | `engines/inference-programs.toml`，规则表达不了的改 `other_programs.rs` |
 | Windows 停止引擎 | `job.rs`、`process.rs` 的 `stop`；引擎的退出接口写在 TOML 的 `[http_stop]` |
