@@ -42,6 +42,7 @@ NAMES = {
     0: "收尾", 1: "带着模型退出", 2: "自动加载时界面马上刷新", 3: "隐藏窗口时不轮询", 8: "主题重开后保持", 9: "旧配置直接能用", 10: "模型文件改名",
     12: "家庭共享上的 Claude Code 请求", 13: "接口和配置版本", 14: "提示缓存的估算", 15: "别的程序里的模型", 16: "切换模型时的启动命令", 17: "自动调参和页面排版",
     18: "取消调参", 19: "调参中途退出", 20: "keep_alive 0", 21: "闲置倒计时和钉住", 22: "换模型时等待", 23: "嵌入接口", 24: "不流式请求的速度", 25: "用量记录",
+    32: "嵌入模型和聊天模型同时驻留", 33: "Tailscale 和 IPv6 共享", 34: "配对码",
 }
 
 
@@ -440,7 +441,7 @@ def pick():
         p.pre[i] = d if s == 200 else {"error": d}
     fits = lambda i: p.pre[i].get("required_bytes", 1 << 60) <= p.pre[i].get("budget_bytes", 0)
     eng = lambda i: p.pre[i].get("engine")
-    llama = sorted((i for i in p.all if eng(i) == "llamacpp" and fits(i)), key=lambda i: p.all[i]["size_bytes"])
+    llama = sorted((i for i in p.all if eng(i) == "llamacpp" and fits(i) and not p.all[i].get("embedding")), key=lambda i: p.all[i]["size_bytes"])
     p.splash = next((i for i in p.all if eng(i) == "splash"), None)
     p.a = llama[0] if llama else None
     # A model whose cache isn't set to 0 by its own defaults shows whether a switch turns it off.
@@ -691,6 +692,36 @@ def t_embed(p):
     unload_all()
 
 
+def t_beside(p):
+    small = [m for m in models().values() if m.get("embedding") and m["size_bytes"] < 1.5 * GIB]
+    if not small:
+        return rec(32, "SKIP", "这台电脑上没有小于 1.5 GiB 的嵌入模型（GGUF）")
+    e = min(small, key=lambda m: m["size_bytes"])["id"]
+    unload_all()
+    ctx = lambda: re.search(r" -c (\d+)", call(path_of(p.a) + "/preview", {})[2]["command_line"])
+    alone = ctx()
+    s1, _, d = chat(p.a, n=8)
+    s2, _, v = call("/api/embed", {"model": e, "input": ["今天天气很好", "外面阳光明媚", "数据库连接失败"]})
+    if s1 != 200 or s2 != 200:
+        return check(32, False, "", f"聊天 {s1} {str(d)[:200]}；嵌入 {s2} {str(v)[:200]}")
+    dot = lambda a, b: sum(x * y for x, y in zip(a, b)) / (sum(x * x for x in a) * sum(y * y for y in b)) ** 0.5
+    near, far = dot(v["embeddings"][0], v["embeddings"][1]), dot(v["embeddings"][0], v["embeddings"][2])
+    up = lambda: {mid: m["instance"] for mid, m in models().items() if m.get("instance") and m["instance"].get("managed")}
+    before = up()
+    for _ in range(3):
+        chat(p.a, n=8)
+        call("/api/embed", {"model": e, "input": "再查一次"})
+    now = up()
+    same = set(before) == set(now) == {p.a, e} and all(before[m]["started_at"] == now[m]["started_at"] for m in now)
+    held = (get(path_of(e) + "/monitor").get("process") or {}).get("memory_bytes") or 0
+    est = now.get(e, {}).get("est_memory_bytes") or 0
+    note = f"{e} 实测 {held / GIB:.2f} GiB，估算 {est / GIB:.2f} GiB；意思相近的两句 {near:.2f}，不相关的 {far:.2f}"
+    check(32, same and (near > far or not MAC), f"轮流用了三次都没换模型。{note}", f"加载着的：{sorted(now)}。{note}")
+    beside = ctx()
+    check(32, (alone and alone[1]) == (beside and beside[1]), "嵌入模型留着时，聊天模型预览的上下文和单独加载时一样", f"-c {alone and alone[1]} → {beside and beside[1]}")
+    unload_all()
+
+
 def t_speed(p):
     def one(mid, path, body):
         s, _, d = call(path, {"model": mid, **body})
@@ -747,6 +778,74 @@ def t_lan():
         out.append(f"{name} {s}" + ("" if fine else " " + str(d)[:200].replace(k, "***")))
     s, _, _ = call("/v1/messages", {"model": mid}, base=base, headers={"x-api-key": "wrong"})
     check(12, ok and s == 401, f"从局域网地址重放 Claude Code 的真实请求（带 context_management，模型 {mid}）：" + "，".join(out) + f"；错误密钥 {s}")
+
+
+@contextlib.contextmanager
+def shared(p, **switches):
+    """Sharing in the copy of the settings, put back as it was afterwards."""
+    old = get("/lmm/sharing")
+    s, _, d = call("/lmm/sharing", {"enabled": True, "models": old["models"] or [p.a], **switches}, "PUT")
+    if s != 200:
+        raise RuntimeError(f"开不了家庭共享：{s} {str(d)[:200]}")
+    try:
+        yield get("/lmm/sharing")
+    finally:
+        back = {"enabled": old["enabled"], "tailscale": old["tailscale"], "ipv6": old["ipv6"]}
+        call("/lmm/sharing", {**back, "models": old["models"]} if old["models"] else {**back, "enabled": False}, "PUT")
+
+
+def reach(url, key=None):
+    """The status of a shared address, or 0 when nothing answers there."""
+    try:
+        return call("/v1/models", base=url, timeout=5, headers={"Authorization": f"Bearer {key}"} if key else None)[0]
+    except OSError:
+        return 0
+
+
+def t_networks(p):
+    old = get("/lmm/sharing")
+    if old["tailscale"] or old["ipv6"]:
+        return rec(33, "SKIP", "开关本来就开着，不动它")
+    with shared(p, tailscale=True, ipv6=True) as sh:
+        key = call("/lmm/sharing/key/reveal", {})[2]["key"]
+        by = {n: [x["url"] for x in sh["listening"] if x["network"] == n] for n in ("lan", "tailscale", "ipv6")}
+        for net, code, name in (("tailscale", "no_tailscale", "Tailscale"), ("ipv6", "no_ipv6", "IPv6 局域网")):
+            if not by[net]:
+                rec(33, "SKIP" if code in sh["errors"] else "FAIL", f"没找到 {name} 地址，提示 {code if code in sh['errors'] else sh['errors']}")
+                continue
+            # From this computer to its own address: the source is an address of the same network.
+            got = [(reach(u, key), reach(u)) for u in by[net]]
+            call("/lmm/sharing", {"enabled": True, net: False}, "PUT")
+            closed = wait(lambda: all(reach(u, key) == 0 for u in by[net]), 10)
+            check(33, all(g == (200, 401) for g in got) and closed and all(reach(u, key) == 200 for u in by["lan"]),
+                  f"{name}：{len(got)} 个地址带密钥能用、不带密钥 401，关掉开关后连不上，局域网不受影响", f"{name}：{got}，关掉后{'连不上' if closed else '还能连'}")
+
+
+def t_pair(p):
+    with shared(p) as sh:
+        url = next((x["url"] for x in sh["listening"] if x["network"] == "lan"), None)
+        if not url:
+            return rec(34, "SKIP", "没有局域网地址")
+        start = lambda name: call("/lmm/sharing/pairing", {"name": name, "models": [sh["models"][0]]})[2]
+        redeem = lambda code: call("/pair", {"code": code}, base=url)
+        name = f"device-test-{os.getpid()}"
+        a = start(name)
+        wrong = "00000000" if a["code"] != "00000000" else "11111111"
+        s1 = redeem(wrong)[0]
+        s2, _, d = redeem(a["code"])
+        s3 = redeem(a["code"])[0]
+        listed = [m["id"] for m in call("/v1/models", base=url, headers={"x-api-key": d.get("key", "")})[2].get("data", [])] if s2 == 200 else []
+        device = next((x["id"] for x in get("/lmm/sharing")["devices"] if x["name"] == name), None)
+        if device:
+            call(f"/lmm/sharing/devices/{device}", {}, "DELETE")
+        gone = s2 == 200 and reach(url, d["key"]) == 401
+        check(34, (s1, s2, s3) == (403, 200, 403) and listed == [sh["models"][0]] and gone,
+              "输错被拒，正确的配对码换到密钥，只看得到选中的模型，用过的码作废，撤销设备后密钥失效", f"{s1} {s2} {s3}，看到 {listed}，撤销后失效 {gone}")
+        b = start(name)
+        tries = [redeem(wrong if wrong != b["code"] else "22222222")[0] for _ in range(5)]
+        late = redeem(b["code"])[0]
+        check(34, tries == [403] * 5 and late == 403, "输错 5 次后，正确的码也不能用了", f"{tries} {late}")
+        call("/lmm/sharing/pairing", {}, "DELETE")
 
 
 def t_rename(p):
@@ -1237,6 +1336,9 @@ def main():
         step([24, 17], t_speed, p)
         step([12], t_lan)
         step([23], t_embed, p)
+        step([32], t_beside, p)
+        step([33], t_networks, p)
+        step([34], t_pair, p)
         step([10], t_rename, p)
         step([15], t_other, p)
         step([17], t_tune, p)

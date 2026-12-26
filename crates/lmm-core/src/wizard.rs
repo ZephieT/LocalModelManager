@@ -123,6 +123,7 @@ pub fn presets() -> Vec<Preset> {
             import_ignore: vec![],
             maps_model_file: false,
             http_stop: None,
+            embedding: None,
             no_mmap_flags: vec![],
         }),
         examples: vec![],

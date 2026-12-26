@@ -24,6 +24,7 @@ use crate::remote::Catalog;
 use crate::sharing::{SharedModel, Sharing};
 
 pub(crate) mod residency;
+pub(crate) mod side;
 
 pub use residency::ModelPinned;
 
@@ -60,6 +61,8 @@ pub struct Instance {
     pub est_memory_bytes: u64,
     /// The part of that estimate that is prompt cache nobody asked for by name.
     unasked_cache: u64,
+    /// A small embedding model that stays beside the chat model (see `side`).
+    pub(crate) side: bool,
     /// Set once the engine failed; a failed model holds no memory.
     pub failed: AtomicBool,
     pub started_at: u64,
@@ -189,6 +192,8 @@ pub struct InstanceView {
     pub context: Option<u64>,
     /// "set", "fit", "auto" or "engine" (see LaunchSpec::context_source).
     pub context_source: &'static str,
+    /// A small embedding model that stays beside the chat model.
+    pub beside: bool,
 }
 
 /// Elsewhere mapped model files are file cache, already in the available count.
@@ -249,6 +254,7 @@ impl Instance {
             last_gen_tps: self.monitor.last_gen_tps(),
             context: self.monitor.engine_context().flatten().or(self.context),
             context_source: self.context_source,
+            beside: self.side,
         }
     }
     pub fn touch(&self) {
@@ -372,6 +378,10 @@ pub struct Manager {
     pub events: crate::events::Events,
     /// Who used which model, how much and how fast; read by `/lmm/usage` and the monitor.
     pub requests: crate::requests::RequestLog,
+    /// Closed while an in-app update waits to restart the app.
+    pub gate: crate::drain::Gate,
+    /// Set when the models stop for good.
+    quitting: AtomicBool,
     job_seq: AtomicU64,
     /// When this manager process started, as the OS reports it (written to running.json).
     own_start: u64,
@@ -405,6 +415,13 @@ pub(crate) fn unlisted_over_budget(required: u64) -> anyhow::Error {
     anyhow!("needs about {:.1} GiB, more than the memory budget that loaded models and other programs leave", required as f64 / GIB)
 }
 
+/// Talks to engines and to the servers the gateway forwards to. Follows no redirect: such a
+/// server could otherwise send a request on to this computer's own management API, which
+/// trusts what comes from this computer.
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).build()
+}
+
 impl Manager {
     pub async fn new(config_dir: PathBuf) -> Result<Arc<Self>> {
         let config = config::load_config(&config_dir)?;
@@ -420,7 +437,7 @@ impl Manager {
             tracing::warn!("Cannot read profiles.json: {e}");
             Profiles::default()
         });
-        let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
+        let http = http_client()?;
         let config_dir_for_ids = config_dir.clone();
         let requests = crate::requests::RequestLog::open(&config_dir);
         let m = Arc::new(Self {
@@ -445,6 +462,8 @@ impl Manager {
             http,
             events: crate::events::Events::new(),
             requests,
+            gate: Default::default(),
+            quitting: AtomicBool::new(false),
             job_seq: AtomicU64::new(1),
             own_start: tokio::task::spawn_blocking(crate::orphans::own_start).await.unwrap_or(0),
             strays: Default::default(),
@@ -596,6 +615,7 @@ impl Manager {
                         params: LoadParams::default(),
                         est_memory_bytes: 0,
                         unasked_cache: 0,
+                        side: false,
                         failed: AtomicBool::new(false),
                         started_at: now(),
                         last_used: AtomicU64::new(0),
@@ -778,14 +798,25 @@ impl Manager {
         // A warning while a single model is resident reflects its mapped
         // weights. A serial switch stops that engine before starting the next.
         // Critical pressure still constrains a switch, even in single mode.
+        // A small embedding model that stays beside the chat model isn't such a switch.
         let serial = self.config.read().await.max_loaded_models == 1;
-        let mut reclaimable = 0u64;
-        for instance in self.instances.read().await.values().filter(|i| i.managed) {
-            if serial && pressure == Pressure::Warning && instance.held_memory() > 0 {
-                return ceiling;
-            }
-            reclaimable = reclaimable.saturating_add(instance.reclaimable());
+        let switching = serial
+            && pressure == Pressure::Warning
+            && self.instances.read().await.values().any(|i| i.managed && !i.side && i.held_memory() > 0);
+        if switching {
+            return ceiling;
         }
+        self.live_limit(ceiling).await
+    }
+
+    /// Under memory pressure, what is really free for a model that starts while every loaded
+    /// one stays. `ceiling` otherwise.
+    async fn live_limit(&self, ceiling: u64) -> u64 {
+        use detect::hardware::Pressure;
+        if !self.hardware.unified_memory || detect::hardware::memory_pressure() == Pressure::Normal {
+            return ceiling;
+        }
+        let reclaimable = self.instances.read().await.values().filter(|i| i.managed).map(|i| i.reclaimable()).sum();
         pressure_budget(ceiling, detect::hardware::available_memory(), reclaimable)
     }
 
@@ -1007,12 +1038,8 @@ impl Manager {
         port: u16,
         budget: u64,
     ) -> Result<(LaunchSpec, u64, Vec<String>)> {
-        let max_loaded = self.config.read().await.max_loaded_models;
-        let staying = self.others_by_lru(id).await;
-        let excess = if max_loaded > 0 { (staying.len() + 1).saturating_sub(max_loaded) } else { 0 };
-        let others: u64 = staying.iter().skip(excess).map(|(_, m)| m).sum::<u64>() + self.stray_bytes() + self.reserved_bytes();
-        let leaving: Vec<String> = staying.into_iter().take(excess).map(|(m, _)| m).collect();
-        self.plan_replacing(id, params, port, budget.saturating_sub(others), &leaving).await
+        let a = self.arrange(id, params, port, budget).await?;
+        Ok((a.spec, a.est, a.api))
     }
 
     pub(crate) async fn plan_with_budget(
@@ -1022,7 +1049,7 @@ impl Manager {
         port: u16,
         free_budget_bytes: u64,
     ) -> Result<(LaunchSpec, u64, Vec<String>)> {
-        self.plan_replacing(id, params, port, free_budget_bytes, &[]).await
+        self.plan_replacing(id, params, port, free_budget_bytes, &[], 0).await
     }
 
     /// The plan as if the whole budget were free and nothing else ran. The same parameters
@@ -1032,7 +1059,8 @@ impl Manager {
         Ok(self.plan_in_room(id, params, 1, budget, None).await?.0)
     }
 
-    /// `leaving` are loaded models that stop before this launch.
+    /// `leaving` are loaded models that stop before this launch. `aside` is memory the
+    /// prompt cache leaves for an embedding model that isn't loaded yet.
     async fn plan_replacing(
         &self,
         id: &str,
@@ -1040,8 +1068,9 @@ impl Manager {
         port: u16,
         free_budget_bytes: u64,
         leaving: &[String],
+        aside: u64,
     ) -> Result<(LaunchSpec, u64, Vec<String>)> {
-        let cache_room = self.cache_room(id, leaving).await;
+        let cache_room = self.cache_room(id, leaving).await.saturating_sub(aside);
         self.plan_in_room(id, params, port, free_budget_bytes, Some(cache_room)).await
     }
 
@@ -1090,24 +1119,6 @@ impl Manager {
         v.into_iter().map(|(m, _, e)| (m, e)).collect()
     }
 
-    /// Models that loading `id` would unload to stay within `max_loaded_models`.
-    async fn switch_victims(&self, id: &str) -> Vec<String> {
-        let max = self.config.read().await.max_loaded_models;
-        let others = self.others_by_lru(id).await;
-        let excess = if max == 0 { 0 } else { (others.len() + 1).saturating_sub(max) };
-        others.into_iter().take(excess).map(|(m, _)| m).collect()
-    }
-
-    /// Memory given back by the least recently used models that loading `id`
-    /// would stop to stay within `max_loaded_models`.
-    pub async fn eviction_reclaim(&self, id: &str) -> u64 {
-        let max = self.config.read().await.max_loaded_models;
-        let others = self.others_by_lru(id).await;
-        let excess = if max == 0 { 0 } else { (others.len() + 1).saturating_sub(max) };
-        let instances = self.instances.read().await;
-        others[..excess].iter().filter_map(|(m, _)| instances.get(m)).map(|i| i.reclaimable()).sum()
-    }
-
     /// What a launch of `id` may fill in all, its prompt cache included. Stricter than the
     /// admission check: loaded models count with their caches full, a forced load still
     /// leaves other programs their share, and where the GPU shares memory with everything
@@ -1142,6 +1153,9 @@ impl Manager {
         opts: LoadOptions,
         shared: Option<&SharedModel>,
     ) -> Result<LoadOutcome> {
+        if self.quitting.load(Ordering::Acquire) {
+            bail!("the app is quitting");
+        }
         let remote = shared.is_some();
         if let Some(i) = self.instances.read().await.get(id) {
             let st = i.state.read().await.clone();
@@ -1168,34 +1182,30 @@ impl Manager {
 
         let params = self.effective_params(id, overrides).await;
         let cfg = self.config.read().await.clone();
-        let mut unloaded = Vec::new();
-
-        // Preview already subtracts LRU victims. Do not stop them until the
-        // replacement and the entire eviction set have passed preflight.
-        let others = self.others_by_lru(id).await;
-        let excess = if cfg.max_loaded_models == 0 { 0 } else { (others.len() + 1).saturating_sub(cfg.max_loaded_models) };
-        let (victims, staying) = others.split_at(excess);
-        // Unloaded because of max_loaded_models; the rest of `unloaded` makes room in memory.
-        let replaced = victims.len();
-        unloaded.extend(victims.iter().map(|(id, _)| id.clone()));
-        self.check_pinned(&unloaded, opts.replace_pinned).await?;
-        self.check_idle(&unloaded).await?;
 
         let taken: Vec<u16> = self.instances.read().await.values().filter_map(|i| i.port).collect();
         let port = process::free_port(cfg.backend_port_start, &taken)?;
         self.recheck_other_programs().await;
         let Admission { budget, others: other_programs, other_bytes, .. } = self.admission().await;
+        // Preview already leaves out the models that go. Do not stop them until the
+        // replacement and the entire eviction set have passed preflight.
+        let side::Arrangement { mut spec, mut est, mut api, leaving: mut unloaded, replaced, staying, side, .. } =
+            self.arrange(id, &params, port, budget).await?;
+        self.check_pinned(&unloaded, opts.replace_pinned).await?;
+        self.check_idle(&unloaded).await?;
         // Tuning trials and engine tests can't be unloaded to make room, so they always count.
         let mut used = staying.iter().map(|(_, m)| m).sum::<u64>().saturating_add(self.stray_bytes()).saturating_add(self.reserved_bytes());
-        let plan_budget = if opts.force { self.memory_budget().await } else { budget };
-        let (mut spec, mut est, mut api) = self.plan_replacing(id, &params, port, plan_budget.saturating_sub(used), &unloaded).await?;
+        if opts.force && used.saturating_add(spec.required_bytes()) > budget {
+            let whole = self.memory_budget().await;
+            (spec, est, api) = self.plan_replacing(id, &params, port, whole.saturating_sub(used), &unloaded, 0).await?;
+        }
         let mut warnings = Vec::new();
         let mut n = spec.required_bytes();
         if n > 0 && used.saturating_add(n) > budget {
             // Which loaded models would have to go for this one to fit.
             let mut would = Vec::new();
             let mut freed = 0u64;
-            for (other, e) in staying {
+            for (other, e) in &staying {
                 if (used - freed).saturating_add(n) <= budget {
                     break;
                 }
@@ -1208,7 +1218,7 @@ impl Manager {
                 self.check_pinned(&unloaded, opts.replace_pinned).await?;
                 self.check_idle(&unloaded).await?;
                 used -= freed;
-                (spec, est, api) = self.plan_replacing(id, &params, port, budget.saturating_sub(used), &unloaded).await?;
+                (spec, est, api) = self.plan_replacing(id, &params, port, budget.saturating_sub(used), &unloaded, 0).await?;
                 n = spec.required_bytes();
             } else if !opts.force {
                 return Err(NotEnoughMemory {
@@ -1305,6 +1315,7 @@ impl Manager {
             params,
             est_memory_bytes: est,
             unasked_cache: spec.prompt_cache.as_ref().map_or(0, |c| c.unasked_bytes()),
+            side,
             failed: AtomicBool::new(false),
             started_at: now(),
             last_used: AtomicU64::new(now()),
@@ -1494,6 +1505,11 @@ impl Manager {
 
     /// Stops every model this app started, all at the same time (quitting shouldn't
     /// take 15 seconds per model), and whatever is being tuned.
+    /// From now on no model starts; the app is about to end.
+    pub fn no_more_loads(&self) {
+        self.quitting.store(true, Ordering::Release);
+    }
+
     pub async fn unload_all(&self) {
         tokio::join!(self.stop_measuring(Duration::from_secs(16)), self.unload_models());
     }
@@ -1911,6 +1927,23 @@ pub(crate) mod tests {
 
     const GIB_BYTES: u64 = 1 << 30;
 
+    #[tokio::test]
+    async fn a_connected_server_cannot_redirect_requests_to_this_computer() {
+        use axum::response::Redirect;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static REACHED: AtomicBool = AtomicBool::new(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let management = || async { REACHED.store(true, Ordering::Relaxed) };
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", axum::routing::post(|| async { Redirect::temporary("/lmm/sharing/key/rotate") }))
+            .route("/lmm/sharing/key/rotate", axum::routing::post(management));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let reply = http_client().unwrap().post(format!("{base}/v1/chat/completions")).json(&serde_json::json!({})).send().await.unwrap();
+        assert_eq!(reply.status(), 307);
+        assert!(!REACHED.load(Ordering::Relaxed));
+    }
+
     pub(crate) fn test_manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
         let llama = engine::BUILTIN.iter().find(|(n, _)| *n == "llamacpp.toml").unwrap().1;
         let eng = InstalledEngine {
@@ -1963,9 +1996,11 @@ pub(crate) mod tests {
             load_lock: Mutex::new(()),
             client_lock: Mutex::new(()),
             clients_changed: tokio::sync::Notify::new(),
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            http: http_client().unwrap(),
             events: crate::events::Events::new(),
             requests: crate::requests::RequestLog::in_memory(),
+            gate: Default::default(),
+            quitting: AtomicBool::new(false),
             job_seq: AtomicU64::new(1),
             own_start: 0,
             strays: Default::default(),
@@ -2000,6 +2035,7 @@ pub(crate) mod tests {
             params: LoadParams::default(),
             est_memory_bytes: est,
             unasked_cache: 0,
+            side: false,
             failed: AtomicBool::new(false),
             started_at: 0,
             last_used: AtomicU64::new(last_used),
@@ -2051,6 +2087,10 @@ pub(crate) mod tests {
         assert!(finished.message.contains("no luck"));
     }
 
+    async fn mgr_reclaim(mgr: &Manager, id: &str) -> u64 {
+        mgr.reclaim_of(&mgr.switch_victims(id).await).await
+    }
+
     #[tokio::test]
     async fn a_switch_counts_memory_the_stopped_model_gives_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -2066,15 +2106,15 @@ pub(crate) mod tests {
         mgr.instances.write().await.insert("older".into(), loaded("older", 2 * GIB_BYTES, 1, 2 * GIB_BYTES, 0));
 
         mgr.config.write().await.max_loaded_models = 1;
-        assert_eq!(mgr.eviction_reclaim("big").await, old_back + 2 * GIB_BYTES);
+        assert_eq!(mgr_reclaim(&mgr, "big").await, old_back + 2 * GIB_BYTES);
         // Two slots: only the least recently used one makes room.
         mgr.config.write().await.max_loaded_models = 2;
-        assert_eq!(mgr.eviction_reclaim("big").await, 2 * GIB_BYTES);
+        assert_eq!(mgr_reclaim(&mgr, "big").await, 2 * GIB_BYTES);
         mgr.config.write().await.max_loaded_models = 0;
-        assert_eq!(mgr.eviction_reclaim("big").await, 0);
+        assert_eq!(mgr_reclaim(&mgr, "big").await, 0);
         // A model that is already loaded stops nothing for itself.
         mgr.config.write().await.max_loaded_models = 2;
-        assert_eq!(mgr.eviction_reclaim("old").await, 0);
+        assert_eq!(mgr_reclaim(&mgr, "old").await, 0);
     }
 
     #[tokio::test]
@@ -2188,7 +2228,7 @@ pub(crate) mod tests {
         // The first model's cache may still fill up, so the second gets none.
         assert_eq!(spec.prompt_cache.unwrap().limit_mib, 0);
         // When the first makes room, its share is free for the new model's cache.
-        let (spec, _, _) = mgr.plan_replacing("big", &LoadParams::default(), 1, budget, &["first".into()]).await.unwrap();
+        let (spec, _, _) = mgr.plan_replacing("big", &LoadParams::default(), 1, budget, &["first".into()], 0).await.unwrap();
         assert_eq!(spec.prompt_cache.unwrap().source, "engine");
         // A cache the user asked for counts in full.
         mgr.instances.write().await.insert("first".into(), first(0));

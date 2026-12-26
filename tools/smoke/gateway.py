@@ -233,9 +233,7 @@ def check_pair(base, client, root, env):
     other = f"http://127.0.0.1:{port}"
     (receiver / "config.toml").write_text(f"gateway_port = {port}\nprobe_ports = []\n")
     child_env = dict(env, LMM_CONFIG_DIR=str(receiver), HOME=str(receiver), XDG_CONFIG_HOME=str(receiver))
-    devices = {}
-    for model in (A, B):
-        devices[model] = call(base, "/lmm/sharing/devices", {"name": model, "models": [model]})
+    devices = {A: call(base, "/lmm/sharing/devices", {"name": A, "models": [A]})}
     child = subprocess.Popen([MODELD], env=child_env)
 
     def wait_for(expected):
@@ -255,8 +253,30 @@ def check_pair(base, client, root, env):
                 break
             except error.URLError:
                 time.sleep(0.1)
-        for name, device in devices.items():
-            call(other, "/lmm/remotes", {"name": name, "api_key": device["key"], "base_url": client + "/v1"})
+        # One connection with a key typed by hand, one with a pairing code.
+        call(other, "/lmm/remotes", {"name": A, "api_key": devices[A]["key"], "base_url": client + "/v1"})
+        address = client.removeprefix("http://")
+
+        def pair(code, expected=200, at=address):
+            reply = call(other, "/lmm/remotes/pair", {"name": B, "address": at, "code": code}, expected=expected)
+            assert code not in json.dumps(reply) and "key" not in reply
+            return reply if expected == 200 else reply["error"]["code"]
+
+        assert pair("12345678", 502) == "rejected"
+        grant = {"name": B, "models": [B]}
+        code = call(base, "/lmm/sharing/pairing", grant)["code"]
+        assert code not in json.dumps([call(base, "/lmm/sharing/pairing"), call(base, "/lmm/sharing")])
+        assert pair("1234", 400) == "invalid_code"
+        assert pair(code, 400, "http://") == "invalid_address"
+        assert pair(code, 400, other) == "own_address"
+        wrong = f"{(int(code) + 1) % 10**8:08}"
+        assert pair(wrong, 502) == "rejected"
+        assert call(base, "/lmm/sharing/pairing")["pairing"]["tries_left"] == 4
+        assert pair(f"{code[:4]} {code[4:]}")["models"] == [B]
+        assert call(base, "/lmm/sharing/pairing")["pairing"]["state"] == "done"
+        assert pair(code, 502) == "rejected"
+        secrets_seen = (root / "sharing.json").read_text() + json.dumps(call(base, "/lmm/sharing/recent"))
+        assert code not in secrets_seen and '"Pairing"' in secrets_seen
         online = {model: ("online", [model]) for model in (A, B)}
         wait_for(online)
         assert call(other, CHAT, chat(A))["choices"]

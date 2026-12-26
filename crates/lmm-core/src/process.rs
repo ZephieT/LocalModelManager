@@ -364,6 +364,7 @@ mod tests {
             fatal_logs: fatal.iter().map(|s| s.to_string()).collect(),
             mapped_files: vec![],
             stop_path: None,
+            embedding: false,
         }
     }
 
@@ -522,6 +523,7 @@ mod tests {
                 fatal_logs: vec![],
                 mapped_files: vec![],
                 stop_path: stop_path.map(String::from),
+                embedding: false,
             }
         }
 

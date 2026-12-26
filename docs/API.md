@@ -5,9 +5,19 @@
 
 ## 家庭共享入口
 
-在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接，须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
+在本机启用后，各私有 IPv4 地址使用相同端口提供下表中的推理和模型查询接口。只接受来自私有 IPv4 地址的连接。打开 `tailscale` 后也监听本机的 Tailscale 地址，只接受 Tailscale 地址的连接；打开 `ipv6` 后也监听 `fd` 开头的私有 IPv6 地址，只接受同一 /64 网段的连接。两项默认关闭，不在允许范围内的来源返回 403。请求须通过 Bearer 或 `x-api-key` 提交独立共享密钥。浏览器跨源访问还需在 `cors_origins` 中允许相应来源。共享入口不提供网页、静态资源或管理接口。
 
-共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时先等一会儿，仍不空闲就返回 409、`error.type = "model_busy"` 和 `Retry-After`；要换掉的模型被钉住时返回 409 和 `model_pinned`，见[驻留时间](#驻留时间)。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
+共享设备仅能使用已授权的网关模型 ID，不解析上游别名。支持常用推理字段，不接受引擎选择、程序路径、启动参数或服务端工具执行选项。缺少或错误密钥返回 401，不支持的参数返回 400（Ollama `options` 里只在 Ollama 自己加载模型时才有意义的字段，如 `num_ctx`、`num_gpu`、`num_thread`、`num_batch`、`use_mmap`，会被忽略，不再整单拒绝），不可见的模型和未提供的接口返回 404。切换会打断在途请求时先等一会儿，仍不空闲就返回 409、`error.type = "model_busy"` 和 `Retry-After`；要换掉的模型被钉住时返回 409 和 `model_pinned`，见[驻留时间](#驻留时间)。引擎启动或连接失败返回 503。自动加载时内存预算放不下也返回 503，同时带 `error.code = "not_enough_memory"`，说明只用固定文字。桌面程序正要重启安装更新时，新的推理请求返回 503 和 `error.code = "updating"`，带 `Retry-After: 30`，本机接口也一样（Ollama 接口只返回文字）。这期间也不接受加载模型、测速、自动调参和引擎测试，已经在回答的请求不受影响。引擎的其他错误只返回通用说明，提示超出上下文长度时例外：返回 400，`error.type` 为 `exceed_context_size_error`，`error.code` 为 `context_length_exceeded`，引擎提供时附上 `n_prompt_tokens` 和 `n_ctx`，便于客户端压缩对话后重试。
+
+### 配对
+
+`POST /pair` 是共享入口里唯一不需要密钥的接口，把配对码换成一台设备的密钥。请求体 `{"code":"12345678"}`，最大 1 KiB，不接受带 `Origin` 的请求（包括 `cors_origins` 里的来源）。
+
+- 成功返回 200 和 `{"key":"…","lmm_api":2}`，禁止缓存。这个密钥和「添加设备」生成的一样，只能使用共享端为它选的模型
+- 没有等待中的配对码、配对码不对、已过期或已用过，都返回 403 和 `error.code = "pairing_rejected"`，不区分原因
+- 配对码对但没能添加设备（例如名称刚被占用）返回 409 和 `pairing_unavailable`，配对码同样作废
+
+配对码是 8 位数字，5 分钟内有效，只能用一次，输错 5 次作废，只保存在共享端的内存里。同一时间只有一个。关闭共享或修改共享的模型会取消它。1.1 及以前的共享端没有这个接口，返回 404。
 
 ## 接口版本
 
@@ -59,6 +69,8 @@
 | 钉住、取消钉住 | 不提供 |
 
 使用同一个通用密钥的设备按 IP 地址区分，单独授权的设备按设备区分。
+
+需要不到 1.5 GiB 的嵌入模型单独占一个位置，和聊天模型同时驻留，不计入 `max_loaded_models`，规则见[嵌入模型的位置](#嵌入模型的位置)。
 
 换模型时，如果当前模型还在回答，请求最多等 `residency.switch_wait_secs` 秒（默认 10，0 表示不等）。等到就继续加载，超时返回 409 `model_busy` 和 `Retry-After: 5`。不排队，也不保证先来先得。界面上的手动加载不等，直接提示。
 
@@ -194,18 +206,21 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`。`firewall` 是 Windows 防火墙的状态：`allowed`、`not_allowed`（没有放行本程序，或当前网络是公用网络）、`unknown`（查不到），收到过其他设备的请求时为 `allowed`，其他系统为 null。`capabilities` 按可选 ID 返回 `name`、`context`、`vision` 和 `efforts` |
+| GET | `/lmm/sharing` | 返回 `enabled`、地址列表 `addresses`（局域网、Tailscale、IPv6 的顺序）、同样顺序的 `listening`（每项有 `url` 和 `network`：`lan`、`tailscale`、`ipv6`）、两个开关 `tailscale` 和 `ipv6`、可选 ID `available`、有效共享 ID `models`、失效数量 `unavailable_count`、密钥状态 `key_ready` 和 `errors`（`no_tailscale`、`no_ipv6` 表示开关打开了但没找到对应的地址，不影响其他地址）。`firewall` 是 Windows 防火墙的状态：`allowed`、`not_allowed`（没有放行本程序，或当前网络是公用网络）、`unknown`（查不到），收到过局域网里其他设备的请求时为 `allowed`，其他系统为 null。`capabilities` 按可选 ID 返回 `name`、`context`、`vision` 和 `efforts` |
 | GET | `/lmm/sharing/recent` | 本机内存中最新 50 次共享访问，倒序返回 `started_ms`、`address`、`api`、`inference`、已核对的 `model` 和 `effort`、HTTP `status`、`result`（pending/running/done/stopped/failed）。关闭共享时清空 |
 | POST | `/lmm/sharing/devices` | `{"name":"书房","models":["model-a"]}`，开启共享后创建。名称唯一、最多 48 字符，最多 64 台。返回 `id` 和仅此一次可见的 `key`。`GET /lmm/sharing` 的 `devices` 只含 `id`、`name`、`models`；最近访问的 `device` 为请求时的设备名称 |
 | PUT | `/lmm/sharing/devices/{id}` | 同创建时的请求体，替换名称和允许的模型，保留原凭据。至少选择一个有效的共享模型。名称或范围冲突返回 409 |
 | DELETE | `/lmm/sharing/devices/{id}` | 撤销设备密钥。后续请求返回 401，已认证但未授权的模型返回 404 |
+| POST | `/lmm/sharing/pairing` | 请求体同创建设备，返回 `id`、只显示这一次的 `code`、`expires_in_secs`、`tries_left`。新的配对码会取代旧的。名称或范围冲突返回 409 |
+| GET | `/lmm/sharing/pairing` | `{"pairing":null}`，或当前配对的 `id`、`name`、`state`（`waiting`、`done`、`expired`、`blocked` 输错太多次、`failed` 没能添加设备）、`expires_in_secs`、`tries_left`。不返回配对码 |
+| DELETE | `/lmm/sharing/pairing` | `{"id":"…"}` 取消这一次配对，`{}` 取消当前的 |
 | POST | `/lmm/models/{id}/test` | `{"prompt":"你好","effort":"off"}`。使用模型详情的 `efforts`，可省略档位。显式按需加载，最多输入 1024 字符、生成 128 token。返回 Chat Completions 流，`x-lmm-load-ms` 为等待就绪时间，`x-lmm-test-id` 对应监控记录的 `test_id` |
-| PUT | `/lmm/sharing` | `{"enabled":true,"models":["model-a"]}` 覆盖共享选择。首次开启需要选择模型。`{"enabled":false}` 关闭共享并保留选择和密钥 |
+| PUT | `/lmm/sharing` | `{"enabled":true,"models":["model-a"]}` 覆盖共享选择。首次开启需要选择模型。`{"enabled":false}` 关闭共享并保留选择和密钥。可以同时带 `tailscale` 和 `ipv6`（布尔值），省略时不变 |
 | POST | `/lmm/sharing/key/reveal` | `{}` 在开启时返回 `{"key":"…"}`，响应禁止缓存 |
 | POST | `/lmm/sharing/key/rotate` | `{}` 生成并返回新密钥，响应禁止缓存，旧密钥立即失效 |
 | POST | `/lmm/config/recover` | `{"name":"settings.json","action":"restore"}` 恢复已验证的备份，`reset` 重置。仅接受问题列表中的文件，成功返回状态 |
 | POST | `/lmm/config/open` | `{}` 打开管理器配置目录，不接受路径参数 |
-| POST | `/lmm/updates/check` | `{}` 查询公开仓库的 GitHub Releases。只返回比当前版本新的最高版本：`{"update":{"version":"…","url":"…"}}`；没有更新时为 `{"update":null}`。正式版只检查正式更新，测试版也检查预发布版本。查询失败或超时返回 502 和 `error.code = "update_check_failed"` |
+| POST | `/lmm/updates/check` | `{}` 查询公开仓库的 GitHub Releases。只返回比当前版本新的最高版本：`{"update":{"version":"…","url":"…","in_app":true}}`，`in_app` 表示附有应用内更新包（桌面程序自己下载安装，管理接口不提供安装）；没有更新时为 `{"update":null}`。正式版只检查正式更新，测试版也检查预发布版本。查询失败或超时返回 502 和 `error.code = "update_check_failed"` |
 | GET | `/lmm/memory` | 整机当前已用物理内存 `used_bytes` 和物理内存总量 `total_bytes`，单位为字节。读数不可用时 `used_bytes` 为 `null`。模型占用和预算见 `/lmm/status` |
 | GET | `/lmm/status` | 硬件、网关地址、内存使用（`memory.measured_bytes` 是引擎进程实测占用，`measured_mapped_bytes` 是其中映射进内存的模型文件，`in_use_bytes` 是估算，`other_programs` 是别的程序里的模型，每项有 `name` 和大约占用 `memory_bytes`，`other_programs_counted` 表示加载时是否从预算里扣除）、`max_loaded_models`、`auto_load`、`warnings`（`system_memory_low`；`stray_engine`：没人管的引擎进程，带 `pid`、`model_id`（引擎名）、`bytes`（占的内存）、`detail`（模型文件名）；`stale_engines_stopped`：启动时停掉了上次运行留下的引擎，`detail` 是模型名，显示 10 分钟；`model_paged_out`：模型文件驻留量大幅下降，或生成停顿且引擎持续大量读盘，`bytes` 是还在内存里的，`limit_bytes` 是最多时）、引擎检测结果、已在运行的外部服务 |
 | GET | `/lmm/events` | 事件流（SSE），见[事件流](#事件流)。`/lmm/events/recent` 返回最近保留的事件 |
@@ -222,14 +237,14 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/rescan` | 重新检测引擎、模型和外部服务 |
 | GET | `/lmm/model-dirs` | 返回最近一次扫描的 `folders`，每项含 `path`、`source`、`state` 和去重后的主模型数 `models`、草稿数 `drafts` |
 | POST | `/lmm/model-dirs` | `{"action":"add","path":"~/Models"}` 添加目录并返回最新扫描结果。对来源为 `app` 的目录可用 `remove`，对 `folder` 可用 `pause` 或 `resume`，路径取自查询结果 |
-| GET | `/lmm/models` | 全部模型及其运行状态。`pinned` 表示是否钉住。本程序启动的模型带 `residency`：`loaded_by`（`user`、`client` 或 `remote`）、`idle_limit`（`secs` 和来源 `source`：`model`、`default`、`request`；不会自动卸载时为 null）、`unload_at`（没人再用时的卸载时间，Unix 秒；加载中、回答中或没有时限时为 null）。来自另一台管理器的模型带有 `remote_capabilities`，包含 `context`、`efforts`、`vision`。未提供能力的外部模型该字段为 `null` |
+| GET | `/lmm/models` | 全部模型及其运行状态。`pinned` 表示是否钉住，`embedding` 表示文件里写明是嵌入模型，`instance.beside` 表示它占着[嵌入模型的位置](#嵌入模型的位置)。本程序启动的模型带 `residency`：`loaded_by`（`user`、`client` 或 `remote`）、`idle_limit`（`secs` 和来源 `source`：`model`、`default`、`request`；不会自动卸载时为 null）、`unload_at`（没人再用时的卸载时间，Unix 秒；加载中、回答中或没有时限时为 null）。来自另一台管理器的模型带有 `remote_capabilities`，包含 `context`、`efforts`、`vision`。未提供能力的外部模型该字段为 `null` |
 | GET | `/lmm/models/{id}` | 单个模型，包括保存的参数、可用引擎的参数表、`effective`（下次加载实际会传的参数，`sources` 标出每项是 `saved`、`script`（来自记住的启动脚本）还是 `auto`；`script_path` 是记住的脚本；`context_source` 是上下文长度的来源：`set` 你设的、`script` 启动脚本、`fit` 按内存自动、`auto` 固定默认、`engine` 没传由引擎决定）和 `running`（正在运行的进程用的参数，没运行时是 null） |
 | POST | `/lmm/models/{id}/load` | `{"params": {...}, "make_room": false, "force": false, "replace_pinned": false}`；params 可省略，省略时用保存的参数。要换掉钉住的模型时返回 409 `model_pinned`，用户确认后带 `replace_pinned: true` 重试。对已加载的模型调用等于由用户接手，客户端的时限不再生效。返回实例信息，`unloaded` 列出为它卸载的模型，`warnings` 列出 `over_budget`、`memory_capped`、`memory_pressure_risk` 等提示 |
 | POST | `/lmm/models/{id}/unload` | `{}` 仅卸载空闲模型，忙时返回 409。用户确认后传 `{"force":true}` 中断请求并卸载 |
 | PUT | `/lmm/models/{id}/pin` | `{"pinned": true}` 钉住，`false` 取消。保存到 settings.json，重启和重新加载后仍有效。返回 `{"id": "…", "pinned": true}`。模型不需要已加载；外部服务的模型返回 409 |
 | GET | `/lmm/models/{id}/logs` | 引擎进程最后 500 行输出 |
 | GET/PUT | `/lmm/models/{id}/profile` | 保存的加载参数、默认采样参数、闲置卸载时间。llama.cpp 的 `load.ctx_checkpoints` 控制每槽检查点个数，`load.cache_ram` 指定额外提示缓存上限（MiB，0 关闭），`load.mmproj` 可传投影文件路径或 `auto` |
-| POST | `/lmm/models/{id}/preview` | 返回启动命令、内存估计和预算，不启动。`est_memory_bytes` 为占用估算，`required_bytes` 为启动所需预算，`budget_bytes` 为本次预算，`pressure_limited` 表示系统内存压力是否降低了上限。`other_programs` 列出别的程序里的模型（`name`、`memory_bytes`），`other_programs_bytes` 是已经从 `budget_bytes` 里扣掉的部分。`kv_bytes` 为 KV 缓存估算（未知时为 null），`prompt_cache` 为已计入估算的提示缓存：`bytes`、`limit_mib`（-1 为不限）、`source`（`set` 用户、脚本或模型默认值给的，`engine` 引擎默认值，`auto` 默认值放不下、由管理器调小）和 `engine_default_mib`，引擎没有这种缓存时为 null。`projector_bytes` 为选中的视觉投影文件大小。`memory_warning` 在 Apple 芯片上预估占用超过系统当前可用值（加上为了不超过 `max_loaded_models` 会先停掉的模型腾出的内存）且引擎未设内存上限时返回 `memory_pressure_risk`，其余情况为 null。加载时这个检查在停掉旧模型之后进行 |
+| POST | `/lmm/models/{id}/preview` | 返回启动命令、内存估计和预算，不启动。`est_memory_bytes` 为占用估算，`required_bytes` 为启动所需预算，`budget_bytes` 为本次预算，`pressure_limited` 表示系统内存压力是否降低了上限。`other_programs` 列出别的程序里的模型（`name`、`memory_bytes`），`other_programs_bytes` 是已经从 `budget_bytes` 里扣掉的部分。`kv_bytes` 为 KV 缓存估算（未知时为 null），`prompt_cache` 为已计入估算的提示缓存：`bytes`、`limit_mib`（-1 为不限）、`source`（`set` 用户、脚本或模型默认值给的，`engine` 引擎默认值，`auto` 默认值放不下、由管理器调小）和 `engine_default_mib`，引擎没有这种缓存时为 null。`unloads` 列出加载时会先卸载的模型，`embedding` 表示会按嵌入方式启动，`embedding_slot` 见[嵌入模型的位置](#嵌入模型的位置)。`projector_bytes` 为选中的视觉投影文件大小。`memory_warning` 在 Apple 芯片上预估占用超过系统当前可用值（加上为了不超过 `max_loaded_models` 会先停掉的模型腾出的内存）且引擎未设内存上限时返回 `memory_pressure_risk`，其余情况为 null。加载时这个检查在停掉旧模型之后进行 |
 | POST | `/lmm/models/{id}/import` | `{"command": "启动命令或整个启动脚本"}`、`{"path": "~/bin/start-model"}`（读这台电脑上的脚本，能解析 `$0` 和引入的配置文件）或 `{"scan": true}`（在正在运行的进程里找用这个模型的）；返回读出的 `engine`、`values`、`draft_model`、`extra_args`，`read`（读出的项数，和界面提示里的数一致）、`matched`（认出的参数个数，也算上值读不出的，用来判断是哪个引擎），以及 `unresolved`（用了读不出的变量的参数）。参数本身不保存；按 `path` 读成功时会记住这个脚本（`remembered: true`），以后加载时没保存的参数从它读 |
 | DELETE | `/lmm/models/{id}/script` | `{}`；不再从记住的启动脚本读参数 |
 | GET | `/lmm/models/{id}/monitor?logs_since=N&recent=N` | 实时监控：`active`、`live`（进行中的请求：`phase` 是 `prompt` 读提示或 `generating` 生成中，`elapsed_ms`、`tokens`、`ttft_ms`、`gen_tps`（首字以来的平均）、`current_tps`（最近 5 秒，停住时为 0）、`prompt_estimate`，最早一个请求还带 llama.cpp 日志里的 `prompt_done`/`prompt_total`）、`paged_out`（`in_memory_bytes`、`peak_bytes`，模型文件被挤出内存时才有）、`slots`、`queued`、`totals`、`last`、`recent`（这个模型最近的请求，含以前加载时的，字段同 `/lmm/requests`；`totals` 和 `last` 只算这次加载）、`process`（最近一次采样）、`resources`（每 2 秒一个点，保留最近 150 个点，字段见下文）、`context`（`size`、`source`、`set`、`engine_reported`、`model_max`、`last_tokens`）、`logs`（`lines`，`next` 传回 `logs_since` 只拿新行） |
@@ -251,8 +266,9 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | GET | `/lmm/engines/{id}/manifest` | 一个引擎的描述文件原文、`user_file`、`overrides_builtin`、`program_path`、`in_use` |
 | DELETE | `/lmm/engines/{id}` | `{}`；只删自己加的（或对内置引擎的修改），正在运行模型时返回 409 |
 | GET | `/lmm/remotes` | 外部服务的 `name`、`base_url`、`has_key`、`source`（`app` 或 `config`）、`models`、`service_status` 和 `lmm_catalog`。识别到另一台管理器时 `lmm_catalog` 为 true。系统约每 10 秒刷新其目录。`found` 为自动探测到的服务 |
-| POST | `/lmm/remotes/test` | `{"base_url": "...", "api_key": "..."}` 测试连接，返回规范化的地址、模型列表和布尔值 `lmm_catalog`。本机回环网关地址会被拒绝 |
+| POST | `/lmm/remotes/test` | `{"base_url": "...", "api_key": "..."}` 测试连接，返回规范化的地址、模型列表和布尔值 `lmm_catalog`。本机的网关地址和共享地址会被拒绝 |
 | POST | `/lmm/remotes` | `{"name": "...", "base_url": "...", "api_key": "..."}` 通过检测后按名称添加或替换 `settings.json` 中的连接，返回 `ok`、`name`、`base_url`、`models`、`lmm_catalog`。更换凭据时需提交新密钥 |
+| POST | `/lmm/remotes/pair` | `{"name":"书房","address":"192.168.1.5","code":"1234 5678"}` 用另一台管理器的配对码建立连接，按名称添加或替换。`address` 可以是 IP、主机名或完整地址，省略端口时用 11500。返回 `ok`、`name`、`base_url`、`models`，不返回密钥。失败时 `error.code` 为 `invalid_name`、`invalid_address`、`invalid_code`、`own_address`、`not_writable`（以上都没有用掉配对码）、`unreachable`、`no_answer`、`refused`、`unsupported`、`rejected`、`unavailable` 或 `save_failed` |
 | DELETE | `/lmm/remotes/{name}` | `{}`；只能删界面里加的 |
 
 接收端只对已识别的管理器定时刷新。共享端不可达、凭据失效或响应无效时，该连接暂时没有可用模型。`GET /lmm/remotes` 的 `servers[].service_status` 分别为 `unreachable`、`auth_required` 或 `invalid_response`。有效的空目录仍为 `online`。恢复后接收端重新同步，已删除的连接停止刷新。
@@ -272,6 +288,29 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 - 别的程序（Ollama、LM Studio、手动启动的 llama-server 等）里的模型会从预算里扣除，只算占 1 GiB 以上的进程，`config.toml` 里 `count_other_programs = false` 可以关掉。管理器只读取占用，不会让它们卸载。程序名和占用只出现在本机的 `/lmm` 接口和本机客户端的错误说明里，家庭设备只收到 `not_enough_memory` 和固定文字
 - 没人管的引擎（`stray_engine`）占的内存也算在已用里：它们映射的模型文件在系统看来是“可用”的缓存，不算进去就会以为放得下
 
+#### 嵌入模型的位置
+
+`max_loaded_models` 大于 0 时，一个总共需要不到 1.5 GiB 的嵌入模型可以和聊天模型同时驻留，不计入这个数。用另一个小嵌入模型时替换前一个。`config.toml` 的 `[residency]` 里 `embedding_slot = false` 关掉它。
+
+- 聊天模型优先：它拿到的上下文和内存上限不会因为嵌入模型变小。做不到时，加载聊天模型会先卸载嵌入模型，`model_unloaded` 的原因是 `make_room`。嵌入模型正在回答时按换模型处理，先等再返回 `model_busy`
+- 电脑上有小嵌入模型时，聊天模型没设上限的提示缓存会给它留出位置
+- 钉住的嵌入模型没加载时也留着位置，聊天模型自动选的上下文可以因此变短。自动调参也按留出位置后的内存试，这样调出来的参数能和它放在一起；起始参数本来就放不下时不留。它已加载而两个仍放不下时返回 `model_pinned`
+- 嵌入模型放不进剩下的内存时，和以前一样替换聊天模型
+
+预览里的 `embedding_slot` 没有相关内容时为 null，否则有 `state`、嵌入模型的 `model_id`、`bytes` 和 `pinned`：
+
+| `state` | 预览的是 | 含义 |
+| --- | --- | --- |
+| `beside` | 嵌入模型 | 和已加载的聊天模型同时驻留 |
+| `no_room` | 嵌入模型 | 够小，但剩下的内存放不下，会替换 `unloads` 里的模型 |
+| `too_large` | 嵌入模型 | 需要 1.5 GiB 以上，按普通模型处理 |
+| `stays` | 聊天模型 | 已加载的嵌入模型留下 |
+| `leaves` | 聊天模型 | 先卸载嵌入模型 |
+| `reserved` | 聊天模型 | 给钉住、没加载的嵌入模型留了位置 |
+| `no_room` | 聊天模型 | 这台电脑上的嵌入模型放不进来，用到时会互相替换 |
+
+`leaves` 和 `no_room` 带 `reason`：`memory` 是放不下，`performance` 是放得下但聊天模型的上下文或内存上限会变小。`context_alone` 只在钉住的嵌入模型让自动选的上下文变短时出现，是单独加载时的上下文。
+
 加载参数（`params` 和 profile 里的 `load`）：
 
 ```json
@@ -289,7 +328,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 ### 测速和自动调参
 
-同一时间只运行一个测速或调参任务，再开一个返回 409 `tune_busy`，`error.details` 给出正在运行的 `job`、`kind`、`model_id`。请求体可以省略，所有字段都有默认值；格式不对返回 400 `invalid_request`。任务不存在时，查询和取消返回 404 `unknown_job`。
+同一时间只运行一个测速或调参任务，再开一个返回 409 `tune_busy`，`error.details` 给出正在运行的 `job`、`kind`、`model_id`。请求体可以省略，所有字段都有默认值；格式不对返回 400 `invalid_request`。任务不存在时，查询和取消返回 404 `unknown_job`。嵌入模型不生成文字，测速和调参返回 409 `embedding_model`。
 
 | 字段 | 说明 |
 | --- | --- |

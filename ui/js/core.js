@@ -120,7 +120,9 @@ async function api(path, opts = {}) {
   let data;
   try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
   if (!r.ok) {
-    const e = new Error(data?.error?.type === "model_busy" ? "模型正在处理请求，请等回复结束后再切换。" : data?.error?.message || text || r.statusText);
+    const e = new Error(data?.error?.type === "model_busy" ? "模型正在处理请求，请等回复结束后再切换。"
+      : data?.error?.code === "updating" ? "应用正要重启安装更新，请稍后再试。"
+      : data?.error?.message || text || r.statusText);
     e.type = data?.error?.type;
     e.code = data?.error?.code;
     e.details = data?.error?.details;

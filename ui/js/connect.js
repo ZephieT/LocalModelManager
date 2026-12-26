@@ -32,7 +32,7 @@ function accessError(status) {
     404: "请核对模型 ID 和共享范围。",
     403: "模型正被别人使用、已钉住，或者在别的程序里运行，不能由这个请求卸载。",
     409: "当前模型正在回答别的请求，或者已钉住，暂时不能换模型。",
-    503: "请检查内存和引擎日志。",
+    503: "暂时不能回答：可能内存不够、引擎出错，或者正要重启安装更新。",
   })[status] || "请求失败，请查看引擎日志。";
 }
 
@@ -48,9 +48,10 @@ async function refreshVisits() {
     }
     list.innerHTML = rows.map(r => {
       const result = { pending: "正在处理", running: "生成中", stopped: "已停止", done: r.inference ? "调用完成" : "查询成功" };
-      const text = result[r.result] || `${r.status || ""} ${accessError(r.status)}`;
+      const pairing = r.api === "Pairing" && { done: "配对成功", failed: r.status === 403 ? "配对码不对、已过期或已经用过" : "配对没有成功" }[r.result];
+      const text = pairing || result[r.result] || `${r.status || ""} ${accessError(r.status)}`;
       return `<div class="row"><span>${clock(r.started_ms)}</span>
-        <span>${r.device ? `${esc(r.device)} · ` : ""}${esc(r.address)} · ${esc(r.api)}</span>
+        <span>${r.device ? `${esc(r.device)} · ` : ""}${esc(r.address)} · ${r.api === "Pairing" ? "配对" : esc(r.api)}</span>
         ${r.model ? `<button class="btn small" data-model="${esc(r.model)}" data-tab="${r.result === "failed" ? "logs" : "monitor"}">${esc(r.model)} ${esc(r.effort || "")}</button>` : ""}
         <span class="${r.result === "failed" ? "warn-line" : "muted"}">${esc(text)}</span></div>`;
     }).join("");
@@ -62,6 +63,95 @@ async function refreshVisits() {
   finally { list.busy = false; }
 }
 
+const NETWORK_NAMES = { lan: "局域网", tailscale: "Tailscale", ipv6: "IPv6 局域网" };
+// Shared addresses with the name of their network: [{ url, network }].
+function sharedAddresses(state) {
+  const network = url => NETWORK_NAMES[state?.listening?.find(l => l.url === url)?.network] || "";
+  return (state?.addresses || []).map(url => ({ url, network: network(url) }));
+}
+
+// Shows a pairing code until the other computer uses it. The code appears only in this dialog,
+// and closing the dialog while the code still works cancels it. Rejects if no code was made.
+async function pairDevice(dialog, body) {
+  const cancel = () => api("/lmm/sharing/pairing", { method: "DELETE", body: { id } }).catch(() => {});
+  const { id, code, expires_in_secs: secs, tries_left: tries } = await api("/lmm/sharing/pairing", { body });
+  if (!dialog.isConnected) return cancel();
+  let waiting = true;
+  let deadline = Date.now() + secs * 1000;
+  const urls = sharedAddresses($("#sharing")?.sharing);
+  dialog.innerHTML = `<h3>用配对码连接“${esc(body.name)}”</h3>
+    <code class="pair-code">${esc(String(code).replace(/(\d{4})(?=\d)/g, "$1 "))}</code>
+    <p class="small muted pair-left"><span data-left></span><span data-tries class="warn-line"></span></p>
+    <p>在另一台电脑的「推理引擎 → 添加引擎 → 外部服务」里选「用配对码连接」，填写这台电脑的地址和上面的配对码。${urls.length > 1 ? "地址选一个对方能连上的就行。" : ""}</p>
+    ${urls.map(a => `<div class="pair-address">${a.network ? `<span class="small muted">${a.network}</span>` : ""}<code>${esc(a.url)}</code></div>`).join("")
+      || '<p class="warn-line">现在没有可用的网络地址，请先连接网络。</p>'}
+    <p class="small muted">配对成功后这里会自动更新。关闭窗口会取消配对。</p>
+    <div class="row"><span class="spacer"></span><button type="button" class="btn ghost">取消</button></div>`;
+  dialog.querySelector(".ghost").onclick = () => dialog.close();
+
+  const showLeft = () => {
+    const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    dialog.querySelector("[data-left]").textContent = `剩余 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  };
+  const showTries = left => {
+    dialog.querySelector("[data-tries]").textContent = left < tries ? `，配对码输错过，还能试 ${left} 次` : "";
+  };
+  showLeft();
+  const countdown = setInterval(showLeft, 1000);
+  let poll = null;
+  const stop = () => {
+    waiting = false;
+    clearInterval(countdown);
+    clearTimeout(poll);
+  };
+  dialog.addEventListener("close", () => { if (waiting) { stop(); cancel(); } }, { once: true });
+
+  const finish = state => {
+    stop();
+    const [title, text] = {
+      done: ["已配对", `“${body.name}”可以使用分配给它的模型了。`],
+      expired: ["配对码已过期", "没有在有效时间内完成配对，请重新生成一个。"],
+      failed: ["没能添加设备", "配对码是对的，但设备没有存下来。请检查名称是否和已有设备重复、设备是否已满 64 台，以及配置目录权限。"],
+      blocked: ["配对码已作废", "输错的次数太多，这个配对码不能再用了，请重新生成一个。"],
+    }[state] || ["配对已取消", "这个配对码不能再用了。可能是共享模型有变动、共享已关闭，或者在别处生成了新的配对码。"];
+    dialog.innerHTML = `<h3>${title}</h3><p>${esc(text)}</p><p role="status" class="small warn-line"></p>
+      <div class="row"><span class="spacer"></span>
+      <button type="button" class="btn ${state === "done" ? "primary" : "ghost"}">关闭</button>
+      ${state === "done" ? "" : '<button type="button" class="btn primary" data-again>重新生成</button>'}</div>`;
+    dialog.querySelector(".btn").onclick = () => dialog.close();
+    const again = dialog.querySelector("[data-again]");
+    if (again) again.onclick = async () => {
+      again.disabled = true;
+      try { await pairDevice(dialog, body); }
+      catch {
+        dialog.querySelector("[role=status]").textContent = "无法生成配对码。请关闭窗口，检查共享是否开启、设备名称和共享模型，再重新添加设备。";
+        again.disabled = false;
+      }
+    };
+  };
+  const check = async () => {
+    let state = "waiting";
+    try {
+      const { pairing } = await api("/lmm/sharing/pairing");
+      if (!waiting) return;
+      state = pairing?.id === id ? pairing.state : null;
+      if (state === "waiting") {
+        // Whole seconds: correct the countdown only when it is really off, so it never jumps back.
+        const end = Date.now() + pairing.expires_in_secs * 1000;
+        if (Math.abs(end - deadline) > 2000) deadline = end;
+        showTries(pairing.tries_left);
+      }
+    } catch {
+      if (!waiting) return;
+      // The manager can't be reached: go by this page's own clock.
+      if (Date.now() > deadline) state = "expired";
+    }
+    if (state !== "waiting") return finish(state);
+    poll = setTimeout(check, 1500);
+  };
+  poll = setTimeout(check, 1500);
+}
+
 function editDevice(models, device) {
   const dialog = document.createElement("dialog");
   dialog.className = "device-dialog";
@@ -70,28 +160,38 @@ function editDevice(models, device) {
     <label>设备名称 <input class="glass-input" name="label" maxlength="48" required value="${esc(device?.name || "")}"></label>
     <h4>允许使用的模型</h4>
     ${models.map(id => `<label class="switch-row"><input type="checkbox" name="model" value="${esc(id)}" ${device?.models.includes(id) ? "checked" : ""}>${esc(id)}</label>`).join("")}
+    ${device ? "" : '<p class="small muted">对方也运行 Local Model Manager 时用配对码，不用复制长密钥。其他客户端请用设备密钥。</p>'}
     <p role="status" class="small warn-line"></p>
     <div class="row"><span class="spacer"></span><button type="button" class="btn ghost">取消</button>
-      <button type="submit" class="btn primary">${device ? "保存" : "生成设备密钥"}</button></div>
+      ${device ? "" : '<button type="button" class="btn" data-key>生成设备密钥</button>'}
+      <button type="submit" class="btn primary">${device ? "保存" : "生成配对码"}</button></div>
     </form>`;
   document.body.append(dialog);
   dialog.onclose = () => { dialog.remove(); refreshSharing(); };
   const form = dialog.querySelector("form");
   const submit = form.querySelector("[type=submit]");
   const cancel = form.querySelector("[type=button]");
+  const byKey = form.querySelector("[data-key]");
   const notice = form.querySelector("[role=status]");
+  const setBusy = busy => [submit, cancel, byKey].forEach(b => { if (b) b.disabled = busy; });
   cancel.onclick = () => dialog.close();
   dialog.oncancel = e => { if (submit.disabled && submit.isConnected) e.preventDefault(); };
-  form.onsubmit = async e => {
+  // Enter and the primary button save an edited device, or make a pairing code for a new one.
+  form.onsubmit = e => {
     e.preventDefault();
+    create(!device);
+  };
+  if (byKey) byKey.onclick = () => { if (form.reportValidity()) create(false); };
+  const create = async pair => {
     const data = new FormData(form);
     const body = { name: data.get("label").trim(), models: data.getAll("model") };
     if (!body.name || !body.models.length) {
       notice.textContent = "请输入设备名称并勾选模型。";
       return;
     }
-    submit.disabled = cancel.disabled = true;
+    setBusy(true);
     try {
+      if (pair) return await pairDevice(dialog, body);
       const result = await api("/lmm/sharing/devices" + (device ? `/${encodeURIComponent(device.id)}` : ""), {
         method: device ? "PUT" : "POST", body,
       });
@@ -107,7 +207,7 @@ function editDevice(models, device) {
       };
     } catch {
       notice.textContent = "无法保存，请检查名称是否重复、共享范围和配置文件。";
-      submit.disabled = cancel.disabled = false;
+      setBusy(false);
     }
   };
   dialog.showModal();
@@ -117,8 +217,11 @@ async function refreshSharing() {
   const panel = $("#sharing");
   if (!panel || panel.busy || panel.saving || document.hidden || $("#view-connect").classList.contains("hidden")) return;
   panel.busy = true;
+  const before = panel.snapshot;
   try {
     const state = await api("/lmm/sharing");
+    // A save finished meanwhile: this answer may be older than what is shown.
+    if (panel.snapshot !== before) return;
     const stopped = !state.enabled && state.errors.length > 0;
     if (panel.isConnected && !panel.saving && (!panel.editing || stopped) && panel.snapshot !== JSON.stringify(state)) {
       renderSharing(panel, state);
@@ -160,9 +263,14 @@ function renderSharing(panel, state, choosing = false) {
     key: "密钥不可用。请检查配置目录权限，或重新生成密钥后再开启共享。",
     configuration: "共享已暂停，请到「本机状态」检查配置文件。",
     no_network: "没有可用的家庭网络地址，连接后会自动重试。",
+    no_tailscale: "没有找到已连接的 Tailscale。连上 Tailscale 后会自动开放，其他地址不受影响。",
+    no_ipv6: "没有找到 fd 开头的私有 IPv6 地址。有了地址后会自动开放，其他地址不受影响。",
   };
   const rows = [["OpenAI", "/v1"], ["按档位选模型", "/variants/v1"], ["OpenCode", "/opencode"], ["Anthropic", ""], ["Ollama", ""]];
   const showOptions = enabled || choosing;
+  const networkSwitch = (name, label, note) => `<label class="switch-row">
+      <input type="checkbox" data-network="${name}" ${state[name] ? "checked" : ""}>${label}</label>
+      <p class="small muted">${note}</p>`;
   const modelOption = id => {
     const info = state.capabilities?.[id];
     const context = info?.context ? `${fmtNum(info.context)} tokens` : "上下文待引擎确认";
@@ -183,7 +291,11 @@ function renderSharing(panel, state, choosing = false) {
     ${!showOptions ? "" : `
       <p class="small muted">仅在可信家庭网络使用。HTTP 不加密，请勿将端口开放到互联网。</p>
       ${firewallNote(state)}
-      ${addresses.length > 1 ? `<label>查看地址 <select id="lan-address" class="glass-input">${addresses.map(a => `<option ${a === address ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></label>` : ""}
+      ${enabled ? networkSwitch("tailscale", "允许通过 Tailscale 访问",
+        "出门在外也能用。只有能在 Tailscale 里连到这台电脑的设备可以用，仍然需要密钥，传输由 Tailscale 加密。请不要用 <code>tailscale serve</code> 或 Funnel 转发本机端口，那样会把管理页面也暴露出去。")
+        + networkSwitch("ipv6", "允许通过 IPv6 局域网访问", "只接受同一网段的设备，只开放 fd 开头的私有 IPv6 地址，公网 IPv6 地址不会开放。这类地址可能会变，能用局域网或 Tailscale 地址时优先用它们。") : ""}
+      ${addresses.length > 1 ? `<label>查看地址 <select id="lan-address" class="glass-input">${sharedAddresses(state).map(a =>
+        `<option value="${esc(a.url)}" ${a.url === address ? "selected" : ""}>${a.network ? a.network + " · " : ""}${esc(a.url)}</option>`).join("")}</select></label>` : ""}
       ${enabled ? `<dl class="kv">
         ${active ? rows.map(([name, suffix]) => `<dt>${name}</dt><dd class="row">
           <code data-suffix="${suffix}">${esc(address + suffix)}</code>
@@ -252,9 +364,17 @@ function renderSharing(panel, state, choosing = false) {
       panel.editing = choosing || changed;
       find("#share-save").disabled = !ids().length || !panel.editing;
       find("#share-cancel").hidden = !panel.editing;
+      // Switching a network redraws the card, which would drop unsaved ticks.
+      panel.querySelectorAll("[data-network]").forEach(el => {
+        el.disabled = panel.editing;
+        el.parentElement.title = panel.editing ? "请先保存或取消共享模型的修改" : "";
+      });
     };
     find(".lan-models").onchange = syncButtons;
     find("#share-save").onclick = () => save({ enabled: true, models: ids() });
+    panel.querySelectorAll("[data-network]").forEach(el => {
+      el.onchange = () => save({ enabled: true, [el.dataset.network]: el.checked });
+    });
     find("#share-cancel").onclick = () => renderSharing(panel, state);
     syncButtons();
   }

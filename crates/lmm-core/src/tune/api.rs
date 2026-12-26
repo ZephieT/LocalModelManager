@@ -53,11 +53,26 @@ fn started(job: Result<String, Box<Job>>) -> Response {
     }
 }
 
+/// Speed tests and tuning measure generated text, and an embedding model writes none.
+async fn refuse_embedding(mgr: &Manager, id: &str) -> Option<Response> {
+    let entry = mgr.entry(&mgr.resolve_id(id).await).await?;
+    entry.gguf.filter(|g| g.is_embedding())?;
+    Some(error(
+        StatusCode::CONFLICT,
+        "embedding_model",
+        format!("{id} is an embedding model; it generates no text to measure"),
+        Value::Null,
+    ))
+}
+
 async fn bench(State(mgr): State<Shared>, Path(id): Path<String>, bytes: Bytes) -> Response {
     let req: BenchRequest = match body(&bytes) {
         Ok(r) => r,
         Err(e) => return *e,
     };
+    if let Some(refused) = refuse_embedding(&mgr, &id).await {
+        return refused;
+    }
     let model = id.clone();
     started(mgr.start_measuring("bench", &id, move |m, job, cancel| super::bench_loaded(m, job, model, req, cancel)).await)
 }
@@ -67,6 +82,9 @@ async fn autotune(State(mgr): State<Shared>, Path(id): Path<String>, bytes: Byte
         Ok(r) => r,
         Err(e) => return *e,
     };
+    if let Some(refused) = refuse_embedding(&mgr, &id).await {
+        return refused;
+    }
     let model = id.clone();
     started(mgr.start_measuring("autotune", &id, move |m, job, cancel| super::autotune(m, job, model, req, cancel)).await)
 }

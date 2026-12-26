@@ -37,6 +37,18 @@ ubatch_size = 1120
 ctx_checkpoints = 1
 cache_ram = 0
 
+# A model whose file names a pooling type turns texts into vectors, which llama-server does
+# only with --embeddings. For most of them a text has to fit in one physical batch, so for longer
+# texts raise ubatch_size together with ctx_size.
+[embedding]
+args = ["--embeddings"]
+requires = "--embeddings"
+flags = ["--embedding", "--embeddings"]
+[embedding.values]
+ctx_size = 2048
+batch_size = 2048
+ubatch_size = 2048
+
 # Bundled builds, e.g. inside another app's data folder. Newest build number wins.
 [[runtimes]]
 glob = "~/Library/Application Support/*/runtime/llama/llama-*"

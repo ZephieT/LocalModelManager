@@ -198,6 +198,121 @@ test("an external OpenAI-compatible service is tested, saved, listed and deleted
   }
 });
 
+test("another Manager can be connected with a pairing code", async () => {
+  const page = await openPage(lmm.base, { hash: "#engines" });
+  const field = (name) => page.$(`#wizard-box [data-r="${name}"]`);
+  const mode = (label) => page.$$("#wizard-box [data-mode]").find((b) => b.textContent === label);
+  const steps = () => page.$$(".wz-steps li").map((li) => li.textContent.replace(/^[\d✓]/, ""));
+  try {
+    await page.waitFor(() => page.$("#remotes").textContent.includes("暂无连接"), { message: "connections" });
+    // The page gets made-up answers for the pairing request only.
+    const sent = [];
+    const answers = [];
+    const real = page.window.fetch;
+    page.window.fetch = async (url, init) => {
+      if (String(url) !== "/lmm/remotes/pair") return real(url, init);
+      sent.push(JSON.parse(init.body));
+      return answers.shift()();
+    };
+    const refuse = (code) => () => Response.json({ error: { message: `raw ${code}`, code } }, { status: 400 });
+
+    page.click("#add-engine");
+    await page.waitFor(() => page.$('#wizard-box [data-preset="remote"]'));
+    page.click('#wizard-box [data-preset="remote"]');
+    // Connecting with a key is still the default, with the same fields and steps.
+    assert.equal(mode("用密钥连接").getAttribute("aria-checked"), "true");
+    assert.ok(field("api_key") && !field("code"));
+    assert.ok(page.$("#wizard-box [data-example]"));
+    assert.deepEqual(steps(), ["选类型", "填写", "测试连接", "保存"]);
+    page.type('#wizard-box [data-r="name"]', "study");
+
+    page.click(mode("用配对码连接"));
+    assert.equal(mode("用配对码连接").getAttribute("aria-checked"), "true");
+    assert.ok(field("code") && !field("api_key"));
+    assert.ok(!page.$("#wizard-box [data-example]"), "no example services");
+    assert.deepEqual(steps(), ["选类型", "填写并配对", "完成"]);
+    assert.equal(field("name").value, "study", "the name carries over");
+    assert.equal(field("code").getAttribute("inputmode"), "numeric");
+    assert.equal(wzButton(page, "next").textContent, "配对并连接");
+
+    page.type('#wizard-box [data-r="base_url"]', " 192.168.1.5 ");
+    page.type('#wizard-box [data-r="code"]', "1234 567");
+    assert.ok(wzButton(page, "next").disabled, "needs eight digits");
+    page.type('#wizard-box [data-r="code"]', "1234-5678");
+    assert.ok(!wzButton(page, "next").disabled);
+
+    // Refused: the form stays, with the code emptied.
+    answers.push(refuse("rejected"));
+    page.click(wzButton(page, "next"));
+    await page.waitFor(() => page.$("#pair-error"), { message: "refused code" });
+    assert.deepEqual(sent, [{ name: "study", address: "192.168.1.5", code: "12345678" }]);
+    assert.match(page.text("#pair-error"), /配对码不对、已过期或已经用过/);
+    assert.doesNotMatch(page.text("#pair-error"), /raw/);
+    assert.equal(field("code").value, "");
+    assert.equal(field("name").value, "study");
+    assert.ok(wzButton(page, "next").disabled);
+
+    // Not reached: the code is kept for another try.
+    page.type('#wizard-box [data-r="code"]', "1234 5678");
+    answers.push(refuse("unreachable"));
+    page.click(wzButton(page, "next"));
+    await page.waitFor(() => /连不上对方/.test(page.text("#pair-error") || ""), { message: "unreachable" });
+    assert.equal(field("code").value, "1234 5678");
+    answers.push(refuse("unsupported"));
+    page.click(wzButton(page, "next"));
+    await page.waitFor(() => /版本较旧/.test(page.text("#pair-error") || ""), { message: "unsupported" });
+
+    // While the request runs, nothing can be sent twice.
+    let answer;
+    answers.push(() => new Promise((resolve) => { answer = resolve; }));
+    page.click(wzButton(page, "next"));
+    await page.waitFor(() => answer, { message: "request sent" });
+    assert.equal(wzButton(page, "next").textContent, "正在配对…");
+    assert.ok(wzButton(page, "next").disabled && wzButton(page, "back").disabled && field("code").disabled);
+    page.window.eval('wzAction("next")');
+    assert.equal(sent.length, 4);
+    answer(Response.json({ ok: true, name: "study", base_url: "http://192.168.1.5:11500/v1", models: ["model-a", "model-b"] }));
+    await page.waitFor(() => page.text("#wizard-box .wz-result.ok b") === "已接入 study", { message: "paired" });
+    assert.match(page.text("#wizard-box .wz-result"), /2 个模型/);
+    assert.equal(page.text(".wz-steps li.on"), "3完成");
+    assert.equal(page.text("#toast"), "已接入 study");
+    assert.equal(page.window.eval("wz.remote.code"), "", "the code is dropped");
+    page.click(wzButton(page, "close"));
+    assert.ok(page.$("#wizard").classList.contains("hidden"));
+    await page.window.eval("renderEngines()"); // closing redraws the list; let that settle
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
+test("reconnecting to a Manager offers both ways, and closing forgets the code", async () => {
+  const page = await openPage(lmm.base, { hash: "#engines" });
+  const field = (name) => page.$(`#wizard-box [data-r="${name}"]`);
+  try {
+    await page.waitFor(() => page.$("#remotes").textContent.includes("暂无连接"), { message: "connections" });
+    // What the 重新连接 button does.
+    page.window.eval('openWizard({ preset: "remote", name: "study", base_url: "http://192.168.1.5:11500/v1" })');
+    await page.waitFor(() => field("api_key"), { message: "key form" });
+    assert.equal(field("name").value, "study");
+    assert.equal(field("base_url").value, "http://192.168.1.5:11500/v1");
+    assert.ok(!wzButton(page, "next").disabled);
+    page.click('#wizard-box [data-mode="code"]');
+    assert.equal(field("name").value, "study");
+    assert.equal(field("base_url").value, "http://192.168.1.5:11500/v1");
+    page.type('#wizard-box [data-r="code"]', "12345678");
+    page.click('#wizard-box [data-mode="key"]');
+    assert.equal(wzButton(page, "next").textContent, "测试连接");
+    page.click('#wizard-box [data-mode="code"]');
+    page.click(wzButton(page, "close"));
+    assert.ok(!field("code"), "the hidden wizard keeps no code");
+    await page.window.eval("renderEngines()"); // closing redraws the list; let that settle
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
 test("a connected Manager with a newer API version gets a gentle hint", async () => {
   const peer = (version) => createServer((req, res) => {
     if (req.method === "GET" && req.url === "/v1/models") {

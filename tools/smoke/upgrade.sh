@@ -137,6 +137,11 @@ check "new: theme saved" '[ "$(curl -sf "$base/lmm/status" | jq -r .ui.theme)" =
 put /lmm/settings '{"residency":{"idle_unload_minutes":30}}' >/dev/null
 put "/lmm/models/$model/pin" '{"pinned":true}' >/dev/null
 stop
+# Settings only this version knows, and what an update that was cut short leaves.
+# The fake engine isn't a built-in one, so its model can't be shared here.
+echo '{"enabled":false,"models":{},"devices":{},"tailscale":true,"ipv6":true}' > "$cfg/sharing.json"
+echo '{"from":"1.2.0","to":"1.2.1"}' > "$cfg/update.json"
+printf '\n[residency]\nembedding_slot = false\n' >> "$cfg/config.toml"
 check "new: settings.json has schema version and ui" 'jq -e ".schema_version == 2 and .ui.theme == \"dark\" and .max_loaded_models == 1" "$cfg/settings.json" >/dev/null'
 check "new: requests recorded" '[ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(\"select count(*) from requests\").fetchone()[0])" "$cfg/requests.db")" -ge 1 ]'
 check "new: model id pinned" 'jq -e ".pinned[\"$model\"]" "$cfg/model-ids.json" >/dev/null'
@@ -147,6 +152,7 @@ start "$old_bin" old2
 check "old again: no config issues" no_issues
 check "old again: saved parameters kept" '[ "$(curl -sf "$base/lmm/models/$model/profile" | jq .sampling.temperature)" = 0.3 ]'
 check "old again: load and chat" chat
+check "old again: sharing settings read" 'curl -sf "$base/lmm/sharing" | jq -e ".enabled == false and .errors == []" >/dev/null'
 stop
 
 echo "--- a newer version's files"

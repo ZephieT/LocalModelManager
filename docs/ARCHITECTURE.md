@@ -12,8 +12,11 @@
  │ server.rs   网关 + /lmm 管理接口 + 内置界面  │
  │ manager.rs  模型目录、运行实例、加载/卸载    │
  │ events.rs   事件流：做了什么、为什么         │
+ │ drain.rs    更新重启前：拒新请求、等旧回答   │
  │ requests.rs 请求记录表：用量、监控、测速     │
  │ sharing.rs  家庭共享授权和局域网监听         │
+ │ network.rs  哪些地址能监听、能接受谁         │
+ │ pairing.rs  配对码：生成、兑换、向对方兑换   │
  │ remote.rs   接收端外部服务目录和自动刷新     │
  │ clients.rs  模型能力和本机客户端同步         │
  │ engine.rs   引擎描述文件、拼命令、导入参数   │
@@ -52,18 +55,28 @@
 | `usage.js` | 「用量」：按天、模型和设备的合计，请求明细，记录保留多久和清空 |
 | `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode |
 | `engines.js` | 「推理引擎」、外部服务和添加引擎向导 |
-| `system.js` | 「本机状态」：版本和检查更新、系统信息、多模型开关、配置修复 |
+| `update.js` | 「本机状态」的第一张卡片：检查更新，在桌面程序里下载、重启安装 |
+| `system.js` | 「本机状态」：系统信息、多模型开关、配置修复 |
 | `main.js` | 启动、按事件刷新和兜底轮询 `tick`，最后加载 |
 
 只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
 
-`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`combined`（测速和调参碰上自动卸载、内存不足和退出）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`embedding`（小嵌入模型的卡片、预览和说明）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`update`（更新卡片的每一步，桌面外壳的命令是假的）、`combined`（测速和调参碰上自动卸载、内存不足和退出）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
 
 ## 客户端请求回放
 
 `crates/modeld/tests/replay.rs` 在临时配置目录里起一个 modeld，用 `tools/smoke` 的假引擎（Python）和小 GGUF，把 `crates/modeld/tests/replay/*.json` 里的请求逐个发给网关。每个文件是一个客户端的一次请求：`client`、`source`（`captured` 开头的是在沙盒里从客户端程序实际录下来、去掉标识后的；其余写明按哪个客户端的代码或文档重建）、`request`（方法、路径、请求头、请求体，`{model}` 换成测试模型）和 `expect`（状态码、内容类型、响应里必须有的文字、JSON 指针对应的值、`engine` 里引擎实际收到的字段和不该收到的字段）。假引擎在环境变量 `LMM_REPLAY_RECORD` 指定的文件里记下收到的每个请求。
 
 改网关时这些用例要一直能过。新客户端或新版本的请求，加一个 JSON 文件即可，不用改测试代码。只在 Unix 上运行（`cargo test -p modeld --test replay`）。
+
+## 应用内更新
+
+安装只在桌面外壳里做（`app/src-tauri/src/update.rs`，用 tauri-plugin-updater），页面通过 Tauri 命令 `update_*` 一步步触发，进度由页面查询 `update_state`，所以刷新页面不会丢。发版步骤和签名见 [RELEASE.md](RELEASE.md)。
+
+- `updates.rs` 选出当前渠道的最新版本，桌面外壳再读那个 Release 的 `latest.json`。`plugins.updater.endpoints` 不为空时改读那个地址，只用来测试
+- `drain.rs` 的 `Gate` 是推理路由外面的一道门。每个请求拿着一个 `Pass`，直到响应体发完或客户端断开，所以流式回答也算在内。更新时关门：新请求返回 503，等 `active` 归零；用户取消或等满 2 分钟就重新开门
+- Mac 上先替换程序再停模型，替换失败时管理器照常工作。Windows 上安装包会结束程序，所以先停模型；装不上就把原来的版本重新启动
+- 安装前写 `update.json`（从哪版到哪版），下次启动读完就删，用来告诉用户装上了没有
 
 ## 事件流
 
@@ -111,7 +124,7 @@ Windows 上每个引擎有自己的作业对象（`job.rs`）。引擎以挂起�
 
 网关在加载锁内取得 `RequestLease`，等待模型就绪前即保护该实例。流式输出任务持有它直到结束或连接取消。释放时更新最后使用时间，闲置清理与自动切换共用同一把锁。
 
-驻留规则在 `manager/residency.rs`：每个实例的 `Residency` 记着谁加载的、谁用过、请求要求留多久，`limit` 按[接口说明](API.md#驻留时间)里的顺序算出时限。`idle_sweeper` 每秒看一次有没有到期的，到期才拿加载锁，拿到后再核对一遍。钉住的模型存在 `settings.json`，`others_by_lru` 把它们排在最后，`check_pinned` 在停掉任何模型之前拦下。换模型遇到忙时，`checked_instance_for` 放开加载锁等待，空闲或超时后重新走一遍检查（包括共享授权）。请求字段的读取、不带内容的 Ollama 请求和 409 响应在 `server/residency.rs`，Ollama 嵌入接口在 `server/embed.rs`。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
+驻留规则在 `manager/residency.rs`：每个实例的 `Residency` 记着谁加载的、谁用过、请求要求留多久，`limit` 按[接口说明](API.md#驻留时间)里的顺序算出时限。`idle_sweeper` 每秒看一次有没有到期的，到期才拿加载锁，拿到后再核对一遍。钉住的模型存在 `settings.json`，`others_by_lru` 把它们排在最后，`check_pinned` 在停掉任何模型之前拦下。换模型遇到忙时，`checked_instance_for` 放开加载锁等待，空闲或超时后重新走一遍检查（包括共享授权）。请求字段的读取、不带内容的 Ollama 请求和 409 响应在 `server/residency.rs`，Ollama 嵌入接口在 `server/embed.rs`。加载前停哪些模型、留哪些，由 `manager/side.rs` 的 `arrange` 一处决定，预览、加载和换模型等待都用它，所以预览说的和实际做的一致。它给小嵌入模型单留一个位置，规则见[接口说明](API.md#嵌入模型的位置)。家庭设备触发的加载和切换不会要求共享端改写本机客户端配置。接收端通过定时查询获取共享目录的变化。
 
 ## 参数的三种来源
 
@@ -233,12 +246,14 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 支持新的推理引擎 | 只写 `engines/*.toml`（格式见 [ENGINES.md](ENGINES.md)），通常不用改 Rust |
 | 新参数、默认值、自动规则 | 对应引擎的 TOML：`[[params]]`、`auto`、`memory_limit` |
 | 共享模型能力与推理参数 | `clients.rs`、`reasoning.rs`、`sharing.rs`、`server.rs` |
+| 共享监听的网络、配对码 | `network.rs`、`pairing.rs`、`sharing.rs`，界面在 `ui/js/connect.js` 和 `engines.js` |
 | 接收端目录刷新和客户端配置 | `remote.rs`、`manager.rs`、`opencode.rs`、`open_webui.rs` |
 | OpenCode 直连插件 | [插件源码](../tools/opencode/lmm-remote.js) 和 [客户端联调](../tools/smoke/opencode_remote.py) |
 | 新的客户端接口 | `server.rs` 的 `gateway` 路由 |
 | 管理接口 | `server.rs` 的 `/lmm` 路由，同时更新 [API.md](API.md) |
 | 模型扫描、草稿模型配对 | `detect/models.rs`、`detect/gguf.rs` |
 | 自动卸载、钉住、换模型等待 | `manager/residency.rs`、`server/residency.rs`、`ui/js/residency.js` |
+| 嵌入模型和聊天模型同时驻留 | `manager/side.rs`、`ui/js/residency.js` 的 `embeddingSlotText`；怎么启动嵌入模型写在引擎 TOML 的 `[embedding]` |
 | 内存估算 | `engine::kv_cache_bytes`、`engine::estimate_bytes`、引擎 TOML 的 `memory_limit` |
 | 识别别的推理程序 | `engines/inference-programs.toml`，规则表达不了的改 `other_programs.rs` |
 | Windows 停止引擎 | `job.rs`、`process.rs` 的 `stop`；引擎的退出接口写在 TOML 的 `[http_stop]` |
@@ -263,7 +278,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 
 `tools/smoke/upgrade.sh` 用真的旧版 modeld（默认自动构建 v1.1.1）走一遍“旧版写配置 → 当前版本读写 → 旧版再启动 → 模拟更新版本的文件”。`crates/lmm-core/tests/fixtures/config-1.1/` 是 1.1.1 写出的配置目录（路径和密钥换成了占位符），单元测试检查当前版本能读并原样保存。
 
-界面偏好（主题、局域网迁移提示是否已显示）保存在 settings.json 的 `ui` 里，不再只放在网页的 localStorage：WebView 的存储跟着安装身份（bundle id）走，换 id 或重装会丢。页面仍把主题缓存在 localStorage，首屏不闪；状态返回后以管理器保存的为准，旧页面只在 localStorage 里的主题会保存一次。
+界面偏好（主题、局域网迁移提示是否已显示）保存在 settings.json 的 `ui` 里，不再只放在网页的 localStorage：WebView 的存储跟着安装身份（bundle id）走，换 id 或重装会丢（1.2 换 id 时由 `identity.rs` 把旧存储复制过来）。页面仍把主题缓存在 localStorage，首屏不闪；状态返回后以管理器保存的为准，旧页面只在 localStorage 里的主题会保存一次。
 
 | 文件 | 内容 | 谁写 |
 | --- | --- | --- |
@@ -272,20 +287,24 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
 | `profiles.json` | 每个模型保存的参数 | app，用户点“保存”或“采用这组参数”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
-| `sharing.json` | 共享开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |
+| `sharing.json` | 共享开关、Tailscale 和 IPv6 开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |
 | `sharing.key` | 共享端的独立 256 位密钥。Unix 文件权限为 0600，Windows 使用当前用户的 DPAPI 保护 | 首次启用或重新生成 |
 | `model-ids.json` | 已公开的模型 ID 固定在哪个文件上，以及改名、挪动后的旧 ID 别名（`ids.rs`）。旧版本不读它 | 管理器自己，扫描后 |
 | `tune-history.json` | 每个模型最近 30 次测速和调参的结果。损坏时改名留存并重新开始，不影响其他功能。旧版本不读它 | 管理器自己，测完后 |
 | `requests.db` | 请求记录（见上文），权限 0600。旧版本不读它 | 管理器自己，每次请求结束后 |
 | `running.json` | 当前运行的引擎，用来在意外退出后清理（见上文） | 管理器自己，正常退出时删除 |
+| `update.json` | 正在安装的更新是从哪版到哪版，下次启动时读完就删 | app |
 | `logs/app.log` | app 的日志 | app |
 
 ## 安全
 
 - 本机路由仅在 `127.0.0.1` 注册，`api_key` 仅控制本机推理。旧版 `bind` 只用于提示迁移。
-- `sharing.rs` 每五秒核对私有 IPv4 接口。各地址使用单独的推理路由和共享密钥，复用同一管理器。请求按实际连接来源做检查。Windows 上，`firewall.rs` 用 `INetFwMgr::IsPortAllowed` 只读查询防火墙是否放行本程序，结果在 `/lmm/sharing` 的 `firewall` 里；收到过其他设备的请求就算放行。程序从不添加或修改防火墙规则。模型文件和内置引擎身份必须与授权记录一致。
+- `sharing.rs` 每五秒核对可监听的地址：总是包括私有 IPv4，打开开关后加上 Tailscale 和私有 IPv6。各地址使用单独的推理路由和共享密钥，复用同一管理器。请求按实际连接来源做检查。Windows 上，`firewall.rs` 用 `INetFwMgr::IsPortAllowed` 只读查询防火墙是否放行本程序，结果在 `/lmm/sharing` 的 `firewall` 里；收到过局域网里其他设备的请求就算放行。程序从不添加或修改防火墙规则。模型文件和内置引擎身份必须与授权记录一致。
+- `network.rs` 决定地址属于哪个网络。每个监听只属于一个网络，只接受同一网络的来源，所以打开一个开关不会放宽另一个。100.64.0.0/10 也是运营商和其他 VPN 会用的地址段，只看地址不够：Linux 和 Windows 上网卡名必须是 Tailscale 的，macOS 上网卡必须同时有 Tailscale 的 IPv6 地址，运营商网段里的邻居会被拒绝。私有 IPv6 只用隧道以外网卡上 `fd` 开头的地址，来源要在同一 /64。Windows 上 sysinfo 不列出没有物理地址的网卡，Tailscale 网卡另外用 `GetAdaptersAddresses` 读取
+- `POST /pair` 不经过 `lan_guard` 的密钥检查，由 `pair_guard` 检查来源网络并拒绝所有带 `Origin` 的请求。`Pairing` 只在内存里保存配对码的摘要，用常量时间比较；配对码先作废再添加设备，全程持有同一把锁。日志、访问记录、`sharing.json` 和状态接口都不含配对码和密钥。交换本身和之后带密钥的请求一样不加密，加密由 Tailscale 负责
+- 网关转发用的 HTTP 客户端不跟随重定向，否则被连接的服务可以让请求打到本机的管理接口
 - 设置写入、模型参数写入和客户端同步分别串行化。已验证的旧 JSON 保存为 `.json.bak`，新内容通过同目录临时文件原子替换。损坏的配置须在本机修复，原件保存在带唯一后缀的 `.json.damaged-…` 文件中。
 - `/lmm` 管理接口拒绝跨源请求，写操作要求 `Content-Type: application/json`，防止网页偷偷加载模型
-- Tauri 权限只开放给 `127.0.0.1` / `localhost` 上的页面，可拖动窗口、最大化、设置主题、打开文件选择框，以及用默认浏览器打开公开仓库的版本发布页
+- Tauri 权限只开放给 `127.0.0.1` / `localhost` 上的页面，可拖动窗口、最大化、设置主题、打开文件选择框，以及用默认浏览器打开公开仓库的版本发布页，以及触发应用内更新。更新命令不接受地址或文件参数，只能安装用内置公钥验过签名、版本更新的包
 - 向导的“试启动”会运行用户填的程序，所以和其他写操作一样只接受本程序页面发来的 JSON 请求；测试进程用完就停
 - 通过界面添加外部服务时，接收端将密钥明文保存在 `settings.json`。使用 OpenCode 直连插件时，凭据由 OpenCode 保存。导出的插件不包含用户凭据。

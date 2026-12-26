@@ -24,7 +24,7 @@ struct Modeld {
     child: Child,
     base: String,
     record: PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Drop for Modeld {
@@ -46,7 +46,8 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-async fn start() -> Modeld {
+/// With `record` the fake engine writes down what it got and keeps its answers short.
+async fn start(with_record: bool) -> Modeld {
     let smoke = repo().join("tools/smoke");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -63,18 +64,21 @@ async fn start() -> Modeld {
     );
     std::fs::write(root.join("config.toml"), config).unwrap();
     let record = root.join("engine-requests.jsonl");
-    let child = Command::new(env!("CARGO_BIN_EXE_modeld"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_modeld"));
+    if with_record {
+        command.env("LMM_REPLAY_RECORD", &record);
+    }
+    let child = command
         .env("LMM_CONFIG_DIR", root)
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root)
         .env("HF_HUB_CACHE", root.join("hf-cache"))
         .env("LLAMA_CACHE", root.join("llama-cache"))
-        .env("LMM_REPLAY_RECORD", &record)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("start modeld");
-    let modeld = Modeld { child, base: format!("http://127.0.0.1:{port}"), record, _dir: dir };
+    let modeld = Modeld { child, base: format!("http://127.0.0.1:{port}"), record, dir };
     let http = reqwest::Client::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -166,7 +170,7 @@ async fn replay(modeld: &Modeld, http: &reqwest::Client, name: &str, fixture: &V
 
 #[tokio::test]
 async fn client_requests_replay_against_the_gateway() {
-    let modeld = start().await;
+    let modeld = start(true).await;
     let http = reqwest::Client::new();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replay");
     let mut files: Vec<_> =
@@ -181,4 +185,31 @@ async fn client_requests_replay_against_the_gateway() {
         }
         replay(&modeld, &http, &name, &fixture).await;
     }
+}
+
+/// Quitting doesn't wait for a long answer to end: it runs on for a moment, then the
+/// model stops, and a request that comes in meanwhile starts none.
+#[tokio::test]
+async fn quitting_ends_a_long_answer_and_leaves_no_engine_behind() {
+    let mut modeld = start(false).await;
+    let http = reqwest::Client::new();
+    let body = json!({"model": MODEL, "stream": true, "max_tokens": 3000, "messages": [{"role": "user", "content": "hi"}]});
+    let mut answer = http.post(format!("{}/v1/chat/completions", modeld.base)).json(&body).send().await.unwrap();
+    assert!(answer.chunk().await.unwrap().is_some());
+    let running: Value = serde_json::from_slice(&std::fs::read(modeld.dir.path().join("running.json")).unwrap()).unwrap();
+    let engine = running.pointer("/engines/0/pid").and_then(Value::as_u64).unwrap_or_else(|| panic!("no engine in {running}"));
+
+    let asked = Instant::now();
+    assert!(Command::new("kill").arg(modeld.child.id().to_string()).status().unwrap().success());
+    let reading = tokio::spawn(async move { while matches!(answer.chunk().await, Ok(Some(_))) {} });
+    while modeld.child.try_wait().unwrap().is_none() {
+        assert!(asked.elapsed() < Duration::from_secs(15), "still waiting for the answer");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(asked.elapsed() > Duration::from_secs(2), "the answer got a moment: {:?}", asked.elapsed());
+    tokio::time::timeout(Duration::from_secs(5), reading).await.expect("the client sees the end").unwrap();
+    assert!(
+        !Command::new("kill").args(["-0", &engine.to_string()]).stderr(Stdio::null()).status().unwrap().success(),
+        "the engine still runs"
+    );
 }

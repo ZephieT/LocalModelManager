@@ -1,38 +1,6 @@
 "use strict";
-// The system view: version and update check, machine info, settings, config repair.
+// The system view: machine info, settings, config repair.
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
-
-// The native window opens no new windows, so a release page goes to the default browser.
-$("#update-release").onclick = (event) => {
-  const openUrl = window.__TAURI__?.opener?.openUrl;
-  if (!openUrl || !event.currentTarget.href) return;
-  event.preventDefault();
-  openUrl(event.currentTarget.href).catch(() => toast("无法打开浏览器，请到 GitHub 的 Releases 页面查看新版本。", 6000));
-};
-
-$("#check-update").onclick = async (event) => {
-  const button = event.currentTarget;
-  const result = $("#update-result");
-  const link = $("#update-release");
-  button.disabled = true;
-  link.classList.add("hidden");
-  link.removeAttribute("href");
-  result.textContent = "正在检查…";
-  try {
-    const { update } = await api("/lmm/updates/check", { body: {} });
-    if (update === null) {
-      result.textContent = "没有发现更新的版本。";
-    } else {
-      result.textContent = `发现新版本 v${update.version}。`;
-      link.href = update.url;
-      link.classList.remove("hidden");
-    }
-  } catch {
-    result.textContent = "暂时无法检查更新，请检查网络后重试。";
-  } finally {
-    button.disabled = false;
-  }
-};
 
 function renderSystem() {
   if (!status) return;

@@ -19,6 +19,21 @@ const PLACEHOLDERS = [
 ];
 const STEP_NAMES = ["选类型", "填写", "试启动", "保存"];
 const REMOTE_STEP_NAMES = ["选类型", "填写", "测试连接", "保存"];
+const PAIR_STEP_NAMES = ["选类型", "填写并配对", "完成"];
+const PAIR_ERRORS = {
+  own_address: "这是本机自己的地址。请填写另一台电脑的地址。",
+  invalid_name: "这个名称不能用，请换一个。",
+  invalid_address: "地址格式不对。可以填 192.168.1.5 这样的地址，也可以填对方配对窗口里显示的完整地址。",
+  invalid_code: "配对码是 8 位数字，请核对后重新输入。",
+  unreachable: "连不上对方。请确认对方已开启共享，两台电脑在同一个网络里，地址没有写错，并检查对方的防火墙。",
+  no_answer: "配对到一半断开了。如果对方窗口显示已配对，请在对方电脑上撤销这台设备，再重新配对。",
+  refused: "对方不接受从这个网络来的连接。请换用对方配对窗口里的另一个地址。",
+  unsupported: "这个地址上没有支持配对码的 Local Model Manager。请核对地址。如果对方版本较旧，请先更新，或改用密钥连接。",
+  rejected: "配对码不对、已过期或已经用过。请核对对方窗口里的配对码，需要时重新生成一个。",
+  unavailable: "对方没能添加这台设备。请在对方电脑上看一下提示，再重新生成配对码。",
+  not_writable: "本机现在不能保存连接。请到「本机状态」检查配置文件和目录权限，配对码还没有用掉。",
+  save_failed: "本机没能保存这个连接。请检查配置目录权限，在对方电脑上撤销刚添加的设备，再重新配对。",
+};
 
 let wz = null;
 
@@ -269,7 +284,7 @@ document.addEventListener("click", async (e) => {
 
 async function openWizard(program = null) {
   wz = { step: 1, presets: [], preset: null, manifest: null, toml: "", tomlDirty: false, program: "", idTouched: false,
-    notices: [], found: null, model: "", test: null, editId: null, remote: { name: "", base_url: "", api_key: "", result: null } };
+    notices: [], found: null, model: "", test: null, editId: null, remote: { name: "", base_url: "", api_key: "", result: null, mode: "key", code: "" } };
   $("#wizard").classList.remove("hidden");
   wzRender();
   const wizard = wz;
@@ -304,11 +319,13 @@ async function editEngine(id) {
 function closeWizard() {
   $("#wizard").classList.add("hidden");
   if (wz?.poll) wz.cancelled = true;
+  // The box is only hidden, so take the pairing code out of it.
+  $('#wizard-box [data-r="code"]')?.remove();
   wz = null;
 }
 
 function wzSteps() {
-  const names = wz.preset?.kind === "remote" ? REMOTE_STEP_NAMES : STEP_NAMES;
+  const names = wz.preset?.kind !== "remote" ? STEP_NAMES : wz.remote.mode === "code" ? PAIR_STEP_NAMES : REMOTE_STEP_NAMES;
   return `<ol class="wz-steps">${names.map((n, i) => `<li class="${i + 1 === wz.step ? "on" : i + 1 < wz.step ? "done" : ""}"><span>${i + 1 < wz.step ? "✓" : i + 1}</span>${n}</li>`).join("")}</ol>`;
 }
 
@@ -317,7 +334,7 @@ function wzRender() {
   const title = wz.editId || wz.builtin ? `修改引擎：${esc(wz.manifest?.name || "")}` : "添加引擎";
   let body = "";
   if (wz.step === 1) body = wzStep1();
-  else if (wz.preset?.kind === "remote") body = wz.step === 2 ? wzRemoteForm() : wz.step === 3 ? wzRemoteTest() : wzRemoteSave();
+  else if (wz.preset?.kind === "remote") body = wz.step === 2 ? wzRemoteForm() : wz.step === 3 && !wz.saved ? wzRemoteTest() : wzRemoteSave();
   else body = wz.step === 2 ? wzStep2() : wz.step === 3 ? wzStep3() : wzStep4();
   $("#wizard-box").innerHTML = `<header class="wz-head"><h2>${title}</h2><button class="btn ghost" data-wz="close">关闭</button></header>
     ${wzSteps()}<div class="wz-body">${body}</div>`;
@@ -427,10 +444,37 @@ function wzStep4() {
       <button class="btn primary" data-wz="save">保存</button></footer>`;
 }
 
+// Codes are shown as "1234 5678"; people may type spaces, hyphens or full-width digits.
+const pairCode = (r) => (r.code || "").normalize("NFKC").replace(/[\s-]/g, "");
+const wzRemoteReady = (r) => !!r.name.trim() && !!r.base_url.trim() && (r.mode !== "code" || (/^\d{8}$/.test(pairCode(r)) && !r.pairing));
+
+function wzRemoteModes() {
+  const r = wz.remote;
+  return `<div class="wide"><div class="seg glass-inset wz-modes" role="radiogroup" aria-label="连接方式">
+      ${[["key", "用密钥连接"], ["code", "用配对码连接"]].map(([mode, label]) => `<button type="button" role="radio" data-mode="${mode}"
+        class="${r.mode === mode ? "on" : ""}" aria-checked="${r.mode === mode}" ${r.pairing ? "disabled" : ""}>${label}</button>`).join("")}</div></div>`;
+}
+
+function wzPairForm() {
+  const r = wz.remote, off = r.pairing ? "disabled" : "";
+  return `<div class="wz-form">
+      ${wzRemoteModes()}
+      <p class="wide small muted">对方也要运行 Local Model Manager。请在那台电脑的「连接客户端」里开启家庭局域网共享，点「添加设备 → 生成配对码」，再把窗口里的地址和配对码填到这里。</p>
+      <label title="模型名将附加 @名称">名称<input class="glass-input" data-r="name" value="${esc(r.name)}" placeholder="例如 书房电脑" ${off}></label>
+      <label class="wide">对方地址<input class="glass-input mono" data-r="base_url" value="${esc(r.base_url)}" placeholder="例如 192.168.1.5 或 Tailscale 地址" autocapitalize="off" spellcheck="false" ${off}></label>
+      <label class="wide">配对码<input class="glass-input mono" data-r="code" value="${esc(r.code)}" placeholder="8 位数字" inputmode="numeric" autocomplete="off" ${off}></label>
+    </div>
+    ${r.pairError ? `<p class="bad small" role="alert" id="pair-error">${esc(r.pairError)}</p>` : ""}
+    <footer class="wz-foot"><button class="btn" data-wz="back" ${off}>上一步</button><span style="flex:1"></span>
+      <button class="btn primary" data-wz="next" ${wzRemoteReady(r) ? "" : "disabled"}>${r.pairing ? "正在配对…" : "配对并连接"}</button></footer>`;
+}
+
 function wzRemoteForm() {
   const r = wz.remote;
+  if (r.mode === "code") return wzPairForm();
   return `<div class="wz-form">
-      <p class="wide small muted">连接另一台 Local Model Manager 时，请填写家庭局域网中的 OpenAI 地址和访问密钥。</p>
+      ${wzRemoteModes()}
+      <p class="wide small muted">连接另一台 Local Model Manager 时，请填写家庭局域网中的 OpenAI 地址和访问密钥，或改选「用配对码连接」。</p>
       <label title="模型名将附加 @名称">名称<input class="glass-input" data-r="name" value="${esc(r.name)}" placeholder="例如 Ollama"></label>
       <label class="wide">地址<input class="glass-input mono" data-r="base_url" value="${esc(r.base_url)}" placeholder="输入服务地址，例如 http://localhost:8080/v1">
         <span class="row chips">${(wz.preset.examples || []).map((x) => `<button class="chip" data-example="${esc(x.base_url)}" data-ename="${esc(x.name)}">${esc(x.name)}</button>`).join("")}</span></label>
@@ -454,7 +498,8 @@ function wzRemoteTest() {
 
 function wzRemoteSave() {
   const r = wz.remote;
-  if (wz.saved) return `<div class="wz-result ok glass-inset"><b>已接入 ${esc(r.name)}</b></div>
+  if (wz.saved) return `<div class="wz-result ok glass-inset"><b>已接入 ${esc(r.name)}</b>
+      ${r.mode === "code" ? `<p>${r.result?.models?.length ? `对方共享了 ${r.result.models.length} 个模型。模型列表、推理档位和上下文会自动同步。` : "模型列表还没有读到，稍后会自动同步。"}</p>` : ""}</div>
     <footer class="wz-foot"><span style="flex:1"></span><button class="btn primary" data-wz="close">完成</button></footer>`;
   return `<div class="glass-inset wz-summary"><dl class="kv small"><dt>名称</dt><dd>${esc(r.name)}</dd><dt>地址</dt><dd class="mono">${esc(r.result?.base_url || r.base_url)}</dd>
       <dt>密钥</dt><dd>${r.api_key ? "保存至本机配置目录" : "无"}</dd><dt>模型</dt><dd>${r.result?.models?.length ?? 0} 个</dd></dl></div>
@@ -535,7 +580,13 @@ function wzBind() {
   box.querySelectorAll("[data-r]").forEach((el) => el.addEventListener("input", () => {
     wz.remote[el.dataset.r] = el.value;
     const next = box.querySelector('[data-wz="next"]');
-    if (next) next.disabled = !(wz.remote.name.trim() && wz.remote.base_url.trim());
+    if (next) next.disabled = !wzRemoteReady(wz.remote);
+  }));
+  box.querySelectorAll("[data-mode]").forEach((el) => el.addEventListener("click", () => {
+    wz.remote.mode = el.dataset.mode;
+    wz.remote.pairError = null;
+    wzRender();
+    box.querySelector(`[data-mode="${wz.remote.mode}"]`).focus();
   }));
   box.querySelectorAll("[data-example]").forEach((el) => el.addEventListener("click", (ev) => {
     ev.preventDefault();
@@ -595,6 +646,7 @@ async function wzAction(a) {
   }
   if (a === "next") {
     if (wz.preset?.kind === "remote") {
+      if (wz.remote.mode === "code") return wzRemotePair();
       wz.step += 1;
       if (wz.step === 3) return wzRemoteProbe();
       wzRender();
@@ -650,6 +702,37 @@ async function wzRemoteProbe() {
   try { r.result = await api("/lmm/remotes/test", { body: { base_url: r.base_url.trim(), api_key: r.api_key || null } }); }
   catch (e) { r.result = { error: e.message }; }
   if (wz?.remote === r) wzRender();
+}
+
+// The other manager answers a right code with a key of its own; the daemon keeps it and saves the connection.
+async function wzRemotePair() {
+  const keep = wz, r = wz.remote;
+  if (!wzRemoteReady(r)) return;
+  let failed = null;
+  r.pairing = true;
+  r.pairError = null;
+  wzRender();
+  try {
+    r.result = await api("/lmm/remotes/pair", { body: { name: r.name.trim(), address: r.base_url.trim().normalize("NFKC"), code: pairCode(r) } });
+    r.name = r.result.name || r.name.trim();
+    r.code = "";
+    keep.saved = true;
+    keep.step = 3;
+    toast(`已接入 ${r.name}`);
+    refreshModels();
+    if (wz !== keep) renderEngines();
+  } catch (e) {
+    failed = e.code;
+    r.pairError = PAIR_ERRORS[e.code] || "配对没成功，请稍后再试，或改用密钥连接。";
+    if (e.code === "rejected") r.code = "";
+  }
+  r.pairing = false;
+  if (wz !== keep) {
+    if (r.pairError) toast(r.pairError, 6000);
+    return;
+  }
+  wzRender();
+  if (r.pairError) $(`#wizard-box [data-r="${["invalid_address", "own_address", "refused"].includes(failed) ? "base_url" : "code"}"]`).focus();
 }
 
 async function wzRemoteSaveNow() {

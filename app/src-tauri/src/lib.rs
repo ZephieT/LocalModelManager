@@ -1,6 +1,10 @@
 //! Desktop shell: runs the Local Model Manager core in-process and shows its web
 //! UI in a native window with a translucent (vibrancy / Mica) background.
 
+mod identity;
+mod update;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::menu::{Menu, MenuItem};
@@ -12,6 +16,22 @@ use tokio::sync::{oneshot, Mutex, Notify};
 struct Shutdown {
     signal: Arc<Notify>,
     done: Mutex<Option<oneshot::Receiver<()>>>,
+    /// The user or the system is ending the app, so an update must not start it again.
+    quitting: AtomicBool,
+}
+
+/// Notes that the app ends and calls off an update that waits to restart it.
+fn begin_quit(app: &tauri::AppHandle) {
+    if let Some(s) = app.try_state::<Shutdown>() {
+        s.quitting.store(true, Ordering::SeqCst);
+    }
+    if let Some(updates) = app.try_state::<update::Updates>() {
+        updates.call_off();
+    }
+}
+
+fn quitting(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Shutdown>().is_some_and(|s| s.quitting.load(Ordering::SeqCst))
 }
 
 fn show_main(app: &tauri::AppHandle) {
@@ -22,18 +42,27 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// Stops the gateway and every model the app started.
+async fn stop_gateway(app: &tauri::AppHandle) {
+    let Some(s) = app.try_state::<Shutdown>() else {
+        return;
+    };
+    s.signal.notify_one();
+    // Held while waiting, so a second quit waits for the first instead of exiting early.
+    let mut done = s.done.lock().await;
+    if let Some(rx) = done.take() {
+        // Models stop together, each with up to 15 seconds to exit politely; an
+        // engine still running after this is stopped by its watcher.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), rx).await;
+    }
+}
+
 /// Stops every model the app started, then exits.
 fn quit(app: &tauri::AppHandle) {
+    begin_quit(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Some(s) = app.try_state::<Shutdown>() {
-            s.signal.notify_one();
-            if let Some(rx) = s.done.lock().await.take() {
-                // Models stop together, each with up to 15 seconds to exit politely; an
-                // engine still running after this is stopped by its watcher.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(30), rx).await;
-            }
-        }
+        stop_gateway(&app).await;
         app.exit(0);
     });
 }
@@ -46,6 +75,7 @@ fn stop_models_before_exit(app: &tauri::AppHandle) {
     let Some(s) = app.try_state::<Shutdown>() else {
         return;
     };
+    begin_quit(app);
     // A tray quit in progress holds the lock while it waits; its own timeout covers the models.
     let Some(rx) = s.done.try_lock().ok().and_then(|mut done| done.take()) else {
         return;
@@ -99,14 +129,27 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            update::update_state,
+            update::update_check,
+            update::update_download,
+            update::update_install,
+            update::update_cancel,
+            update::update_now,
+        ])
         .setup(|app| {
             // An old daemon may still expose management on every interface.
             // Never silently attach a new shell to an incompatible gateway.
             let signal = Arc::new(Notify::new());
             let (done_tx, done_rx) = oneshot::channel();
-            let port = tauri::async_runtime::block_on(async {
+            let started = tauri::async_runtime::block_on(async {
                 let mgr = lmm_core::Manager::new(lmm_core::config::config_dir()).await?;
-                let port = mgr.config.read().await.gateway_port;
+                let (port, theme) = {
+                    let config = mgr.config.read().await;
+                    (config.gateway_port, config.ui.theme.clone())
+                };
+                let mut gateway = Some(mgr.clone());
                 match lmm_core::bind(&mgr).await {
                     Ok(listener) => {
                         let sig = signal.clone();
@@ -123,11 +166,12 @@ pub fn run() {
                         if !lmm_core::compatible_gateway(&mgr).await {
                             return anyhow::Ok(None);
                         }
+                        gateway = None;
                     }
                 }
-                anyhow::Ok(Some(port))
+                anyhow::Ok(Some((port, theme, gateway)))
             })?;
-            let Some(port) = port else {
+            let Some((port, theme, gateway)) = started else {
                 let handle = app.handle().clone();
                 app.dialog()
                     .message("本机网关启动失败。请退出旧版管理器或检查端口占用后重试。")
@@ -135,7 +179,12 @@ pub fn run() {
                     .show(move |_| handle.exit(1));
                 return Ok(());
             };
-            app.manage(Shutdown { signal, done: Mutex::new(Some(done_rx)) });
+            if theme.is_none() {
+                identity::carry_over_storage(&app.config().identifier);
+            }
+            let version = app.package_info().version.to_string();
+            app.manage(update::Updates::new(gateway, &lmm_core::config::config_dir(), &version));
+            app.manage(Shutdown { signal, done: Mutex::new(Some(done_rx)), quitting: AtomicBool::new(false) });
 
             // `kill`, logging out or a terminal closing: stop the models before exiting,
             // the same as quitting from the tray.
@@ -165,6 +214,10 @@ pub fn run() {
                 .title("本地模型管理器")
                 .inner_size(1180.0, 780.0)
                 .min_inner_size(900.0, 600.0)
+                // The page may call this app's commands, so nothing else opens in its window.
+                .on_navigation(move |url| {
+                    url.as_str() == "about:blank" || (url.host_str() == Some("127.0.0.1") && url.port_or_known_default() == Some(port))
+                })
                 .transparent(true);
             #[cfg(target_os = "macos")]
             {

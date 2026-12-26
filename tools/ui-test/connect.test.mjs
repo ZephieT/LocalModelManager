@@ -98,6 +98,287 @@ test("on Windows the sharing card says what the firewall needs, until other devi
   }
 });
 
+// The page gets made-up answers for /lmm/sharing*, so nothing here opens a port on the network.
+// `replies` maps "METHOD /path" to a function of the request body; `calls` lists every such request.
+const SHARED = {
+  enabled: true, key_ready: true, tailscale: false, ipv6: false, errors: [], devices: [], unavailable_count: 0, firewall: null,
+  addresses: ["http://192.168.1.2:11500"], listening: [{ url: "http://192.168.1.2:11500", network: "lan" }],
+  models: ["model-a"], available: ["model-a", "model-b"], capabilities: {},
+};
+async function openSharing(answer, replies = {}) {
+  const page = await openPage(lmm.base, { hash: "#connect" });
+  // jsdom may not have modal dialogs; the page needs only these two methods.
+  const dialog = page.window.HTMLDialogElement.prototype;
+  if (!dialog.showModal) {
+    dialog.showModal = function () { this.setAttribute("open", ""); };
+    dialog.close = function () {
+      if (!this.hasAttribute("open")) return;
+      this.removeAttribute("open");
+      setTimeout(() => this.dispatchEvent(new page.window.Event("close")), 0);
+    };
+  }
+  await page.waitFor(() => page.$("#sharing #lan-toggle"), { message: "sharing card" });
+  const calls = [];
+  const all = {
+    "GET /lmm/sharing": () => answer,
+    "GET /lmm/sharing/recent": () => [],
+    "PUT /lmm/sharing": (body) => Object.assign(answer, body),
+    "DELETE /lmm/sharing/pairing": () => ({ ok: true }),
+    ...replies,
+  };
+  const real = page.window.fetch;
+  page.window.fetch = async (url, init = {}) => {
+    const path = String(url);
+    if (!path.startsWith("/lmm/sharing")) return real(url, init);
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ method, path, body });
+    const reply = all[`${method} ${path}`];
+    if (!reply) return Response.json({ error: { message: "unexpected request" } }, { status: 404 });
+    const value = await reply(body);
+    return value instanceof Response ? value : Response.json(value);
+  };
+  await page.waitFor(async () => {
+    await page.window.eval("refreshSharing()");
+    return page.$("#sharing #device-add");
+  }, { message: "sharing shown as on" });
+  const sent = (method, path) => calls.filter((c) => c.method === method && c.path === path).map((c) => c.body);
+  return { page, calls, sent };
+}
+const flip = (page, sel, checked) => {
+  const box = page.$(sel);
+  box.checked = checked;
+  box.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+};
+const conflict = () => Response.json({ error: { message: "conflict", code: "conflict" } }, { status: 409 });
+
+test("the Tailscale and IPv6 switches show the saved state and apply at once", async () => {
+  const answer = structuredClone(SHARED);
+  answer.ipv6 = true;
+  let refuse = false;
+  const { page, sent } = await openSharing(answer, {
+    "PUT /lmm/sharing": (body) => {
+      if (refuse) return conflict();
+      Object.assign(answer, body);
+      if (answer.tailscale) {
+        answer.addresses = ["http://192.168.1.2:11500", "http://100.64.0.5:11500"];
+        answer.listening = [{ url: "http://192.168.1.2:11500", network: "lan" }, { url: "http://100.64.0.5:11500", network: "tailscale" }];
+      }
+      return answer;
+    },
+  });
+  const box = (name) => page.$(`#sharing [data-network="${name}"]`);
+  try {
+    assert.equal(box("tailscale").checked, false);
+    assert.equal(box("ipv6").checked, true);
+    assert.match(box("tailscale").parentElement.textContent, /允许通过 Tailscale 访问/);
+    assert.match(box("ipv6").parentElement.textContent, /允许通过 IPv6 局域网访问/);
+    assert.match(page.text("#sharing"), /tailscale serve/);
+    assert.match(page.text("#sharing"), /公网 IPv6 地址不会开放/);
+    assert.match(page.text("#sharing"), /仅在可信家庭网络使用/);
+
+    // Unsaved model ticks hold the switches back, because switching redraws the card.
+    const second = () => page.$('#sharing .lan-models input[value="model-b"]');
+    second().checked = true;
+    second().dispatchEvent(new page.window.Event("change", { bubbles: true }));
+    assert.ok(box("tailscale").disabled && box("ipv6").disabled, "switches wait for the model choice");
+    page.click("#share-cancel");
+    assert.equal(second().checked, false);
+    assert.ok(!box("tailscale").disabled && !box("ipv6").disabled);
+
+    flip(page, '#sharing [data-network="tailscale"]', true);
+    await page.waitFor(() => page.$("#lan-address"), { message: "address list with the new address" });
+    assert.deepEqual(sent("PUT", "/lmm/sharing"), [{ enabled: true, tailscale: true }], "only the changed switch is sent");
+    assert.equal(box("tailscale").checked, true);
+    assert.equal(box("ipv6").checked, true);
+
+    flip(page, '#sharing [data-network="ipv6"]', false);
+    await page.waitFor(() => sent("PUT", "/lmm/sharing").length === 2 && box("ipv6") && !box("ipv6").disabled, { message: "second change saved" });
+    assert.deepEqual(sent("PUT", "/lmm/sharing")[1], { enabled: true, ipv6: false });
+    assert.equal(box("ipv6").checked, false);
+
+    // A refused change puts the switch back.
+    refuse = true;
+    flip(page, '#sharing [data-network="tailscale"]', false);
+    await page.waitFor(() => /无法保存共享设置/.test(page.text("#toast")), { message: "failure toast" });
+    assert.equal(box("tailscale").checked, true, "still on, as on the server");
+    assert.ok(!box("tailscale").disabled);
+
+    // Sharing off: no switches.
+    answer.enabled = false;
+    await page.waitFor(async () => {
+      await page.window.eval("refreshSharing()");
+      return !box("tailscale") && !box("ipv6");
+    }, { message: "switches hidden while off" });
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
+test("the address list names each network and missing networks don't look like sharing is off", async () => {
+  const answer = {
+    ...structuredClone(SHARED), tailscale: true, ipv6: true,
+    addresses: ["http://192.168.1.2:11500", "http://100.64.0.5:11500", "http://[fd00::2]:11500"],
+    listening: [
+      { url: "http://192.168.1.2:11500", network: "lan" },
+      { url: "http://100.64.0.5:11500", network: "tailscale" },
+      { url: "http://[fd00::2]:11500", network: "ipv6" },
+    ],
+  };
+  const { page } = await openSharing(answer);
+  try {
+    const options = page.$$("#lan-address option");
+    assert.deepEqual(options.map((o) => o.textContent), [
+      "局域网 · http://192.168.1.2:11500", "Tailscale · http://100.64.0.5:11500", "IPv6 局域网 · http://[fd00::2]:11500",
+    ]);
+    assert.deepEqual(options.map((o) => o.value), answer.addresses);
+    const select = page.$("#lan-address");
+    select.value = "http://100.64.0.5:11500";
+    select.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+    assert.equal(page.text('#sharing [data-suffix="/v1"]'), "http://100.64.0.5:11500/v1");
+
+    // Both networks go away: a note for each, and the home network stays on.
+    answer.addresses = answer.addresses.slice(0, 1);
+    answer.listening = answer.listening.slice(0, 1);
+    answer.errors = ["no_tailscale", "no_ipv6"];
+    await page.waitFor(async () => {
+      await page.window.eval("refreshSharing()");
+      return page.$$("#sharing > .warn-line").length === 2;
+    }, { message: "two notes" });
+    const notes = page.$$("#sharing > .warn-line").map((p) => p.textContent);
+    assert.match(notes[0], /没有找到已连接的 Tailscale.*其他地址不受影响/);
+    assert.match(notes[1], /没有找到 fd 开头的私有 IPv6 地址.*其他地址不受影响/);
+    assert.equal(page.text("#sharing .state").trim(), "已开启");
+    assert.equal(page.$('#sharing [data-network="tailscale"]').checked, true);
+    assert.equal(page.text('#sharing [data-suffix="/v1"]'), "http://192.168.1.2:11500/v1");
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
+// Opens 添加设备, fills it in and returns the dialog.
+function addDevice(page, name) {
+  page.click("#sharing #device-add");
+  const dialog = page.$("dialog.device-dialog");
+  page.type(dialog.querySelector('[name="label"]'), name);
+  dialog.querySelector('[name="model"]').checked = true;
+  return dialog;
+}
+const dialogButton = (dialog, label) => [...dialog.querySelectorAll("button")].find((b) => b.textContent === label);
+
+test("a pairing code shows until the other computer uses it", async () => {
+  let pairing = null;
+  const { page, sent } = await openSharing(structuredClone(SHARED), {
+    "POST /lmm/sharing/pairing": (body) => {
+      pairing = { id: "p1", name: body.name, state: "waiting", expires_in_secs: 299, tries_left: 5 };
+      return { id: "p1", code: "12345678", expires_in_secs: 300, tries_left: 5 };
+    },
+    "GET /lmm/sharing/pairing": () => ({ pairing }),
+  });
+  try {
+    const dialog = addDevice(page, "<书房>");
+    assert.ok(dialogButton(dialog, "生成设备密钥"), "the key stays available for other clients");
+    assert.ok(dialogButton(dialog, "生成配对码").classList.contains("primary"));
+    page.click(dialogButton(dialog, "生成配对码"));
+    await page.waitFor(() => dialog.querySelector(".pair-code"), { message: "pairing code" });
+    assert.deepEqual(sent("POST", "/lmm/sharing/pairing"), [{ name: "<书房>", models: ["model-a"] }]);
+    assert.equal(dialog.querySelector(".pair-code").textContent, "1234 5678");
+    assert.match(dialog.textContent, /剩余 (5:00|4:5\d)/);
+    assert.match(dialog.textContent, /推理引擎 → 添加引擎 → 外部服务.*用配对码连接/);
+    assert.match(dialog.textContent, /<书房>/, "the name is shown as text");
+    assert.equal(dialog.querySelector(".pair-address code").textContent, "http://192.168.1.2:11500");
+    const first = dialog.querySelector("[data-left]").textContent;
+    await page.waitFor(() => dialog.querySelector("[data-left]").textContent !== first, { message: "countdown" });
+
+    // A wrong try on the other computer.
+    pairing.tries_left = 4;
+    await page.waitFor(() => /还能试 4 次/.test(dialog.textContent), { message: "tries left" });
+
+    pairing.state = "done";
+    await page.waitFor(() => dialog.querySelector("h3").textContent === "已配对", { message: "paired" });
+    assert.doesNotMatch(dialog.textContent, /1234/, "the code is gone");
+    page.click(dialogButton(dialog, "关闭"));
+    await page.waitFor(() => !page.$("dialog.device-dialog"), { message: "dialog closed" });
+    assert.deepEqual(sent("DELETE", "/lmm/sharing/pairing"), [], "nothing to cancel after pairing");
+    const polls = sent("GET", "/lmm/sharing/pairing").length;
+    await sleep(1800);
+    assert.equal(sent("GET", "/lmm/sharing/pairing").length, polls, "no polling after the dialog is gone");
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
+test("an expired, blocked or cancelled pairing code can be made again, and closing cancels it", async () => {
+  let made = 0;
+  let pairing = null;
+  const { page, sent } = await openSharing(structuredClone(SHARED), {
+    "POST /lmm/sharing/pairing": (body) => {
+      made += 1;
+      pairing = { id: `p${made}`, name: body.name, state: "waiting", expires_in_secs: 299, tries_left: 5 };
+      return { id: pairing.id, code: `0000000${made}`, expires_in_secs: 300, tries_left: 5 };
+    },
+    "GET /lmm/sharing/pairing": () => ({ pairing }),
+  });
+  try {
+    const dialog = addDevice(page, "书房");
+    page.click(dialogButton(dialog, "生成配对码"));
+    const ends = [
+      [() => { pairing.state = "expired"; }, "配对码已过期"],
+      [() => { pairing.state = "blocked"; }, "配对码已作废"],
+      [() => { pairing.state = "failed"; }, "没能添加设备"],
+      [() => { pairing = null; }, "配对已取消"],
+      // Another window made a newer code.
+      [() => { pairing = { ...pairing, id: "other" }; }, "配对已取消"],
+    ];
+    for (const [i, [end, title]] of ends.entries()) {
+      await page.waitFor(() => dialog.querySelector(".pair-code")?.textContent === `0000 000${i + 1}`, { message: `code ${i + 1}` });
+      end();
+      await page.waitFor(() => dialog.querySelector("h3").textContent === title, { message: title });
+      assert.ok(!dialog.querySelector(".pair-code"));
+      page.click(dialogButton(dialog, "重新生成"));
+    }
+    await page.waitFor(() => dialog.querySelector(".pair-code")?.textContent === "0000 0006", { message: "last code" });
+    assert.deepEqual(sent("DELETE", "/lmm/sharing/pairing"), [], "ended codes need no cancelling");
+
+    // Escape closes a modal dialog the same way: close() and a close event.
+    dialog.close();
+    await page.waitFor(() => sent("DELETE", "/lmm/sharing/pairing").length === 1, { message: "pairing cancelled" });
+    assert.deepEqual(sent("DELETE", "/lmm/sharing/pairing"), [{ id: "p6" }]);
+    assert.ok(!page.$("dialog.device-dialog"));
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
+test("a refused pairing code keeps the form, and a device key works as before", async () => {
+  const { page, sent } = await openSharing(structuredClone(SHARED), {
+    "POST /lmm/sharing/pairing": conflict,
+    "POST /lmm/sharing/devices": () => ({ id: "d1", key: "test-device-key" }),
+  });
+  try {
+    const dialog = addDevice(page, "书房");
+    page.click(dialogButton(dialog, "生成配对码"));
+    await page.waitFor(() => /检查名称是否重复/.test(dialog.textContent), { message: "error in the form" });
+    assert.equal(dialog.querySelector('[name="label"]').value, "书房");
+    assert.ok([...dialog.querySelectorAll("button")].every((b) => !b.disabled), "buttons work again");
+
+    page.click(dialogButton(dialog, "生成设备密钥"));
+    await page.waitFor(() => /设备密钥已生成/.test(dialog.textContent), { message: "device key" });
+    assert.deepEqual(sent("POST", "/lmm/sharing/devices"), [{ name: "书房", models: ["model-a"] }]);
+    assert.equal(dialog.querySelector("code").textContent, "test-device-key");
+    page.click(dialogButton(dialog, "关闭"));
+    await page.waitFor(() => !page.$("dialog.device-dialog"), { message: "dialog closed" });
+    assert.deepEqual(sent("DELETE", "/lmm/sharing/pairing"), []);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
 test("client cards finish checking and show the state of a machine without the clients", async () => {
   const page = await openPage(lmm.base, { hash: "#connect" });
   try {

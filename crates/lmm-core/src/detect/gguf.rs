@@ -52,12 +52,21 @@ pub struct GgufInfo {
     pub swa_pattern: Option<u64>,
     /// Hybrid models (e.g. linear attention): every n-th layer keeps a KV cache.
     pub full_attention_interval: Option<u64>,
+    /// How the model turns a text into one vector, as llama.cpp numbers it: 0 not at all,
+    /// 1 mean, 2 first token, 3 last token, 4 a rerank score. Chat models don't have it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pooling_type: Option<u64>,
 }
 
 impl GgufInfo {
     /// True when the file looks like a speculative-decoding drafter (e.g. DFlash).
     pub fn is_draft(&self) -> bool {
         self.architecture.as_deref().map(|a| a.contains("dflash") || a.contains("eagle") || a.contains("draft")).unwrap_or(false)
+    }
+
+    /// True when the model turns texts into vectors.
+    pub fn is_embedding(&self) -> bool {
+        matches!(self.pooling_type, Some(1..=3))
     }
 
     /// Bytes of KV cache per token at the given element size (2.0 for f16).
@@ -342,6 +351,7 @@ pub fn read_gguf(path: &Path) -> Result<GgufInfo> {
         swa_layer_count: swa_arr.as_ref().map(|v| v.iter().filter(|x| **x != 0).count() as u64),
         swa_pattern: u("attention.sliding_window_pattern"),
         full_attention_interval: u("full_attention_interval"),
+        pooling_type: u("pooling_type"),
         name: s("general.name"),
         size_label: s("general.size_label"),
         file_type: match kv.get("general.file_type") {

@@ -75,6 +75,32 @@ pub struct EngineManifest {
     /// engine (Windows); without it the engine is ended at once there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_stop: Option<HttpStop>,
+    /// How to start the engine for a model that turns texts into vectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingSpec>,
+}
+
+/// What an engine needs to serve an embedding model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingSpec {
+    /// Added for a model whose file says it is an embedding model.
+    pub args: Vec<String>,
+    /// Leave `args` out when this flag is missing from `--help`.
+    #[serde(default)]
+    pub requires: Option<String>,
+    /// Flags that mean the same when the user passes them in the extra arguments.
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// Parameter values for such a model where the user set none, never above its own context length.
+    #[serde(default)]
+    pub values: BTreeMap<String, u64>,
+}
+
+impl EmbeddingSpec {
+    /// Whether these extra arguments start the engine for embeddings.
+    pub(crate) fn asked_in(&self, extra_args: &[String]) -> bool {
+        extra_args.iter().any(|a| self.flags.contains(a))
+    }
 }
 
 /// An engine's exit request: `POST {path}` on the engine's port.
@@ -344,7 +370,7 @@ impl InstalledEngine {
     /// Resolve once, before fitting the context, so the budget uses the same KV
     /// type and physical batch size as the engine. User and script values win.
     fn with_model_defaults<'a>(&self, entry: &CatalogEntry, params: &'a LoadParams) -> Cow<'a, LoadParams> {
-        let mut resolved = Cow::Borrowed(params);
+        let mut resolved = self.with_embedding(entry, params);
         let Some(architecture) = entry.gguf.as_ref().and_then(|g| g.architecture.as_ref()) else { return resolved };
         let Some(rule) = self.manifest.model_defaults.get(architecture) else { return resolved };
         if rule.os.as_deref().is_some_and(|os| os != std::env::consts::OS)
@@ -370,6 +396,34 @@ impl InstalledEngine {
                 continue;
             }
             resolved.to_mut().values.insert(p.key.clone(), value.clone());
+        }
+        resolved
+    }
+}
+
+impl InstalledEngine {
+    /// The engine's settings for an embedding model, when `entry` is one.
+    fn with_embedding<'a>(&self, entry: &CatalogEntry, params: &'a LoadParams) -> Cow<'a, LoadParams> {
+        let mut resolved = Cow::Borrowed(params);
+        let Some(info) = entry.gguf.as_ref().filter(|g| g.is_embedding()) else { return resolved };
+        let Some(spec) = &self.manifest.embedding else { return resolved };
+        if spec.requires.as_deref().is_some_and(|flag| !self.supports(flag)) {
+            return resolved;
+        }
+        if spec.asked_in(&params.extra_args) {
+            // The user set it up by hand.
+            return resolved;
+        }
+        resolved.to_mut().extra_args.extend(spec.args.iter().cloned());
+        let extra = params_from_args(&self.manifest, &params.extra_args);
+        for p in &self.manifest.params {
+            let Some(value) = spec.values.get(&p.key) else { continue };
+            let set = params.values.get(&p.key).is_some_and(|v| !matches!(value_str(v).as_str(), "" | "auto"));
+            if set || extra.values.contains_key(&p.key) || p.requires.as_deref().is_some_and(|flag| !self.supports(flag)) {
+                continue;
+            }
+            let value = info.context_length.filter(|n| *n > 0).map_or(*value, |max| max.min(*value));
+            resolved.to_mut().values.insert(p.key.clone(), value.into());
         }
         resolved
     }
@@ -759,6 +813,8 @@ pub struct LaunchSpec {
     /// Path that makes the engine exit by itself (see EngineManifest::http_stop); None
     /// where the engine gets Ctrl+C or has no such request.
     pub stop_path: Option<String>,
+    /// Started to turn texts into vectors, not to chat.
+    pub embedding: bool,
 }
 
 impl LaunchSpec {
@@ -804,8 +860,10 @@ pub fn build_launch(
     mem: MemInfo,
 ) -> Result<LaunchSpec> {
     let m = &engine.manifest;
+    let given = params;
     let resolved = engine.with_model_defaults(entry, params);
     let params = resolved.as_ref();
+    let embedding = m.embedding.as_ref().is_some_and(|e| e.asked_in(&params.extra_args));
     // A folder named like "x.gguf" that holds the real file: use the file inside.
     let model_file = match (&entry.path, entry.format) {
         (Some(p), ModelFormat::Gguf) if p.is_dir() => {
@@ -940,7 +998,8 @@ pub fn build_launch(
             _ => false,
         };
         let is_context = p.tune_role.as_deref() == Some("context");
-        let mut source = "set";
+        // The app's own fixed value for an embedding model isn't one the user set.
+        let mut source = if embedding && params.values.get(&p.key) != given.values.get(&p.key) { "auto" } else { "set" };
         if wants_auto {
             source = "auto";
             if let Some(rule) = &p.auto {
@@ -1098,6 +1157,7 @@ pub fn build_launch(
         fatal_logs: m.fatal_logs.clone(),
         mapped_files,
         stop_path: http_stop.map(|s| s.path.clone()),
+        embedding,
     })
 }
 
