@@ -102,7 +102,8 @@ export async function startModeld({ models = ["tiny-test"] } = {}) {
 
 // Opens the page served by modeld. Every uncaught error, rejected promise and
 // console.error from the page is collected in `errors`.
-export async function openPage(base, { hash = "", storage = {} } = {}) {
+// `shell` stands in for the desktop app's commands: { command: (args) => result }.
+export async function openPage(base, { hash = "", storage = {}, shell = null } = {}) {
   const errors = [];
   const virtualConsole = new VirtualConsole();
   virtualConsole.on("jsdomError", (e) => errors.push(e.stack || String(e)));
@@ -117,6 +118,7 @@ export async function openPage(base, { hash = "", storage = {} } = {}) {
     virtualConsole,
     beforeParse(window) {
       for (const [k, v] of Object.entries(storage)) window.localStorage.setItem(k, v);
+      if (shell) window.__TAURI__ = { core: { invoke: async (name, args) => shell[name](args) } };
       // jsdom has no fetch. Node's fetch takes no jsdom AbortSignal, so forward aborts.
       window.fetch = (input, init = {}) => {
         const opts = { ...init };

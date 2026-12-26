@@ -85,7 +85,7 @@ try {
         throw 'Exported OpenCode plugin differs from the packaged plugin.'
     }
     if ((Invoke-RestMethod "$base/lmm/memory").used_bytes -le 0) { throw 'No system memory reading.' }
-    if ((Invoke-WebRequest "$base/").Content -notmatch 'app\.js') { throw 'Missing desktop UI.' }
+    if ((Invoke-WebRequest "$base/").Content -notmatch 'js/main\.js') { throw 'Missing desktop UI.' }
     Write-Host "Installed $version and verified the local gateway, UI, memory and legacy settings."
 } finally {
     if ($app -and !$app.HasExited) {

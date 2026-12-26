@@ -24,6 +24,8 @@ cargo run -p modeld                          # 无界面运行，浏览器开 ht
 cd app/src-tauri && cargo tauri build --bundles app,dmg   # 打包（只能在 Mac 上）
 ```
 
+改了应用内更新或桌面外壳的退出流程就跑 `tools/smoke/updater.py`：它在 Linux 上用临时密钥把真的桌面程序更新一遍，约 1 分钟。
+
 改了配置文件格式就跑 `tools/smoke/upgrade.sh`：它用真的 v1.1.1 modeld 检查升级再降级后配置还能用（第一次会构建旧版本，之后有缓存）。
 
 不用真模型也能测加载流程：`tools/smoke/run.sh` 用一个假引擎（Python 写的，模拟 OpenAI 和 Anthropic 接口）和一个 4 KB 的小 GGUF，在临时配置目录里启动 modeld（端口 11599），脚本开头有 `curl` 示例。不要用开发机上的真实配置目录做实验。
@@ -65,5 +67,6 @@ macOS 的屏幕录制和辅助功能权限没开时，窗口拖动、窗口磨�
 1. 改 `Cargo.toml` 的 `workspace.package.version` 和 `app/src-tauri/tauri.conf.json` 的 `version`，再更新 `Cargo.lock`
 2. 在 CHANGELOG 里写这一版
 3. 在 Mac 上 `cargo tauri build --bundles app,dmg`，dmg 在 `target/release/bundle/dmg/`；Windows 安装包和独立程序用 `Windows x64` workflow 打
-4. 发布前检查安装包、二进制文件、截图和说明里没有个人信息（见上面“仓库”一节）
-5. 建 Release（tag `vX.Y.Z`，预发行版勾选 Pre-release），附上每个安装包和它的 `.sha256`。现在只有 ad-hoc 签名，说明里要写第一次打开的方法
+4. 要开放应用内更新时，在存有签名私钥的 Mac 上跑 `tools/release/update_manifest.py`，生成更新包和 `latest.json`。私钥不离开那台 Mac，见 [docs/RELEASE.md](docs/RELEASE.md)
+5. 发布前检查安装包、二进制文件、截图和说明里没有个人信息（见上面“仓库”一节）
+6. 建 Release（tag `vX.Y.Z`，预发行版勾选 Pre-release），附上每个安装包和它的 `.sha256`，以及第 4 步的文件。现在只有 ad-hoc 签名，说明里要写第一次打开的方法

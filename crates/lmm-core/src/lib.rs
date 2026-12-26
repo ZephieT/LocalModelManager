@@ -4,6 +4,7 @@
 mod clients;
 pub mod config;
 pub mod detect;
+pub mod drain;
 pub mod engine;
 pub mod events;
 mod firewall;
@@ -27,7 +28,7 @@ pub mod requests;
 pub mod server;
 mod sharing;
 pub mod tune;
-mod updates;
+pub mod updates;
 pub mod wizard;
 
 use std::sync::Arc;
