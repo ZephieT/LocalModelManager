@@ -405,6 +405,13 @@ pub(crate) fn unlisted_over_budget(required: u64) -> anyhow::Error {
     anyhow!("needs about {:.1} GiB, more than the memory budget that loaded models and other programs leave", required as f64 / GIB)
 }
 
+/// Talks to engines and to the servers the gateway forwards to. Follows no redirect: such a
+/// server could otherwise send a request on to this computer's own management API, which
+/// trusts what comes from this computer.
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).build()
+}
+
 impl Manager {
     pub async fn new(config_dir: PathBuf) -> Result<Arc<Self>> {
         let config = config::load_config(&config_dir)?;
@@ -420,7 +427,7 @@ impl Manager {
             tracing::warn!("Cannot read profiles.json: {e}");
             Profiles::default()
         });
-        let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
+        let http = http_client()?;
         let config_dir_for_ids = config_dir.clone();
         let requests = crate::requests::RequestLog::open(&config_dir);
         let m = Arc::new(Self {
@@ -1911,6 +1918,23 @@ pub(crate) mod tests {
 
     const GIB_BYTES: u64 = 1 << 30;
 
+    #[tokio::test]
+    async fn a_connected_server_cannot_redirect_requests_to_this_computer() {
+        use axum::response::Redirect;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static REACHED: AtomicBool = AtomicBool::new(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let management = || async { REACHED.store(true, Ordering::Relaxed) };
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", axum::routing::post(|| async { Redirect::temporary("/lmm/sharing/key/rotate") }))
+            .route("/lmm/sharing/key/rotate", axum::routing::post(management));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let reply = http_client().unwrap().post(format!("{base}/v1/chat/completions")).json(&serde_json::json!({})).send().await.unwrap();
+        assert_eq!(reply.status(), 307);
+        assert!(!REACHED.load(Ordering::Relaxed));
+    }
+
     pub(crate) fn test_manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
         let llama = engine::BUILTIN.iter().find(|(n, _)| *n == "llamacpp.toml").unwrap().1;
         let eng = InstalledEngine {
@@ -1963,7 +1987,7 @@ pub(crate) mod tests {
             load_lock: Mutex::new(()),
             client_lock: Mutex::new(()),
             clients_changed: tokio::sync::Notify::new(),
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            http: http_client().unwrap(),
             events: crate::events::Events::new(),
             requests: crate::requests::RequestLog::in_memory(),
             job_seq: AtomicU64::new(1),

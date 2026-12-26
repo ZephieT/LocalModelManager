@@ -22,8 +22,9 @@ use crate::config::{LoadParams, ModelProfile};
 use crate::engine;
 use crate::events::{Draft, Replay};
 use crate::manager::{InstanceState, LoadOptions, Manager, ModelBusy, ModelPinned, ModelUnavailable, NotEnoughMemory, RequestLease};
+use crate::network::Network;
 use crate::tune;
-use crate::{config, monitor, sharing};
+use crate::{config, monitor, pairing, sharing};
 
 mod embed;
 mod residency;
@@ -75,7 +76,14 @@ fn gateway(remote: bool) -> Router<Shared> {
         .layer(DefaultBodyLimit::max(GATEWAY_BODY_LIMIT))
 }
 
-pub(crate) fn lan_router(mgr: Shared) -> Router {
+/// The address a shared listener is bound to, and the network it belongs to.
+#[derive(Clone, Copy)]
+pub(crate) struct Door {
+    pub address: std::net::IpAddr,
+    pub network: Network,
+}
+
+pub(crate) fn lan_router(mgr: Shared, door: Door) -> Router {
     // Clients that only offer a model picker can select an effort by ID.
     let variants = Router::new()
         .route("/model/info", get(|s| variant_catalog(s, false)))
@@ -89,7 +97,14 @@ pub(crate) fn lan_router(mgr: Shared) -> Router {
         // its LiteLLM discovery adds /v1 to the same URL.
         .route("/opencode/chat/completions", post(variant_chat))
         .layer(DefaultBodyLimit::max(GATEWAY_BODY_LIMIT))
-        .route_layer(middleware::from_fn_with_state(mgr.clone(), lan_guard))
+        .route_layer(middleware::from_fn_with_state((mgr.clone(), door), lan_guard))
+        // The only route without a key: a pairing code gets one.
+        .merge(
+            Router::new()
+                .route("/pair", post(pair))
+                .layer(DefaultBodyLimit::max(1024))
+                .route_layer(middleware::from_fn_with_state((mgr.clone(), door), pair_guard)),
+        )
         .with_state(mgr)
 }
 
@@ -105,6 +120,7 @@ pub fn router(mgr: Shared) -> Router {
             "/lmm/sharing/devices/{id}",
             put(|s, Path(id), Json(edit)| device_edit(s, Some(id), Some(edit))).delete(|s, Path(id)| device_edit(s, Some(id), None)),
         )
+        .route("/lmm/sharing/pairing", get(pairing_get).post(pairing_start).delete(pairing_cancel))
         .route("/lmm/sharing/recent", get(|State(mgr): State<Shared>| async move { Json(mgr.sharing.lock().await.visits()) }))
         .route("/lmm/sharing/key/reveal", post(|s| sharing_key(s, false)))
         .route("/lmm/sharing/key/rotate", post(|s| sharing_key(s, true)))
@@ -128,6 +144,7 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/engines/{id}/path", put(builtin_path))
         .route("/lmm/remotes", get(remotes_list).post(remote_add))
         .route("/lmm/remotes/test", post(remote_test))
+        .route("/lmm/remotes/pair", post(remote_pair))
         .route("/lmm/remotes/{name}", axum::routing::delete(remote_delete))
         .route("/lmm/models", get(models_list))
         .route("/lmm/models/{id}", get(model_get))
@@ -205,6 +222,11 @@ pub(crate) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({"error": {"message": msg, "type": "lmm_error"}}))).into_response()
 }
 
+/// An error with a stable code the page and other managers can tell apart.
+fn coded(status: StatusCode, code: &str, msg: &str) -> Response {
+    (status, Json(json!({"error": {"message": msg, "type": "lmm_error", "code": code}}))).into_response()
+}
+
 fn same_origin(origin: &str, port: u16) -> bool {
     [format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")].iter().any(|o| o == origin)
 }
@@ -214,16 +236,47 @@ fn credentials(h: &HeaderMap) -> impl Iterator<Item = &str> {
     [bearer, h.get("x-api-key").and_then(|v| v.to_str().ok())].into_iter().flatten()
 }
 
-async fn lan_guard(State(mgr): State<Shared>, req: Request, next: Next) -> Response {
-    let Some(peer) = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let std::net::IpAddr::V4(ip) = peer.0.ip() else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    if !ip.is_private() {
+/// The peer's address, if this listener serves it.
+fn lan_peer(door: Door, req: &Request) -> Option<std::net::IpAddr> {
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()?.0.ip();
+    door.network.accepts(door.address, peer).then_some(peer)
+}
+
+/// Pairing has no key to check yet, so everything else is checked here: where the request
+/// comes from, and that no web page sent it, not even one in `cors_origins`.
+async fn pair_guard(State((mgr, door)): State<(Shared, Door)>, req: Request, next: Next) -> Response {
+    let Some(ip) = lan_peer(door, &req) else { return StatusCode::FORBIDDEN.into_response() };
+    if req.headers().contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let visit = {
+        let mut sharing = mgr.sharing.lock().await;
+        if !sharing.serves(door.network, ip) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        sharing.begin_visit(ip, "/pair", false)
+    };
+    let response = next.run(req).await;
+    let mut row = visit.lock().unwrap();
+    row.status = Some(response.status().as_u16());
+    row.result = if response.status().is_success() { "done" } else { "failed" };
+    response
+}
+
+async fn pair(State(mgr): State<Shared>, body: Result<Json<pairing::Redeem>, axum::extract::rejection::JsonRejection>) -> Response {
+    let Ok(Json(body)) = body else { return err(StatusCode::BAD_REQUEST, "send a pairing code") };
+    let response = match mgr.sharing.lock().await.redeem(&mgr.config_dir, &body.code) {
+        Ok(key) => Json(json!({"key":key, "lmm_api":crate::API_VERSION})).into_response(),
+        Err(sharing::PairError::Rejected) => {
+            coded(StatusCode::FORBIDDEN, "pairing_rejected", "the pairing code is wrong, expired or already used")
+        }
+        Err(sharing::PairError::Unavailable) => coded(StatusCode::CONFLICT, "pairing_unavailable", "cannot add the device"),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
+async fn lan_guard(State((mgr, door)): State<(Shared, Door)>, req: Request, next: Next) -> Response {
+    let Some(ip) = lan_peer(door, &req) else { return StatusCode::FORBIDDEN.into_response() };
     let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).map(str::to_owned);
     if let Some(o) = &origin {
         if !mgr.config.read().await.cors_origins.iter().any(|x| x == "*" || x == o) {
@@ -238,7 +291,8 @@ async fn lan_guard(State(mgr): State<Shared>, req: Request, next: Next) -> Respo
         let path = req.extensions().get::<axum::extract::OriginalUri>().map_or(req.uri(), |uri| &uri.0).path();
         let visit = sharing.begin_visit(ip, path, req.method() == Method::POST && path != "/api/show");
         let principal = credentials(req.headers()).find_map(|k| sharing.authenticate(k));
-        let Some(principal) = principal.filter(|_| sharing.ready(&mgr.config_dir)) else {
+        // The network is checked too, for connections kept open from before it was switched off.
+        let Some(principal) = principal.filter(|_| sharing.serves(door.network, ip) && sharing.ready(&mgr.config_dir)) else {
             let mut row = visit.lock().unwrap();
             row.status = Some(401);
             row.result = "failed";
@@ -1627,6 +1681,30 @@ async fn device_edit(State(mgr): State<Shared>, id: Option<String>, edit: Option
     }
 }
 
+async fn pairing_get(State(mgr): State<Shared>) -> Response {
+    Json(mgr.sharing.lock().await.pairing()).into_response()
+}
+
+async fn pairing_start(State(mgr): State<Shared>, Json(edit): Json<sharing::DeviceEdit>) -> Response {
+    let _guard = mgr.load_lock.lock().await;
+    let choices = sharing::candidates(&mgr).await;
+    match mgr.sharing.lock().await.start_pairing(&mgr.config_dir, edit, &choices) {
+        Ok(data) => Json(data).into_response(),
+        Err(_) => err(StatusCode::CONFLICT, "check device name, sharing and model selection"),
+    }
+}
+
+#[derive(Deserialize)]
+struct PairingCancel {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+async fn pairing_cancel(State(mgr): State<Shared>, Json(body): Json<PairingCancel>) -> Response {
+    mgr.sharing.lock().await.cancel_pairing(body.id.as_deref());
+    Json(json!({"ok": true})).into_response()
+}
+
 async fn sharing_key(State(mgr): State<Shared>, rotate: bool) -> Response {
     let response = match mgr.sharing.lock().await.reveal(&mgr.config_dir, rotate) {
         Ok(key) => Json(json!({"key":key})).into_response(),
@@ -2234,7 +2312,9 @@ async fn remotes_list(State(mgr): State<Shared>) -> Response {
 async fn is_own_address(mgr: &Shared, base_url: &str) -> bool {
     let port = mgr.config.read().await.gateway_port;
     let Ok(u) = reqwest::Url::parse(base_url.trim()) else { return false };
-    let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1" | "0.0.0.0"));
+    let host = u.host_str().unwrap_or("").trim_matches(['[', ']']);
+    let local = matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0");
+    let local = local || matches!(host.parse(), Ok(ip) if mgr.sharing.lock().await.is_own(ip));
     local && u.port_or_known_default() == Some(port)
 }
 
@@ -2263,22 +2343,70 @@ async fn remote_add(State(mgr): State<Shared>, Json(b): Json<RemoteBody>) -> Res
         Ok(x) => x,
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
     };
-    let _settings = mgr.settings_lock.lock().await;
-    let mut s = match config::load_settings(&mgr.config_dir) {
-        Ok(s) => s,
-        Err(_) => return err(StatusCode::CONFLICT, "settings.json needs repair"),
-    };
-    s.remote_servers.retain(|r| r.name != name);
     let api_key = b.api_key.filter(|k| !k.trim().is_empty());
-    s.remote_servers.push(crate::config::RemoteServer { name: name.clone(), base_url: base.clone(), api_key, lmm_catalog });
-    if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let server = crate::config::RemoteServer { name: name.clone(), base_url: base.clone(), api_key, lmm_catalog };
+    if let Err(e) = save_remote(&mgr, server).await {
+        return e;
     }
-    if let Err(e) = mgr.reload_config().await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
-    }
-    mgr.rescan().await;
     Json(json!({"ok": true, "name": name, "base_url": base, "models": models, "lmm_catalog":lmm_catalog})).into_response()
+}
+
+/// Saves a server in settings.json, replacing one with the same name, and connects to it.
+async fn save_remote(mgr: &Shared, server: crate::config::RemoteServer) -> Result<(), Response> {
+    let _settings = mgr.settings_lock.lock().await;
+    let mut s = config::load_settings(&mgr.config_dir).map_err(|_| err(StatusCode::CONFLICT, "settings.json needs repair"))?;
+    s.remote_servers.retain(|r| r.name != server.name);
+    s.remote_servers.push(server);
+    config::save_settings(&mgr.config_dir, &s).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    mgr.reload_config().await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    mgr.rescan().await;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PairBody {
+    name: String,
+    address: String,
+    code: String,
+}
+
+/// Connects to another manager with the code it shows: gets this computer's key and saves
+/// it like one typed by hand. The key stays in settings.json and is not in the answer.
+async fn remote_pair(State(mgr): State<Shared>, Json(b): Json<PairBody>) -> Response {
+    let name = b.name.trim().to_string();
+    if name.is_empty() {
+        return coded(StatusCode::BAD_REQUEST, "invalid_name", "give the other manager a name");
+    }
+    let Some(root) = pairing::root_url(&b.address) else {
+        return coded(StatusCode::BAD_REQUEST, "invalid_address", "enter the other manager's address");
+    };
+    if is_own_address(&mgr, root.as_str()).await {
+        return coded(StatusCode::BAD_REQUEST, "own_address", "that is this app's own address");
+    }
+    // A code works once, so find out first whether the key can be saved.
+    let unsaved = |code| coded(StatusCode::CONFLICT, code, "cannot save the connection; check the configuration files");
+    {
+        let _settings = mgr.settings_lock.lock().await;
+        match config::load_settings(&mgr.config_dir) {
+            Ok(s) if config::save_settings(&mgr.config_dir, &s).is_ok() && config::load_config(&mgr.config_dir).is_ok() => {}
+            _ => return unsaved("not_writable"),
+        }
+    }
+    let key = match pairing::exchange(&root, &b.code).await {
+        Ok(key) => key,
+        Err(e) => {
+            let status = if e == pairing::Failure::InvalidCode { StatusCode::BAD_REQUEST } else { StatusCode::BAD_GATEWAY };
+            return coded(status, e.code(), e.message());
+        }
+    };
+    let base_url = format!("{}v1", root);
+    let server = crate::config::RemoteServer { name: name.clone(), base_url: base_url.clone(), api_key: Some(key), lmm_catalog: true };
+    if save_remote(&mgr, server).await.is_err() {
+        return unsaved("save_failed");
+    }
+    let models: Vec<String> =
+        mgr.remotes.read().await.get(&name).map(|c| c.models.iter().map(|(id, _)| id.clone()).collect()).unwrap_or_default();
+    Json(json!({"ok": true, "name": name, "base_url": base_url, "models": models})).into_response()
 }
 
 async fn remote_delete(State(mgr): State<Shared>, Path(name): Path<String>) -> Response {
@@ -3113,6 +3241,93 @@ mod tests {
         assert!(!text.contains("/private"));
         assert!(text.contains("inference request failed"));
         assert!(text.ends_with("\n\ndata: [DONE]\n"));
+    }
+
+    /// Sends a request to a shared listener as if `peer` had connected to `local`.
+    async fn knock(mgr: &Shared, network: Network, local: &str, peer: &str, req: axum::http::request::Builder, body: &str) -> Response {
+        use tower::ServiceExt;
+        let mut req = req.header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_owned())).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(peer.parse().unwrap(), 50000)));
+        lan_router(mgr.clone(), Door { address: local.parse().unwrap(), network }).oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn shared_listeners_only_serve_their_own_network_and_pairing_only_gives_device_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let choices: std::collections::BTreeMap<_, _> = [(
+            "model-a".to_string(),
+            (
+                sharing::SharedModel { file: "a.gguf".into(), engine: "llamacpp".into(), program: "llama-server".into(), prefix: vec![] },
+                ClientModel::default(),
+            ),
+        )]
+        .into();
+        let share = |v: Value| serde_json::from_value::<sharing::Update>(v).unwrap();
+        let on = share(json!({"enabled":true,"models":["model-a"],"tailscale":true,"ipv6":true}));
+        mgr.sharing.lock().await.update(temp.path(), on, &choices).unwrap();
+        let common = mgr.sharing.lock().await.reveal(temp.path(), false).unwrap();
+
+        let doors = [
+            (Network::Lan, "192.168.1.2", "192.168.1.9"),
+            (Network::Tailscale, "100.64.0.2", "100.64.0.9"),
+            (Network::Ipv6, "fd00::2", "fd00::9"),
+        ];
+        let get = |key: &str| axum::http::Request::get("/v1/models").header(header::AUTHORIZATION, format!("Bearer {key}"));
+        for (network, local, _) in doors {
+            for (own, _, peer) in doors {
+                let expected = if own == network { StatusCode::OK } else { StatusCode::FORBIDDEN };
+                assert_eq!(knock(&mgr, network, local, peer, get(&common), "").await.status(), expected, "{peer} to {local}");
+                let expected = if own == network { StatusCode::UNAUTHORIZED } else { StatusCode::FORBIDDEN };
+                assert_eq!(knock(&mgr, network, local, peer, get("wrong"), "").await.status(), expected, "{peer} to {local}");
+            }
+            // Nothing of the management API, whatever the network.
+            for path in ["/lmm/status", "/lmm/sharing/pairing", "/lmm/sharing/key/reveal", "/lmm/remotes/pair", "/"] {
+                let req = axum::http::Request::post(path).header("x-api-key", &common);
+                assert_eq!(
+                    knock(&mgr, network, local, doors[network as usize].2, req, "{}").await.status(),
+                    StatusCode::NOT_FOUND,
+                    "{path}"
+                );
+            }
+        }
+
+        // Pairing over Tailscale. No code is pending yet, so none works.
+        let (network, local, peer) = doors[1];
+        let pair = || axum::http::Request::post("/pair");
+        let start = || serde_json::from_value(json!({"name":"study","models":["model-a"]})).unwrap();
+        let send = |code: &str| json!({"code":code}).to_string();
+        let (status, reply) = body(knock(&mgr, network, local, peer, pair(), &send("12345678")).await).await;
+        assert_eq!((status, reply["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("pairing_rejected")));
+
+        let code = mgr.sharing.lock().await.start_pairing(temp.path(), start(), &choices).unwrap()["code"].as_str().unwrap().to_owned();
+        let tries = |v: Value| v["pairing"]["tries_left"].as_u64();
+        // None of these reaches the code: another network, a web page, a broken or an oversized body.
+        assert_eq!(knock(&mgr, network, local, "192.168.1.9", pair(), &send(&code)).await.status(), StatusCode::FORBIDDEN);
+        mgr.config.write().await.cors_origins = vec!["*".into()];
+        let page = pair().header(header::ORIGIN, "http://example.com");
+        assert_eq!(knock(&mgr, network, local, peer, page, &send(&code)).await.status(), StatusCode::FORBIDDEN);
+        for bad in ["", "{}", "[]", r#"{"code":1}"#, &send(&"1".repeat(2000))] {
+            assert_eq!(knock(&mgr, network, local, peer, pair(), bad).await.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(tries(mgr.sharing.lock().await.pairing()), Some(5));
+
+        let resp = knock(&mgr, network, local, peer, pair(), &send(&code)).await;
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        let (status, reply) = body(resp).await;
+        let key = reply["key"].as_str().unwrap();
+        assert!(status == StatusCode::OK && key.len() == 64 && key != common);
+        assert_eq!(knock(&mgr, network, local, peer, pair(), &send(&code)).await.status(), StatusCode::FORBIDDEN, "only once");
+        assert_eq!(knock(&mgr, network, local, peer, get(key), "").await.status(), StatusCode::OK);
+        // The access list names the attempt, never the code or the key.
+        let visits = json!(mgr.sharing.lock().await.visits()).to_string();
+        assert!(visits.contains("Pairing") && !visits.contains(&code) && !visits.contains(key));
+
+        // Switched off: a connection that is still open gets nothing any more, elsewhere the key goes on.
+        mgr.sharing.lock().await.update(temp.path(), share(json!({"enabled":true,"tailscale":false})), &choices).unwrap();
+        assert_eq!(knock(&mgr, network, local, peer, get(key), "").await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(knock(&mgr, network, local, peer, pair(), &send(&code)).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(knock(&mgr, Network::Lan, "192.168.1.2", "192.168.1.9", get(key), "").await.status(), StatusCode::OK);
     }
 
     async fn body(resp: Response) -> (StatusCode, Value) {
