@@ -13,7 +13,7 @@ const MIB: u64 = 1 << 20;
 
 /// A machine with "big" (10 GiB, no context known), "chat" (its context follows the free
 /// memory), "embed" (about 700 MiB) and "embed-2" (about 1.1 GiB).
-async fn manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
+pub(crate) async fn manager(dir: &std::path::Path, total: u64) -> Arc<Manager> {
     let mgr = test_manager(dir, total);
     let base = mgr.entry("big").await.unwrap();
     let entry = |id: &str, size: u64, gguf: GgufInfo| crate::detect::CatalogEntry {

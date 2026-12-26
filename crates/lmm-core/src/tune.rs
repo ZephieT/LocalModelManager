@@ -233,6 +233,9 @@ struct Tuner {
     context: Option<(String, u64)>,
     /// The memory budget that was free for the first trial.
     first_free: std::sync::OnceLock<u64>,
+    /// Trials leave room for a pinned embedding model that isn't loaded, as a load does.
+    /// Decided for the first trial: false when the starting parameters don't fit beside it.
+    spare_side: std::sync::OnceLock<bool>,
 }
 
 impl Tuner {
@@ -283,6 +286,28 @@ impl Tuner {
         Ok(n - 1)
     }
 
+    /// The memory a trial may fill: what is free, less the room of a pinned embedding model.
+    async fn room(&self, free: u64) -> u64 {
+        let side = self.mgr.missing_side_bytes(&self.id).await;
+        if side == 0 {
+            return free;
+        }
+        let less = free.saturating_sub(side);
+        let spare = match self.spare_side.get() {
+            Some(spare) => *spare,
+            None => {
+                let plan = self.mgr.plan_with_budget(&self.id, &self.base, 1, less).await;
+                let fits = plan.is_ok_and(|(spec, _, _)| spec.required_bytes() <= less);
+                *self.spare_side.get_or_init(|| fits)
+            }
+        };
+        if spare {
+            less
+        } else {
+            free
+        }
+    }
+
     /// Starts the model on a spare port, measures it and stops it. The inner result is
     /// this combination's own; `Stop` ends the whole tuning, with the engine stopped.
     async fn start_and_measure(&self, params: &LoadParams, max_tokens: u32, trial: &mut Trial) -> std::result::Result<Result<()>, Stop> {
@@ -301,7 +326,7 @@ impl Tuner {
                 mgr.settle_memory().await;
                 let taken: Vec<u16> = mgr.instances.read().await.values().filter_map(|i| i.port).collect();
                 let port = process::free_port(cfg.backend_port_start + 200, &taken)?;
-                let (free, _) = mgr.unlisted_budget().await;
+                let free = self.room(mgr.unlisted_budget().await.0).await;
                 let (spec, est, _) = mgr.plan_with_budget(&self.id, params, port, free).await?;
                 trial.est_memory_bytes = est;
                 trial.context = spec.context;
@@ -462,6 +487,7 @@ pub async fn autotune(mgr: Arc<Manager>, job: String, id: String, req: TuneReque
         seen: HashSet::new(),
         context: None,
         first_free: Default::default(),
+        spare_side: Default::default(),
     };
     let mut record = new_record("autotune", &id, engine);
     record.goal = Some(req.goal);
@@ -741,6 +767,7 @@ mod tests {
             seen: HashSet::new(),
             context: None,
             first_free: Default::default(),
+            spare_side: Default::default(),
         };
         let params = LoadParams::default();
         // It fits; only the engine is missing.
@@ -754,6 +781,57 @@ mod tests {
         let e = tuner.start_and_measure(&params, 1, &mut Trial::default()).await.unwrap().unwrap_err();
         assert!(e.to_string().contains("more than the memory budget"), "{e}");
         assert_eq!(mgr.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn trials_leave_room_for_a_pinned_embedding_model() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::side::tests::manager(dir.path(), 24 * GIB).await;
+        let tuner = |base: LoadParams| Tuner {
+            progress: Reporter::new(mgr.clone(), "job".into(), State::default()),
+            mgr: mgr.clone(),
+            id: "chat".into(),
+            goal: Goal::Context,
+            repeats: 1,
+            max_trials: 5,
+            base,
+            cancel: CancelFlag::default(),
+            trials: vec![],
+            seen: HashSet::new(),
+            context: None,
+            first_free: Default::default(),
+            spare_side: Default::default(),
+        };
+        let free = mgr.unlisted_budget().await.0;
+        // One that isn't pinned makes way for a chat model, so nothing is held back.
+        assert_eq!(tuner(LoadParams::default()).room(free).await, free);
+        mgr.set_pinned("embed", true).await.unwrap();
+        let side = mgr.missing_side_bytes("chat").await;
+        assert!(side > GIB / 2 && side < 3 * GIB / 2, "{side}");
+        let t = tuner(LoadParams::default());
+        assert_eq!(t.room(free).await, free - side);
+        // The trial gets the context that loading the model would give it.
+        let mut trial = Trial::default();
+        let _ = t.start_and_measure(&LoadParams::default(), 1, &mut trial).await.unwrap();
+        let loads_with = mgr.plan_launch("chat", &LoadParams::default(), 1).await.unwrap().0.context;
+        assert!(trial.context.is_some() && trial.context == loads_with, "{:?} {loads_with:?}", trial.context);
+        // The model itself needs no room beside it.
+        assert_eq!(mgr.missing_side_bytes("embed").await, 0);
+        // Starting parameters that only fit without it can still be tuned.
+        let mut long = None;
+        for n in (1..256).map(|k| k * 1024u64) {
+            let params = LoadParams { values: BTreeMap::from([("ctx_size".into(), n.into())]), ..Default::default() };
+            let needs = mgr.plan_alone("chat", &params).await.unwrap().required_bytes();
+            if needs > free - side && needs <= free {
+                long = Some(params);
+            }
+        }
+        let long = long.expect("a context that only fits without the embedding model");
+        assert_eq!(tuner(long).room(free).await, free);
+        // Switched off, it takes the chat model's place like any other.
+        mgr.config.write().await.residency.embedding_slot = false;
+        assert_eq!(mgr.missing_side_bytes("chat").await, 0);
     }
 
     #[test]

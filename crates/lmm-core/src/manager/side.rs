@@ -289,6 +289,22 @@ impl Manager {
         Ok((Some((beside, longer)), ""))
     }
 
+    /// Memory to leave free for a pinned small embedding model that isn't loaded, when an
+    /// engine for `id` starts outside the model list. What is loaded counts already.
+    pub(crate) async fn missing_side_bytes(&self, id: &str) -> u64 {
+        let slot = {
+            let cfg = self.config.read().await;
+            cfg.residency.embedding_slot && cfg.max_loaded_models > 0
+        };
+        if !slot {
+            return 0;
+        }
+        let side = self.loaded_side().await;
+        let in_slot: Vec<_> = self.others_by_lru(id).await.into_iter().filter(|(m, _)| side.contains(m)).collect();
+        let held: u64 = in_slot.iter().map(|(_, m)| m).sum();
+        self.tenant(id, &in_slot).await.filter(|t| t.pinned).map_or(0, |t| t.bytes.saturating_sub(held))
+    }
+
     /// Models that loading `id` would unload before it starts.
     pub(crate) async fn switch_victims(&self, id: &str) -> Vec<String> {
         let params = self.effective_params(id, None).await;
@@ -314,4 +330,4 @@ impl Manager {
 
 #[cfg(test)]
 #[path = "side_tests.rs"]
-mod tests;
+pub(crate) mod tests;
