@@ -95,7 +95,7 @@ async function installUpdate() {
   const job = jobs.some((j) => j.status === "running");
   const text = "更新会重启应用。"
     + (loaded.length ? "已加载的模型会先卸载，重启后要重新加载。" : "")
-    + (job ? "正在进行的测速、调参或引擎测试会取消，已测完的结果保留。" : "")
+    + (job ? "正在进行的自动调参会取消，已测完的组合保留；测速和引擎测试会中断，要重新做。" : "")
     + "正在进行的回答会先等它结束，最多等 2 分钟，这期间不接新请求。";
   if (!await ask(text, [{ label: "重启并更新", value: true, primary: true }])) return;
   const failed = await followUpdate(updateCommand("update_install"));

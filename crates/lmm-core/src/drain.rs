@@ -55,6 +55,10 @@ impl Gate {
         self.0.closed.store(false, Ordering::SeqCst);
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.0.closed.load(Ordering::SeqCst)
+    }
+
     /// Inference requests that are still being answered.
     pub fn active(&self) -> usize {
         self.0.active.load(Ordering::SeqCst)
@@ -105,9 +109,19 @@ fn runs_a_model(method: &Method, path: &str) -> bool {
     !path.starts_with("/lmm/") || (path.starts_with("/lmm/models/") && path.ends_with("/test"))
 }
 
+/// Work that the restart would cut off: loading a model, a speed test, tuning and an
+/// engine test. It isn't waited for, so none starts while the gate is closed.
+fn starts_work(method: &Method, path: &str) -> bool {
+    let model = path.strip_prefix("/lmm/models/").and_then(|rest| rest.rsplit_once('/')).map(|(_, action)| action);
+    method == Method::POST && (matches!(model, Some("load" | "bench" | "autotune")) || path == "/lmm/engines/test")
+}
+
 pub(crate) async fn gate(State(mgr): State<Arc<Manager>>, req: Request, next: Next) -> Response {
     let path = req.extensions().get::<OriginalUri>().map_or(req.uri(), |uri| &uri.0).path().to_owned();
     if !runs_a_model(req.method(), &path) {
+        if mgr.gate.is_closed() && starts_work(req.method(), &path) {
+            return refused(&path);
+        }
         return next.run(req).await;
     }
     let Some(pass) = mgr.gate.enter() else {
@@ -145,6 +159,17 @@ mod tests {
             assert_eq!(runs_a_model(&Method::POST, path), held, "{path}");
         }
         assert!(!runs_a_model(&Method::GET, "/v1/models"));
+        for (path, starts) in [
+            ("/lmm/models/a/load", true),
+            ("/lmm/models/a/bench", true),
+            ("/lmm/models/a/autotune", true),
+            ("/lmm/engines/test", true),
+            ("/lmm/models/a/unload", false),
+            ("/lmm/jobs/1/cancel", false),
+            ("/lmm/models/a/preview", false),
+        ] {
+            assert_eq!(starts_work(&Method::POST, path), starts, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -196,6 +221,12 @@ mod tests {
         assert!(ollama.json::<serde_json::Value>().await.unwrap()["error"].is_string(), "Ollama clients expect a string");
         let models = mgr.http.get(format!("http://127.0.0.1:{port}/v1/models")).send().await.unwrap();
         assert_eq!(models.status(), 200);
+        let load = post("/lmm/models/nobody/load").await.unwrap();
+        assert_eq!(
+            (load.status().as_u16(), load.json::<serde_json::Value>().await.unwrap()["error"]["code"].as_str()),
+            (503, Some("updating"))
+        );
+        assert_eq!(mgr.gate.active(), 0);
         mgr.gate.open();
         assert_eq!(post("/v1/chat/completions").await.unwrap().status(), 404);
         assert_eq!(mgr.gate.active(), 0);

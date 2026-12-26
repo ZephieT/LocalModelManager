@@ -380,6 +380,8 @@ pub struct Manager {
     pub requests: crate::requests::RequestLog,
     /// Closed while an in-app update waits to restart the app.
     pub gate: crate::drain::Gate,
+    /// Set when the models stop for good.
+    quitting: AtomicBool,
     job_seq: AtomicU64,
     /// When this manager process started, as the OS reports it (written to running.json).
     own_start: u64,
@@ -461,6 +463,7 @@ impl Manager {
             events: crate::events::Events::new(),
             requests,
             gate: Default::default(),
+            quitting: AtomicBool::new(false),
             job_seq: AtomicU64::new(1),
             own_start: tokio::task::spawn_blocking(crate::orphans::own_start).await.unwrap_or(0),
             strays: Default::default(),
@@ -1150,6 +1153,9 @@ impl Manager {
         opts: LoadOptions,
         shared: Option<&SharedModel>,
     ) -> Result<LoadOutcome> {
+        if self.quitting.load(Ordering::Acquire) {
+            bail!("the app is quitting");
+        }
         let remote = shared.is_some();
         if let Some(i) = self.instances.read().await.get(id) {
             let st = i.state.read().await.clone();
@@ -1499,6 +1505,11 @@ impl Manager {
 
     /// Stops every model this app started, all at the same time (quitting shouldn't
     /// take 15 seconds per model), and whatever is being tuned.
+    /// From now on no model starts; the app is about to end.
+    pub fn no_more_loads(&self) {
+        self.quitting.store(true, Ordering::Release);
+    }
+
     pub async fn unload_all(&self) {
         tokio::join!(self.stop_measuring(Duration::from_secs(16)), self.unload_models());
     }
@@ -1989,6 +2000,7 @@ pub(crate) mod tests {
             events: crate::events::Events::new(),
             requests: crate::requests::RequestLog::in_memory(),
             gate: Default::default(),
+            quitting: AtomicBool::new(false),
             job_seq: AtomicU64::new(1),
             own_start: 0,
             strays: Default::default(),

@@ -402,3 +402,42 @@ async fn splash_keeps_its_automatic_sizes() {
     only(&mgr, &["big"]).await;
     assert_eq!(sizes(&with), sizes(&arrange(&mgr, "big").await));
 }
+
+#[tokio::test]
+async fn an_idle_embedding_model_makes_way_for_tuning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = manager(dir.path(), 24 * GIB).await;
+    let left = || async { mgr.instances.read().await.contains_key("embed") };
+    let base = LoadParams::default();
+    // It stays when loading the model would leave it, except for the longest context.
+    put(&mgr, &[embedder("embed", 300 * MIB, 5)]).await;
+    let small = LoadParams { values: BTreeMap::from([("ctx_size".into(), json!(8192))]), ..Default::default() };
+    mgr.make_way_for_tuning("chat", &small, false).await.unwrap();
+    assert!(left().await);
+    mgr.make_way_for_tuning("chat", &small, true).await.unwrap();
+    assert!(!left().await);
+    // Where a load would unload it, tuning does too, so the trials get as much room.
+    mgr.catalog.write().await[0].size_bytes = 20 * GIB;
+    put(&mgr, &[embedder("embed", GIB, 5)]).await;
+    assert_eq!(arrange(&mgr, "big").await.leaving, ["embed"]);
+    mgr.make_way_for_tuning("big", &base, false).await.unwrap();
+    assert!(!left().await);
+    // Not while it answers, and never when it is pinned.
+    put(&mgr, &[embedder("embed", GIB, 5)]).await;
+    let lease = RequestLease::acquire(mgr.instances.read().await["embed"].clone());
+    mgr.make_way_for_tuning("big", &base, true).await.unwrap();
+    assert!(left().await);
+    drop(lease);
+    mgr.set_pinned("embed", true).await.unwrap();
+    mgr.make_way_for_tuning("big", &base, true).await.unwrap();
+    assert!(left().await);
+}
+
+#[tokio::test]
+async fn nothing_loads_once_the_app_is_quitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = manager(dir.path(), 24 * GIB).await;
+    mgr.no_more_loads();
+    let err = mgr.load("chat", None, LoadOptions::default()).await.err().unwrap();
+    assert_eq!(err.to_string(), "the app is quitting");
+}

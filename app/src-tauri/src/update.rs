@@ -93,6 +93,11 @@ impl Updates {
         Self { gateway, phase: Mutex::default(), last: take_attempt(config_dir, version), cancel: Notify::new(), now: Notify::new() }
     }
 
+    /// Ends a download or a wait that is under way.
+    pub fn call_off(&self) {
+        self.cancel.notify_waiters();
+    }
+
     fn set(&self, phase: Phase) {
         *self.phase.lock().unwrap() = phase;
     }
@@ -340,6 +345,8 @@ pub async fn update_install(app: AppHandle, updates: State<'_, Updates>) -> Resu
         () = updates.now.notified() => None,
         () = updates.cancel.notified() => Some("cancelled"),
     };
+    // Quitting ends the answers too, which must not look like the moment to install.
+    let stopped = if crate::quitting(&app) { Some("cancelled") } else { stopped };
     let failed = match stopped {
         Some(code) => code,
         None => {
@@ -364,6 +371,10 @@ async fn install(app: &AppHandle, package: Arc<Package>, note: &Path) -> Code {
     // plugin ends the process as soon as the installer runs. So the models stop first.
     if cfg!(windows) {
         crate::stop_gateway(app).await;
+        if crate::quitting(app) {
+            let _ = std::fs::remove_file(note);
+            return "cancelled";
+        }
     }
     let result = tauri::async_runtime::spawn_blocking(move || package.update.install(&package.bytes)).await;
     let failure = match result {
@@ -382,7 +393,10 @@ async fn install(app: &AppHandle, package: Arc<Package>, note: &Path) -> Code {
         // finds the note and says the update wasn't installed.
     }
     crate::stop_gateway(app).await;
-    app.request_restart();
+    // Quit in the meantime: the new version starts when the user opens the app again.
+    if !crate::quitting(app) {
+        app.request_restart();
+    }
     // The event loop ends the process; nothing may run in between.
     std::future::pending().await
 }

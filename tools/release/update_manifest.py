@@ -82,7 +82,10 @@ def pack_mac(app, version, identifier, pubkey, out):
         stop(f"{app.name} is version {info['CFBundleShortVersionString']}, not {version}")
     if info["CFBundleIdentifier"] != identifier:
         stop(f"{app.name} has the identifier {info['CFBundleIdentifier']}, not {identifier}")
-    if pubkey.encode() not in (app / "Contents/MacOS" / info["CFBundleExecutable"]).read_bytes():
+    program = (app / "Contents/MacOS" / info["CFBundleExecutable"]).read_bytes()
+    if str(pathlib.Path.home()).encode() in program:
+        stop(f"{app.name} contains the path of your home folder, and so your user name; build it as docs/RELEASE.md says")
+    if pubkey.encode() not in program:
         stop(f"{app.name} was built without the public key in tauri.conf.json; it could never update itself again")
     path = out / f"Local.Model.Manager_{version}_aarch64.app.tar.gz"
 

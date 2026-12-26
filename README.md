@@ -34,6 +34,10 @@ shasum -a 256 -c Local.Model.Manager_1.1.1_aarch64.dmg.sha256
 
 正式版只会找到正式版，预发布版也会找到更新的预发布版。没有更新包的版本、Windows 独立程序，以及没拖进“应用程序”、直接从 DMG 打开的应用，仍要到发布页下载。
 
+### 从 1.0 升级
+
+原来的 `bind = "0.0.0.0"` 会收回为仅本机管理。家庭设备需使用“连接客户端”中生成的共享密钥。本机推理的 `api_key` 继续生效。默认按需加载模型，若只想列出已经加载的模型，请在“连接客户端”中关闭“列出所有模型，首次请求时自动加载”。
+
 ### 从 1.1 升级到 1.2
 
 1.2 换了应用标识。模型设置、密钥、家庭共享和主题都会保留，直接用新版替换旧版即可。有几处系统会当成新应用：
@@ -41,8 +45,6 @@ shasum -a 256 -c Local.Model.Manager_1.1.1_aarch64.dmg.sha256
 - macOS 可能会再问一次“本地网络”“文件与文件夹”之类的权限，照旧允许即可。防火墙也可能再问一次
 - 固定在 Windows 任务栏上的图标如果打不开新版，取消固定后重新固定
 - 旧标识留下的缓存不会自动删除。确认新版正常、不打算退回 1.1 之后可以手动删：Mac 上是 `~/Library/WebKit/dev.localmodelmanager.app` 和 `~/Library/Caches/dev.localmodelmanager.app`，Windows 上是 `%LOCALAPPDATA%\dev.localmodelmanager.app`
-
-从早期版本升级时，原来的 `bind = "0.0.0.0"` 会收回为仅本机管理。家庭设备需使用“连接客户端”中生成的共享密钥。本机推理的 `api_key` 继续生效。默认按需加载模型，若只想列出已经加载的模型，请在“连接客户端”中关闭“列出所有模型，首次请求时自动加载”。
 
 ## 首次使用
 
@@ -162,7 +164,7 @@ model_dirs = ["/Volumes/SSD/models"]   # 额外的模型目录
 backend_port_start = 18100  # 引擎进程从这个端口开始分配
 memory_budget_fraction = 0.85
 count_other_programs = true # 加载前从预算里扣掉 Ollama、LM Studio 等程序里模型占的内存；false 表示只显示、不扣除
-max_loaded_models = 1       # 同时加载几个模型：1 表示加载新模型时先卸载当前的；0 表示不限
+max_loaded_models = 1       # 同时加载几个模型：1 表示加载新模型时先卸载当前的；0 表示不限。小嵌入模型不算在内，见 embedding_slot
 probe_ports = [8000, 8080, 1234, 11434, 10000]  # 启动时探测已在运行的服务
 cors_origins = []           # 浏览器里的网页客户端要直接调用网关时，填它的来源
 stream_idle_timeout_secs = 600  # 引擎开始回答后，这么多秒没有新输出就断开；一直在出字的长回答不受限

@@ -493,6 +493,7 @@ pub async fn autotune(mgr: Arc<Manager>, job: String, id: String, req: TuneReque
     record.goal = Some(req.goal);
     record.base = Some(base.clone());
 
+    mgr.make_way_for_tuning(&id, &base, req.goal == Goal::Context).await?;
     let found = if req.goal == Goal::Context {
         record.base_context = mgr.plan_launch(&id, &base, 1).await.ok().and_then(|(spec, _, _)| spec.context);
         longest_context(&mut t, &manifest, entry.gguf.as_ref().and_then(|g| g.context_length), record.base_context).await?

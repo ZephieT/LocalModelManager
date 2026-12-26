@@ -49,7 +49,10 @@ fn tailscale_interface(name: &str, addresses: &[IpAddr]) -> bool {
 /// Tunnels that use private IPv6. Some VPN providers put all their customers in one
 /// subnet, so those neighbours are strangers.
 fn tunnel(name: &str) -> bool {
-    ["utun", "tun", "tap", "wg", "ppp", "ipsec", "tailscale", "zt"].iter().any(|p| name.to_ascii_lowercase().starts_with(p))
+    const STARTS: [&str; 11] = ["utun", "tun", "tap", "wg", "ppp", "ipsec", "tailscale", "zt", "feth", "nordlynx", "proton"];
+    const PARTS: [&str; 5] = ["vpn", "tap-", "zerotier", "wireguard", "wintun"];
+    let name = name.to_ascii_lowercase();
+    STARTS.iter().any(|p| name.starts_with(p)) || PARTS.iter().any(|p| name.contains(p))
 }
 
 fn classify(name: &str, addresses: &[IpAddr]) -> Vec<(IpAddr, Network)> {
@@ -255,7 +258,7 @@ mod tests {
         for name in ["en0", "eth0", "Ethernet", "以太网"] {
             assert_eq!(found(name, &["fd00::5", "fc00:bbbb::5"]), [("fd00::5".to_string(), Network::Ipv6)], "{name}");
         }
-        for name in ["utun3", "tun0", "wg0", "ppp0", "tailscale0"] {
+        for name in ["utun3", "tun0", "wg0", "ppp0", "tailscale0", "feth1", "nordlynx", "ZeroTier One [1a2b]", "OpenVPN TAP-Windows6"] {
             assert_eq!(found(name, &["fd00::5"]), [], "{name}");
         }
     }

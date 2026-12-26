@@ -32,8 +32,10 @@ cargo tauri signer generate -w ~/.tauri/local-model-manager.key
 再把密码存进登录钥匙串，签名脚本会从那里读（会再要求输入一次刚才的密码）：
 
 ```bash
-security add-generic-password -a "$USER" -s local-model-manager-update-key -w
+security add-generic-password -a "$USER" -s local-model-manager-update-key -T "" -w
 ```
+
+`-T ""` 让系统在每次读取时都弹窗问你。不加的话，这台 Mac 上任何程序都能悄悄读出密码。签名时点“允许”，不要点“始终允许”。
 
 不想存的话跳过这一步，每次签名时再输入。
 
@@ -46,6 +48,8 @@ echo test > /tmp/lmm-key-check
 cargo tauri signer sign -f <备份的私钥> /tmp/lmm-key-check && rm /tmp/lmm-key-check*
 ```
 
+核对完，删掉刚才另存的那份临时私钥。
+
 ### 填公钥
 
 把 `local-model-manager.key.pub` 的整行内容填进 `app/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，随代码提交。之后打的包才能更新自己。
@@ -54,8 +58,12 @@ cargo tauri signer sign -f <备份的私钥> /tmp/lmm-key-check && rm /tmp/lmm-k
 
 Windows 包仍由 `Windows x64` workflow 打，不需要私钥。下载到 Mac 之后再签名。
 
-1. 在标签提交上打 Mac 包：`cargo tauri build --bundles app,dmg`
-2. 下载同一提交的 Windows 安装包，核对 `.sha256`
+1. 在标签提交上打 Mac 包。前面的参数把程序里带用户名的源码路径换掉，签名脚本也会检查：
+
+   ```bash
+   RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo tauri build --bundles app,dmg
+   ```
+2. 下载 Windows 安装包，核对 `.sha256`。再核对打包那次运行用的就是标签提交，签名脚本看不出安装包来自哪个提交：`gh run view <运行编号> --json headSha,conclusion`
 3. 生成更新包和清单：
 
    ```bash

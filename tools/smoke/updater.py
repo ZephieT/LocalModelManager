@@ -7,6 +7,7 @@ Builds the desktop shell three times (old identifier, current, "9.0.0"), signs t
 one with a throw-away key and serves it from this machine. Then it drives the app's own
 page: the theme saved under the old identifier is still there, a package with a wrong
 signature is refused, and the update waits for a running answer before it restarts.
+Quitting while it waits installs nothing, and "don't wait" cuts the answer off at once.
 
 Everything runs in a temporary folder with the fake engine. Needs webkit2gtk-4.1,
 WebKitWebDriver (webkit2gtk-driver), xvfb and the Tauri CLI (`cargo tauri`, or TAURI_CLI).
@@ -14,6 +15,7 @@ What it can't show: replacing a .app on a Mac and running the Windows installer.
 """
 
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -210,23 +212,58 @@ def run(work, children):
 
     # 3. A running answer finishes; new requests are turned away meanwhile.
     chat = {"model": MODEL, "stream": True, "max_tokens": 150, "messages": [{"role": "user", "content": "hi"}]}
-    answer = {}
 
-    def stream():
-        req = urllib.request.Request(f"{base}/v1/chat/completions", json.dumps(chat).encode(), {"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            for line in r:
-                answer["text"] = answer.get("text", "") + line.decode()
-        answer["ended"] = time.time()
+    def stream(tokens):
+        """An answer that runs on while the update is asked for: its text so far, and the thread that reads it."""
+        answer = {"text": ""}
 
-    reader = threading.Thread(target=stream)
-    reader.start()
-    wait("the first tokens", lambda: "tok1 " in answer.get("text", ""))
+        def read():
+            body = json.dumps({**chat, "max_tokens": tokens}).encode()
+            req = urllib.request.Request(f"{base}/v1/chat/completions", body, {"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    for line in r:
+                        answer["text"] += line.decode()
+            except (OSError, http.client.HTTPException):
+                pass  # cut off
+
+        reader = threading.Thread(target=read)
+        reader.start()
+        wait("the first tokens", lambda: "tok1 " in answer["text"])
+        return answer, reader
+
+    def install(page):
+        page.click("#update-go")
+        wait("the question", lambda: page.js("return !document.querySelector('#ask').classList.contains('hidden')"))
+        page.click("#ask-buttons .primary")
+        page.said("还有 1 个回答没结束")
+
+    def download(page):
+        page.js("location.hash = '#system'")
+        page.click("#check-update")
+        page.said("发现新版本")
+        page.click("#update-go")
+        page.said("已下载，签名校验通过")
+
+    log = cfg / "logs/app.log"
+    # Quitting meanwhile calls it off: the answer ends with the app, and that isn't the moment to install.
+    _, reader = stream(3000)
+    install(page)
+    asked = time.time()
+    subprocess.run(["kill", pid_of(app)], check=True)
+    wait("the app to quit", lambda: pid_of(app) is None, 15)
+    print(f"    quit after {time.time() - asked:.1f} s")
+    reader.join(10)
+    page.close()
+    time.sleep(3)
+    check("quitting while it waits installs nothing and stays quit", pid_of(app) is None and hashlib.sha256(app.read_bytes()).hexdigest() == app_hash)
+    check("nothing is reported as failed later", not (cfg / "update.json").exists() and "installing update" not in log.read_text())
+
+    page = Page(driver, app)
+    download(page)
+    answer, reader = stream(150)
     before = pid_of(app)
-    page.click("#update-go")
-    wait("the question", lambda: page.js("return !document.querySelector('#ask').classList.contains('hidden')"))
-    page.click("#ask-buttons .primary")
-    page.said("还有 1 个回答没结束")
+    install(page)
     status, refused = request(f"{base}/v1/chat/completions", {**chat, "stream": False})
     check("a new request is told to try again", status == 503 and refused["error"]["code"] == "updating", refused)
     check("reading the model list still works", request(f"{base}/v1/models")[0] == 200)
@@ -234,7 +271,6 @@ def run(work, children):
     check("the running answer finished", answer["text"].rstrip().endswith("data: [DONE]") and "tok149 " in answer["text"])
 
     # 4. The app is replaced, starts again by itself and knows it.
-    log = cfg / "logs/app.log"
     wait("the restart", lambda: "to 9.0.0 is installed" in log.read_text())
     wait("the gateway of the new version", lambda: request(f"{base}/lmm/status")[0] == 200)
     check("the program was replaced", hashlib.sha256(app.read_bytes()).hexdigest() == new_hash)
@@ -242,6 +278,23 @@ def run(work, children):
     check("settings survived", theme() == "dark" and not (cfg / "update.json").exists())
     check("the models were stopped before the restart", request(f"{base}/lmm/models")[1] and "stopping models" in log.read_text())
     check("the new version answers", request(f"{base}/v1/chat/completions", {**chat, "stream": False})[0] == 200)
+    page.close()
+
+    # 5. "Don't wait" means it: the answer is cut off and the app restarts right away.
+    subprocess.run(["kill", pid_of(app)], check=True)
+    wait("the app to quit", lambda: pid_of(app) is None, 15)
+    publish("9.0.1", signed="9.0.1")
+    page = Page(driver, app)
+    download(page)
+    answer, reader = stream(3000)
+    before = pid_of(app)
+    install(page)
+    asked = time.time()
+    page.click("#update-go")
+    wait("the restart", lambda: pid_of(app) not in (None, before) and request(f"{base}/lmm/status")[0] == 200, 12)
+    reader.join(5)
+    check("without waiting it restarts at once", not reader.is_alive() and "[DONE]" not in answer["text"], f"after {time.time() - asked:.1f} s")
+    print(f"    restarted after {time.time() - asked:.1f} s")
     page.close()
     print("all passed")
 

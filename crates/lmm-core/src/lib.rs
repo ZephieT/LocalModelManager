@@ -32,6 +32,7 @@ pub mod updates;
 pub mod wizard;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -72,6 +73,9 @@ pub async fn compatible_gateway(mgr: &Manager) -> bool {
     status["version"] == env!("CARGO_PKG_VERSION") && status["config_dir"].as_str() == mgr.config_dir.to_str()
 }
 
+/// How long answers may still run after the app is told to quit, before the models stop.
+const ANSWER_GRACE: Duration = Duration::from_secs(3);
+
 /// Opens the gateway's listening socket.
 pub async fn bind(mgr: &Manager) -> Result<tokio::net::TcpListener> {
     let bind = "127.0.0.1";
@@ -98,6 +102,7 @@ pub async fn serve_on(
     let remotes = tokio::spawn(remote::watch(mgr.clone()));
     let app = server::router(mgr.clone());
     let mgr_for_shutdown = mgr.clone();
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
     let stop = async move {
         shutdown.await;
         // Open event streams never end by themselves; graceful shutdown waits for them.
@@ -105,10 +110,35 @@ pub async fn serve_on(
         lan.abort();
         remotes.abort();
         mgr_for_shutdown.sharing.lock().await.shutdown();
+        let _ = stopping.send(());
     };
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(stop).await?;
+    let server = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(stop);
+    let mut server = std::pin::pin!(async move { server.await });
+    let grace = async {
+        if stopped.await.is_err() {
+            return std::future::pending().await;
+        }
+        // An update has already waited for the answers, or the user chose not to.
+        if !mgr.gate.is_closed() {
+            tokio::time::sleep(ANSWER_GRACE).await;
+        }
+    };
+    let served = tokio::select! {
+        r = &mut server => Some(r),
+        () = grace => None,
+    };
+    // Stopping the models ends the answers that are still running. One that waits for a
+    // model must not start it now: nothing would stop that engine again.
+    mgr.no_more_loads();
     tracing::info!("stopping models");
     mgr.unload_all().await;
+    match served {
+        Some(r) => r?,
+        // The clients still get to read how their answers ended.
+        None => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+        }
+    }
     mgr.requests.finish().await;
     Ok(())
 }

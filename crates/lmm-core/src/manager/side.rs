@@ -289,6 +289,24 @@ impl Manager {
         Ok((Some((beside, longer)), ""))
     }
 
+    /// Unloads an idle embedding model that a chat model would push out anyway, before
+    /// `id` is tuned. Trials start beside what is loaded, so they would otherwise get
+    /// less room than loading the model does. `always` is for finding the longest context.
+    pub(crate) async fn make_way_for_tuning(&self, id: &str, params: &LoadParams, always: bool) -> Result<()> {
+        let _guard = self.load_lock.lock().await;
+        let budget = self.admission().await.budget;
+        let leaving = match self.arrange(id, params, 1, budget).await {
+            Ok(a) if always || a.note.as_ref().is_some_and(|n| n.state == "leaves") => self.loaded_side().await,
+            _ => return Ok(()),
+        };
+        for other in leaving {
+            if other != id && !self.is_pinned(&other).await && self.check_idle(std::slice::from_ref(&other)).await.is_ok() {
+                self.unload_locked(&other, true, "make_room").await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Memory to leave free for a pinned small embedding model that isn't loaded, when an
     /// engine for `id` starts outside the model list. What is loaded counts already.
     pub(crate) async fn missing_side_bytes(&self, id: &str) -> u64 {

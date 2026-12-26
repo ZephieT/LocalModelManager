@@ -4,6 +4,7 @@
 mod identity;
 mod update;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::menu::{Menu, MenuItem};
@@ -15,6 +16,22 @@ use tokio::sync::{oneshot, Mutex, Notify};
 struct Shutdown {
     signal: Arc<Notify>,
     done: Mutex<Option<oneshot::Receiver<()>>>,
+    /// The user or the system is ending the app, so an update must not start it again.
+    quitting: AtomicBool,
+}
+
+/// Notes that the app ends and calls off an update that waits to restart it.
+fn begin_quit(app: &tauri::AppHandle) {
+    if let Some(s) = app.try_state::<Shutdown>() {
+        s.quitting.store(true, Ordering::SeqCst);
+    }
+    if let Some(updates) = app.try_state::<update::Updates>() {
+        updates.call_off();
+    }
+}
+
+fn quitting(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Shutdown>().is_some_and(|s| s.quitting.load(Ordering::SeqCst))
 }
 
 fn show_main(app: &tauri::AppHandle) {
@@ -42,6 +59,7 @@ async fn stop_gateway(app: &tauri::AppHandle) {
 
 /// Stops every model the app started, then exits.
 fn quit(app: &tauri::AppHandle) {
+    begin_quit(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         stop_gateway(&app).await;
@@ -57,6 +75,7 @@ fn stop_models_before_exit(app: &tauri::AppHandle) {
     let Some(s) = app.try_state::<Shutdown>() else {
         return;
     };
+    begin_quit(app);
     // A tray quit in progress holds the lock while it waits; its own timeout covers the models.
     let Some(rx) = s.done.try_lock().ok().and_then(|mut done| done.take()) else {
         return;
@@ -165,7 +184,7 @@ pub fn run() {
             }
             let version = app.package_info().version.to_string();
             app.manage(update::Updates::new(gateway, &lmm_core::config::config_dir(), &version));
-            app.manage(Shutdown { signal, done: Mutex::new(Some(done_rx)) });
+            app.manage(Shutdown { signal, done: Mutex::new(Some(done_rx)), quitting: AtomicBool::new(false) });
 
             // `kill`, logging out or a terminal closing: stop the models before exiting,
             // the same as quitting from the tray.
@@ -195,6 +214,10 @@ pub fn run() {
                 .title("本地模型管理器")
                 .inner_size(1180.0, 780.0)
                 .min_inner_size(900.0, 600.0)
+                // The page may call this app's commands, so nothing else opens in its window.
+                .on_navigation(move |url| {
+                    url.as_str() == "about:blank" || (url.host_str() == Some("127.0.0.1") && url.port_or_known_default() == Some(port))
+                })
                 .transparent(true);
             #[cfg(target_os = "macos")]
             {

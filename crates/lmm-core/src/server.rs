@@ -1023,11 +1023,18 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
         Ok(up) => {
             let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             t.set_status(status.as_u16());
+            // Another manager says when to come back, for one while it updates.
+            let retry = up.headers().get(reqwest::header::RETRY_AFTER).filter(|_| !status.is_success());
+            let retry = retry.and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok());
             if remote && !status.is_success() {
                 let detail = tokio::time::timeout(FIRST_RESPONSE, up.json::<Value>()).await.ok().and_then(Result::ok);
                 t.fail("upstream rejected inference request");
                 t.finish();
-                return remote_rejection(status, detail.as_ref());
+                let mut resp = remote_rejection(status, detail.as_ref());
+                if let Some(v) = retry {
+                    resp.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+                return resp;
             }
             let ct = up
                 .headers()
@@ -1112,6 +1119,9 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
             *resp.status_mut() = status;
             resp.headers_mut().insert(header::CONTENT_TYPE, ct);
             resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if let Some(v) = retry {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
             resp
         }
     }

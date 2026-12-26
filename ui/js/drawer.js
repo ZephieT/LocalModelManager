@@ -102,7 +102,10 @@ function renderTestChat() {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
         body: JSON.stringify({ prompt: prompt.value.trim(), effort: level.value || null }),
       });
-      if (!response.ok) throw new Error(accessError(response.status));
+      if (!response.ok) {
+        const { error } = await response.json().catch(() => ({}));
+        throw new Error(error?.code === "updating" ? "应用正要重启安装更新，请稍后再试。" : accessError(response.status));
+      }
       const load = fmtMs(Number(response.headers.get("x-lmm-load-ms")));
       status.textContent = `等待就绪 ${load}，正在生成…`;
       output.hidden = false;
