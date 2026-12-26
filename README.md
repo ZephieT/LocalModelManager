@@ -375,6 +375,7 @@ Open WebUI 可安装[会话模式过滤器](tools/open-webui/README.md)，按管
 | 家庭设备无法连接 | 确认设备在同一可信网络，使用共享卡片当前显示的地址。检查防火墙是否允许应用接收入站连接。Windows 上共享卡片会提示防火墙有没有放行，并给出步骤 |
 | 配对码连不上 | 确认共享端的配对窗口还开着、没有过期，地址用窗口里列出的。提示“没有支持配对码的 Local Model Manager”时，核对地址和端口，共享端需要 1.2 或更高版本 |
 | 打开了 Tailscale 却没有地址 | 确认 Tailscale 已连接。macOS 上需要 Tailscale 分配了 IPv6 地址（默认会分配） |
+| 在 Mac 上连不上本机自己的 Tailscale IPv6 地址（`fd7a:` 开头） | 这是 macOS 上 Tailscale 的已知问题，不是共享没打开。本机请用 `127.0.0.1`，其他设备优先用 `100.` 开头的 Tailscale 地址 |
 | 找不到 Local Model Manager (LAN) | 直连请选 LiteLLM。使用可选插件时，确认接收端插件目录下的文件名是 `lmm-remote.js`，执行 `/reload` |
 | OpenCode 仍显示通用三档 | LiteLLM 请使用以 `/opencode` 结尾的地址，在模型列表里选档。插件选 `lmm-remote/` 下的模型。双管理器选 `lmm/` 下的模型，检查接收端自动同步状态并执行 `/reload` |
 | 远程列表为空 | 检查共享端版本与勾选的模型。插件仅支持共享卡片上的 HTTP 地址（私有 IPv4、Tailscale、私有 IPv6）。若更换了地址或密钥，请重新连接并等待一次刷新 |

@@ -838,6 +838,20 @@ def reach(url, key=None):
         return 0
 
 
+def cut_off(url):
+    """Whether this computer can't connect to its own address at all, whatever listens there.
+    Tailscale on macOS is known for it with its IPv6 address, while other devices get through."""
+    ip = urllib.parse.urlsplit(url).hostname
+    try:
+        with socket.create_server((ip, 0), family=socket.AF_INET6 if ":" in ip else socket.AF_INET) as s:
+            socket.create_connection((ip, s.getsockname()[1]), 5).close()
+        return False
+    except (socket.timeout, TimeoutError):  # two classes before Python 3.10
+        return True
+    except OSError:
+        return False
+
+
 def t_networks(p):
     old = get("/lmm/sharing")
     if old["tailscale"] or old["ipv6"]:
@@ -850,11 +864,17 @@ def t_networks(p):
                 rec(33, "SKIP" if code in sh["errors"] else "FAIL", f"没找到 {name} 地址，提示 {code if code in sh['errors'] else sh['errors']}")
                 continue
             # From this computer to its own address: the source is an address of the same network.
-            got = [(reach(u, key), reach(u)) for u in by[net]]
+            got = {u: (reach(u, key), reach(u)) for u in by[net]}
+            for u in [u for u, g in got.items() if g == (0, 0) and cut_off(u)]:
+                del got[u]
+                kind = "IPv6" if "[" in u else "IPv4"
+                rec(33, "SKIP", f"{name} 的 {kind} 地址从本机连不上，换成一个空的测试服务也一样，和管理器无关，要用另一台设备测")
+            if not got:
+                continue
             call("/lmm/sharing", {"enabled": True, net: False}, "PUT")
-            closed = wait(lambda: all(reach(u, key) == 0 for u in by[net]), 10)
-            check(33, all(g == (200, 401) for g in got) and closed and all(reach(u, key) == 200 for u in by["lan"]),
-                  f"{name}：{len(got)} 个地址带密钥能用、不带密钥 401，关掉开关后连不上，局域网不受影响", f"{name}：{got}，关掉后{'连不上' if closed else '还能连'}")
+            closed = wait(lambda: all(reach(u, key) == 0 for u in got), 10)
+            check(33, all(g == (200, 401) for g in got.values()) and closed and all(reach(u, key) == 200 for u in by["lan"]),
+                  f"{name}：{len(got)} 个地址带密钥能用、不带密钥 401，关掉开关后连不上，局域网不受影响", f"{name}：{list(got.values())}，关掉后{'连不上' if closed else '还能连'}")
 
 
 def t_pair(p):
