@@ -372,6 +372,8 @@ pub struct Manager {
     pub events: crate::events::Events,
     /// Who used which model, how much and how fast; read by `/lmm/usage` and the monitor.
     pub requests: crate::requests::RequestLog,
+    /// Closed while an in-app update waits to restart the app.
+    pub gate: crate::drain::Gate,
     job_seq: AtomicU64,
     /// When this manager process started, as the OS reports it (written to running.json).
     own_start: u64,
@@ -445,6 +447,7 @@ impl Manager {
             http,
             events: crate::events::Events::new(),
             requests,
+            gate: Default::default(),
             job_seq: AtomicU64::new(1),
             own_start: tokio::task::spawn_blocking(crate::orphans::own_start).await.unwrap_or(0),
             strays: Default::default(),
@@ -1966,6 +1969,7 @@ pub(crate) mod tests {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             events: crate::events::Events::new(),
             requests: crate::requests::RequestLog::in_memory(),
+            gate: Default::default(),
             job_seq: AtomicU64::new(1),
             own_start: 0,
             strays: Default::default(),

@@ -1,6 +1,9 @@
 //! Desktop shell: runs the Local Model Manager core in-process and shows its web
 //! UI in a native window with a translucent (vibrancy / Mica) background.
 
+mod identity;
+mod update;
+
 use std::sync::Arc;
 
 use tauri::menu::{Menu, MenuItem};
@@ -22,18 +25,26 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// Stops the gateway and every model the app started.
+async fn stop_gateway(app: &tauri::AppHandle) {
+    let Some(s) = app.try_state::<Shutdown>() else {
+        return;
+    };
+    s.signal.notify_one();
+    // Held while waiting, so a second quit waits for the first instead of exiting early.
+    let mut done = s.done.lock().await;
+    if let Some(rx) = done.take() {
+        // Models stop together, each with up to 15 seconds to exit politely; an
+        // engine still running after this is stopped by its watcher.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), rx).await;
+    }
+}
+
 /// Stops every model the app started, then exits.
 fn quit(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Some(s) = app.try_state::<Shutdown>() {
-            s.signal.notify_one();
-            if let Some(rx) = s.done.lock().await.take() {
-                // Models stop together, each with up to 15 seconds to exit politely; an
-                // engine still running after this is stopped by its watcher.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(30), rx).await;
-            }
-        }
+        stop_gateway(&app).await;
         app.exit(0);
     });
 }
@@ -99,14 +110,27 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            update::update_state,
+            update::update_check,
+            update::update_download,
+            update::update_install,
+            update::update_cancel,
+            update::update_now,
+        ])
         .setup(|app| {
             // An old daemon may still expose management on every interface.
             // Never silently attach a new shell to an incompatible gateway.
             let signal = Arc::new(Notify::new());
             let (done_tx, done_rx) = oneshot::channel();
-            let port = tauri::async_runtime::block_on(async {
+            let started = tauri::async_runtime::block_on(async {
                 let mgr = lmm_core::Manager::new(lmm_core::config::config_dir()).await?;
-                let port = mgr.config.read().await.gateway_port;
+                let (port, theme) = {
+                    let config = mgr.config.read().await;
+                    (config.gateway_port, config.ui.theme.clone())
+                };
+                let mut gateway = Some(mgr.clone());
                 match lmm_core::bind(&mgr).await {
                     Ok(listener) => {
                         let sig = signal.clone();
@@ -123,11 +147,12 @@ pub fn run() {
                         if !lmm_core::compatible_gateway(&mgr).await {
                             return anyhow::Ok(None);
                         }
+                        gateway = None;
                     }
                 }
-                anyhow::Ok(Some(port))
+                anyhow::Ok(Some((port, theme, gateway)))
             })?;
-            let Some(port) = port else {
+            let Some((port, theme, gateway)) = started else {
                 let handle = app.handle().clone();
                 app.dialog()
                     .message("本机网关启动失败。请退出旧版管理器或检查端口占用后重试。")
@@ -135,6 +160,11 @@ pub fn run() {
                     .show(move |_| handle.exit(1));
                 return Ok(());
             };
+            if theme.is_none() {
+                identity::carry_over_storage(&app.config().identifier);
+            }
+            let version = app.package_info().version.to_string();
+            app.manage(update::Updates::new(gateway, &lmm_core::config::config_dir(), &version));
             app.manage(Shutdown { signal, done: Mutex::new(Some(done_rx)) });
 
             // `kill`, logging out or a terminal closing: stop the models before exiting,

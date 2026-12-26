@@ -11,6 +11,7 @@ bytes.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 getrandom = "0.3"
+http-body = "1"
 jsonc-parser = { version = "0.34", features = ["serde_json"] }
 subtle = "2"
 reqwest.workspace = true

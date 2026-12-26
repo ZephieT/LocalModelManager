@@ -89,6 +89,7 @@ pub(crate) fn lan_router(mgr: Shared) -> Router {
         // its LiteLLM discovery adds /v1 to the same URL.
         .route("/opencode/chat/completions", post(variant_chat))
         .layer(DefaultBodyLimit::max(GATEWAY_BODY_LIMIT))
+        .route_layer(middleware::from_fn_with_state(mgr.clone(), crate::drain::gate))
         .route_layer(middleware::from_fn_with_state(mgr.clone(), lan_guard))
         .with_state(mgr)
 }
@@ -164,6 +165,7 @@ pub fn router(mgr: Shared) -> Router {
         .merge(tune::api::routes())
         .merge(crate::requests::routes())
         .merge(ui)
+        .layer(middleware::from_fn_with_state(mgr.clone(), crate::drain::gate))
         .layer(middleware::from_fn_with_state(mgr.clone(), guard))
         .with_state(mgr)
 }
@@ -182,6 +184,7 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("connect.js", include_str!("../../../ui/js/connect.js")),
     ("engines.js", include_str!("../../../ui/js/engines.js")),
     ("system.js", include_str!("../../../ui/js/system.js")),
+    ("update.js", include_str!("../../../ui/js/update.js")),
     ("main.js", include_str!("../../../ui/js/main.js")),
 ];
 
