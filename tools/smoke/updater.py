@@ -3,11 +3,12 @@
 
   tools/smoke/updater.py
 
-Builds the desktop shell three times (old identifier, current, "9.0.0"), signs the last
+Builds the desktop shell (old identifier, current, "9.0.0"), signs the last
 one with a throw-away key and serves it from this machine. Then it drives the app's own
 page: the theme saved under the old identifier is still there, a package with a wrong
 signature is refused, and the update waits for a running answer before it restarts.
 Quitting while it waits installs nothing, and "don't wait" cuts the answer off at once.
+A fourth build keeps the public key from tauri.conf.json and refuses the throw-away one.
 
 Everything runs in a temporary folder with the fake engine. Needs webkit2gtk-4.1,
 WebKitWebDriver (webkit2gtk-driver), xvfb and the Tauri CLI (`cargo tauri`, or TAURI_CLI).
@@ -131,7 +132,7 @@ def run(work, children):
     site = f"http://127.0.0.1:{free_port()}"
     updater = {"pubkey": key.with_suffix(".key.pub").read_text().strip(), "endpoints": [f"{site}/latest.json"], "dangerousInsecureTransportProtocol": True}
 
-    def build(name, **overrides):
+    def build(name, updater=updater, **overrides):
         print(f"building {name}", flush=True)
         config = json.dumps({**overrides, "plugins": {"updater": updater}})
         cargo = ["cargo", "build", "-q", "--locked", "-p", "local-model-manager-app"]
@@ -142,6 +143,7 @@ def run(work, children):
     old = build("old", identifier="dev.localmodelmanager.app")
     new = build("LMM-9.0.0", version="9.0.0")
     app = build("LMM.AppImage")
+    shipped = build("shipped", {k: v for k, v in updater.items() if k != "pubkey"})
     app_hash, new_hash = (hashlib.sha256(p.read_bytes()).hexdigest() for p in (app, new))
     shutil.move(new, served / "app")
 
@@ -295,6 +297,19 @@ def run(work, children):
     reader.join(5)
     check("without waiting it restarts at once", not reader.is_alive() and "[DONE]" not in answer["text"], f"after {time.time() - asked:.1f} s")
     print(f"    restarted after {time.time() - asked:.1f} s")
+    page.close()
+
+    # 6. With the key a release ships with, only its owner's packages are taken.
+    subprocess.run(["kill", pid_of(app)], check=True)
+    wait("the app to quit", lambda: pid_of(app) is None, 15)
+    publish("9.0.2", signed="9.0.2")
+    page = Page(driver, shipped)
+    page.js("location.hash = '#system'")
+    page.click("#check-update")
+    page.said("发现新版本 v9.0.2")
+    page.click("#update-go")
+    page.said("没有通过签名校验")
+    check("the key in tauri.conf.json is in use and refuses a package signed with another one", True)
     page.close()
     print("all passed")
 

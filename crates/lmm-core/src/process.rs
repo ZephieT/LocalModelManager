@@ -342,11 +342,11 @@ pub fn free_port(start: u16, taken: &[u16]) -> Result<u16> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[cfg(unix)]
-    fn shell(script: &str, fatal: &[&str]) -> LaunchSpec {
+    pub(crate) fn shell(script: &str, fatal: &[&str]) -> LaunchSpec {
         LaunchSpec {
             shared_model: None,
             engine_id: "test".into(),

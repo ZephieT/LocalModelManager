@@ -1447,11 +1447,11 @@ impl Manager {
         Ok(())
     }
 
-    pub async fn unload(&self, id: &str) -> Result<()> {
+    pub async fn unload(self: &Arc<Self>, id: &str) -> Result<()> {
         self.unload_with_confirmation(id, false).await
     }
 
-    pub async fn unload_with_confirmation(&self, id: &str, force: bool) -> Result<()> {
+    pub async fn unload_with_confirmation(self: &Arc<Self>, id: &str, force: bool) -> Result<()> {
         let _g = self.load_lock.lock().await;
         if !force {
             self.check_idle(&[id.to_owned()]).await?;
@@ -1461,11 +1461,17 @@ impl Manager {
 
     /// Unload with load_lock held and the entire victim set checked. `reason` goes
     /// into the `model_unloaded` event: user, replaced, make_room, idle, keep_alive or client_request.
-    async fn unload_locked(&self, id: &str, notify: bool, reason: &'static str) -> Result<()> {
+    async fn unload_locked(self: &Arc<Self>, id: &str, notify: bool, reason: &'static str) -> Result<()> {
         self.unload_locked_with(id, notify, reason, None).await
     }
 
-    async fn unload_locked_with(&self, id: &str, notify: bool, reason: &'static str, data: Option<serde_json::Value>) -> Result<()> {
+    async fn unload_locked_with(
+        self: &Arc<Self>,
+        id: &str,
+        notify: bool,
+        reason: &'static str,
+        data: Option<serde_json::Value>,
+    ) -> Result<()> {
         let inst = self.instances.read().await.get(id).cloned().ok_or_else(|| anyhow!("{id} is not loaded"))?;
         if !inst.managed {
             bail!("{id} runs in another program; stop it there");
@@ -1473,16 +1479,28 @@ impl Manager {
         *inst.state.write().await = InstanceState::Stopping;
         self.events
             .emit(Draft { data: data.clone(), ..Draft::new("model_unloading", format!("{id} is stopping")).model(id).reason(reason) });
-        if let Some(p) = &inst.proc_ {
-            self.stop_engine(p, Duration::from_secs(15)).await;
-        }
-        self.instances.write().await.remove(id);
-        self.save_running().await;
-        if notify {
-            self.clients_changed.notify_one();
-        }
-        self.events.emit(Draft { data, ..Draft::new("model_unloaded", unload_message(id, reason)).model(id).reason(reason) });
-        Ok(())
+        // On its own: the request that asked for this ends when its client goes away, and
+        // the model would stay "stopping" for good.
+        let (me, id) = (self.clone(), id.to_string());
+        let stopped = tokio::spawn(async move {
+            if let Some(p) = &inst.proc_ {
+                me.stop_engine(p, Duration::from_secs(15)).await;
+            }
+            {
+                let mut instances = me.instances.write().await;
+                // Someone else may have finished this, and even loaded the model again.
+                if !instances.get(&id).is_some_and(|now| Arc::ptr_eq(now, &inst)) {
+                    return;
+                }
+                instances.remove(&id);
+            }
+            me.save_running().await;
+            if notify {
+                me.clients_changed.notify_one();
+            }
+            me.events.emit(Draft { data, ..Draft::new("model_unloaded", unload_message(&id, reason)).model(&id).reason(reason) });
+        });
+        stopped.await.map_err(|e| anyhow!("stopping the model failed: {e}"))
     }
 
     /// Stops an engine. Every stop goes through here, so the next launch can tell how
@@ -1859,9 +1877,15 @@ impl Manager {
             if !remote && found.is_none() {
                 found = self.by_upstream_name(model).await;
             }
+            // Unloads hold the lock, so this one's request was given up half-way. Loading waits
+            // for the old engine to end.
+            let stopping = match &found {
+                Some(i) => *i.state.read().await == InstanceState::Stopping,
+                None => false,
+            };
             let inst = match found {
                 Some(i) if remote && i.shared_model != shared => return Err(ModelUnavailable.into()),
-                Some(i) if !i.failed.load(Ordering::Relaxed) => i,
+                Some(i) if !stopping && !i.failed.load(Ordering::Relaxed) => i,
                 _ => {
                     if (!remote && !self.config.read().await.auto_load) || self.entry(model).await.is_none() {
                         return Err(ModelUnavailable.into());

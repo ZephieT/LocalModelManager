@@ -268,6 +268,41 @@ async fn a_switch_waits_for_the_answer_to_end() {
     assert!(start.elapsed() < Duration::from_millis(500));
 }
 
+/// The client of the request that switches models goes away while the old engine is still
+/// ending. The old model must not stay "stopping" and refuse every request from then on.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_switch_whose_client_leaves_still_finishes_the_unload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = with_loaded(dir.path(), &[]).await;
+    let spec = crate::process::tests::shell("trap 'sleep 1; exit 0' INT; echo up; while :; do sleep 0.1; done", &[]);
+    let engine = crate::process::spawn(&spec).unwrap();
+    let mut old = Arc::try_unwrap(loaded("a", GIB, 0, GIB, 0)).ok().unwrap();
+    old.proc_ = Some(engine.clone());
+    mgr.instances.write().await.insert("a".into(), Arc::new(old));
+    while !engine.logs.tail(5).iter().any(|l| l == "up") {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let gone = tokio::time::timeout(Duration::from_millis(300), mgr.unload("a")).await;
+    assert!(gone.is_err(), "the engine takes a second to end");
+    assert_eq!(*instance(&mgr, "a").await.state.read().await, InstanceState::Stopping);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(loaded_ids(&mgr).await, [] as [&str; 0]);
+    assert_eq!(unloads(&mgr).len(), 1);
+}
+
+/// A request for the model that is still ending starts it again instead of failing.
+#[tokio::test]
+async fn a_request_for_a_model_that_is_stopping_loads_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = with_loaded(dir.path(), &[("big", 0)]).await;
+    *instance(&mgr, "big").await.state.write().await = InstanceState::Stopping;
+    // As far as the engine this test doesn't have.
+    let err = mgr.instance_for("big", false).await.err().unwrap();
+    assert!(err.to_string().contains("engine executable is missing"), "{err}");
+}
+
 #[tokio::test]
 async fn an_ollama_unload_request_respects_pins_and_running_answers() {
     let dir = tempfile::tempdir().unwrap();

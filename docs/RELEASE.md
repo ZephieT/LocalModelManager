@@ -52,7 +52,9 @@ cargo tauri signer sign -f <备份的私钥> /tmp/lmm-key-check && rm /tmp/lmm-k
 
 ### 填公钥
 
-把 `local-model-manager.key.pub` 的整行内容填进 `app/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，随代码提交。之后打的包才能更新自己。
+正式公钥已经填好，密钥编号 `04A7AE9D9C1B2304`，在 `app/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。**发出带它的版本后不要再换**：装着旧公钥的版本会拒绝用新私钥签的包。
+
+真要换的话，把新的 `local-model-manager.key.pub` 整行内容填进去，随代码提交，再让所有人手动安装一次。
 
 ## 每次发版
 

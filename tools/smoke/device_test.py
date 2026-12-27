@@ -2,7 +2,7 @@
 """发版前的真机测试：用真的引擎、模型和桌面窗口跑一遍主要功能。只用 Python 标准库，主要给 Mac 用。
 
     cargo build --release --locked -p modeld -p local-model-manager-app
-    python3 tools/smoke/device_test.py              # 全部，约 10 分钟
+    python3 tools/smoke/device_test.py              # 全部，约 15 分钟
     python3 tools/smoke/device_test.py --only 16,17 # 只跑几项，编号见 NAMES
 
 不碰正式配置：配置复制到临时目录，端口用 11600 到 11602，结束时核对原件的校验和并删除副本。
@@ -22,6 +22,7 @@ ap.add_argument("--profile", default="release", choices=["release", "debug"])
 ap.add_argument("--installed", default="/Applications/Local Model Manager.app")
 ap.add_argument("--no-app", action="store_true", help="跳过桌面窗口部分")
 ap.add_argument("--trials", type=int, default=4)
+ap.add_argument("--fetch-embedding", action="store_true", help="电脑上没有小嵌入模型时，下载 nomic-embed-text（约 84 MB）到临时目录，测完删掉")
 A = ap.parse_args()
 ONLY = {int(x) for x in A.only.split(",") if x}
 REPO, SRC = pathlib.Path(A.repo), pathlib.Path(A.src)
@@ -42,7 +43,8 @@ NAMES = {
     0: "收尾", 1: "带着模型退出", 2: "自动加载时界面马上刷新", 3: "隐藏窗口时不轮询", 8: "主题重开后保持", 9: "旧配置直接能用", 10: "模型文件改名",
     12: "家庭共享上的 Claude Code 请求", 13: "接口和配置版本", 14: "提示缓存的估算", 15: "别的程序里的模型", 16: "切换模型时的启动命令", 17: "自动调参和页面排版",
     18: "取消调参", 19: "调参中途退出", 20: "keep_alive 0", 21: "闲置倒计时和钉住", 22: "换模型时等待", 23: "嵌入接口", 24: "不流式请求的速度", 25: "用量记录",
-    32: "嵌入模型和聊天模型同时驻留", 33: "Tailscale 和 IPv6 共享", 34: "配对码",
+    32: "嵌入模型和聊天模型同时驻留", 33: "Tailscale 和 IPv6 共享", 34: "配对码", 36: "真的替换应用", 37: "换标识后保留主题",
+    38: "回答到一半时退出", 40: "换模型途中取消请求",
 }
 
 
@@ -652,6 +654,24 @@ def t_residency(p, ev):
         call("/lmm/settings", {"residency": {"idle_unload_minutes": old}}, "PUT")
 
 
+def t_give_up(p):
+    """The client of a switch goes away while the old engine is still ending."""
+    if not (p.a and p.b):
+        return rec(40, "SKIP", "放得下的模型不足两个")
+    unload_all()
+    load(p.a)
+    state = lambda: (models()[p.a]["instance"] or {}).get("state")
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+    c.request("POST", "/v1/chat/completions", json.dumps({"model": p.b, "max_tokens": 4, "messages": [{"role": "user", "content": "1"}]}),
+              {"Content-Type": "application/json"})
+    caught = wait(lambda: state() != "ready", 20, 0.005) and state() == "stopping"
+    c.sock.shutdown(socket.SHUT_RDWR)
+    c.close()
+    gone = wait(lambda: state() != "stopping", 20)
+    s, _, d = chat(p.a, n=4)
+    check(40, gone and s == 200, "取消后旧模型正常卸载，再请求它能重新加载" + ("" if caught else "（引擎退得太快，没卡在要测的那一刻）"), f"旧模型停在 {state()}，再请求它返回 {s} {str(d)[:200]}")
+
+
 def t_wait(p):
     if not (p.a and p.b):
         return rec(22, "SKIP", "放得下的模型不足两个")
@@ -692,8 +712,39 @@ def t_embed(p):
     unload_all()
 
 
+EMBEDDING = "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf"
+
+
+def small_embeddings():
+    return [m for m in models().values() if m.get("embedding") and m["size_bytes"] < 1.5 * GIB]
+
+
+def fetch_embedding():
+    """Into the copy's own folder, which goes away with it. Checked against the hash the site names."""
+    folder = T / "embedding"
+    folder.mkdir()
+    f = folder / EMBEDDING.rsplit("/", 1)[1]
+    head = subprocess.run(["curl", "-sfI", "-m", "30", EMBEDDING], capture_output=True, text=True).stdout
+    want_hash = re.search(r'(?im)^x-linked-etag:\s*"?([0-9a-f]{64})', head)
+    if not want_hash or subprocess.run(["curl", "-sfL", "-m", "600", "-o", f, EMBEDDING]).returncode:
+        raise RuntimeError("下载不了嵌入模型")
+    if hashlib.sha256(f.read_bytes()).hexdigest() != want_hash[1]:
+        f.unlink()
+        raise RuntimeError("嵌入模型的校验和不对，已删掉")
+    s, _, d = call("/lmm/model-dirs", {"action": "add", "path": str(folder)})
+    if s != 200:
+        raise RuntimeError(f"加不了模型目录：{s} {str(d)[:200]}")
+    wait(small_embeddings, 20)
+
+
 def t_beside(p):
-    small = [m for m in models().values() if m.get("embedding") and m["size_bytes"] < 1.5 * GIB]
+    small = small_embeddings()
+    if not small and A.fetch_embedding:
+        try:
+            fetch_embedding()
+        except RuntimeError as e:
+            return rec(32, "SKIP", str(e))
+        small = small_embeddings()
     if not small:
         return rec(32, "SKIP", "这台电脑上没有小于 1.5 GiB 的嵌入模型（GGUF）")
     e = min(small, key=lambda m: m["size_bytes"])["id"]
@@ -701,7 +752,7 @@ def t_beside(p):
     ctx = lambda: re.search(r" -c (\d+)", call(path_of(p.a) + "/preview", {})[2]["command_line"])
     alone = ctx()
     s1, _, d = chat(p.a, n=8)
-    s2, _, v = call("/api/embed", {"model": e, "input": ["今天天气很好", "外面阳光明媚", "数据库连接失败"]})
+    s2, _, v = call("/api/embed", {"model": e, "input": ["The weather is lovely today", "It is sunny and warm outside", "The database connection failed"]})
     if s1 != 200 or s2 != 200:
         return check(32, False, "", f"聊天 {s1} {str(d)[:200]}；嵌入 {s2} {str(v)[:200]}")
     dot = lambda a, b: sum(x * y for x, y in zip(a, b)) / (sum(x * x for x in a) * sum(y * y for y in b)) ** 0.5
@@ -717,6 +768,9 @@ def t_beside(p):
     est = now.get(e, {}).get("est_memory_bytes") or 0
     note = f"{e} 实测 {held / GIB:.2f} GiB，估算 {est / GIB:.2f} GiB；意思相近的两句 {near:.2f}，不相关的 {far:.2f}"
     check(32, same and (near > far or not MAC), f"轮流用了三次都没换模型。{note}", f"加载着的：{sorted(now)}。{note}")
+    if p.splash:
+        slot = call(path_of(p.splash) + "/preview", {})[2].get("embedding_slot")
+        notes.append(f"{p.splash} 的预览怎么说嵌入模型：{json.dumps(slot, ensure_ascii=False)}")
     beside = ctx()
     check(32, (alone and alone[1]) == (beside and beside[1]), "嵌入模型留着时，聊天模型预览的上下文和单独加载时一样", f"-c {alone and alone[1]} → {beside and beside[1]}")
     unload_all()
@@ -802,6 +856,20 @@ def reach(url, key=None):
         return 0
 
 
+def cut_off(url):
+    """Whether this computer can't connect to its own address at all, whatever listens there.
+    Tailscale on macOS is known for it with its IPv6 address, while other devices get through."""
+    ip = urllib.parse.urlsplit(url).hostname
+    try:
+        with socket.create_server((ip, 0), family=socket.AF_INET6 if ":" in ip else socket.AF_INET) as s:
+            socket.create_connection((ip, s.getsockname()[1]), 5).close()
+        return False
+    except (socket.timeout, TimeoutError):  # two classes before Python 3.10
+        return True
+    except OSError:
+        return False
+
+
 def t_networks(p):
     old = get("/lmm/sharing")
     if old["tailscale"] or old["ipv6"]:
@@ -814,11 +882,17 @@ def t_networks(p):
                 rec(33, "SKIP" if code in sh["errors"] else "FAIL", f"没找到 {name} 地址，提示 {code if code in sh['errors'] else sh['errors']}")
                 continue
             # From this computer to its own address: the source is an address of the same network.
-            got = [(reach(u, key), reach(u)) for u in by[net]]
+            got = {u: (reach(u, key), reach(u)) for u in by[net]}
+            for u in [u for u, g in got.items() if g == (0, 0) and cut_off(u)]:
+                del got[u]
+                kind = "IPv6" if "[" in u else "IPv4"
+                rec(33, "SKIP", f"{name} 的 {kind} 地址从本机连不上，换成一个空的测试服务也一样，和管理器无关，要用另一台设备测")
+            if not got:
+                continue
             call("/lmm/sharing", {"enabled": True, net: False}, "PUT")
-            closed = wait(lambda: all(reach(u, key) == 0 for u in by[net]), 10)
-            check(33, all(g == (200, 401) for g in got) and closed and all(reach(u, key) == 200 for u in by["lan"]),
-                  f"{name}：{len(got)} 个地址带密钥能用、不带密钥 401，关掉开关后连不上，局域网不受影响", f"{name}：{got}，关掉后{'连不上' if closed else '还能连'}")
+            closed = wait(lambda: all(reach(u, key) == 0 for u in got), 10)
+            check(33, all(g == (200, 401) for g in got.values()) and closed and all(reach(u, key) == 200 for u in by["lan"]),
+                  f"{name}：{len(got)} 个地址带密钥能用、不带密钥 401，关掉开关后连不上，局域网不受影响", f"{name}：{list(got.values())}，关掉后{'连不上' if closed else '还能连'}")
 
 
 def t_pair(p):
@@ -1221,6 +1295,20 @@ def t_quit(p):
             wait(lambda: get("/lmm/status"), 60)
             u = get("/lmm/usage")
             check(25, u["totals"]["requests"] == before + 1 > 1 and u["retention"]["saved"], f"用量页：重启后 {u['totals']['requests']} 条请求都在，{len(u['by_model'])} 个模型，{len(u['by_device'])} 个来源", f"重启前 {before + 1}，重启后 {u['totals']['requests']}，{u['retention']}")
+        if want(38):
+            time.sleep(2)
+            chat(p.a, n=8)
+            s = Stream(p.a, "从 1 数到 2000，每个数字单独一行，不要停。", 4000)
+            wait(lambda: s.first, 60)
+            time.sleep(1)
+            t = time.time()
+            app_do(app.pid, "quit")
+            gone = wait(lambda: not alive(app), 60, 0.05)
+            took = time.time() - t
+            left = engines_on()
+            check(38, bool(gone) and took < 10 and not left, f"回答到一半时退出：{took:.1f} 秒，没有残留引擎（以前要等 20 秒）", f"退出 {bool(gone)} {took:.1f} 秒，残留 {len(left)}，流 {s.pieces} 段 {s.error}")
+            app = shell()
+            wait(lambda: get("/lmm/status"), 60)
         if want(19):
             time.sleep(2)
             jid, n = begin_tune(p)
@@ -1244,6 +1332,28 @@ def t_quit(p):
                 stop(app, signal.SIGTERM)
 
 
+def t_update(p):
+    """The real .app, in a build of its own: from the old identifier's theme to an installed update."""
+    cli = subprocess.run(["cargo", "tauri", "--version"], capture_output=True, text=True, cwd=REPO).stdout.strip() if MAC else ""
+    version = [int(n) for n in re.findall(r"\d+", cli)[:2]]
+    if version < [2, 13]:
+        return rec(36, "SKIP", f"要在 Mac 上跑，还要 Tauri CLI 2.13 以上（现在是 {cli or '没有'}）")
+    # The theme of 1.1.1 is stored per address, port included, so this needs the port it used.
+    with socket.socket() as s:
+        own = [] if s.connect_ex(("127.0.0.1", 11500)) == 0 else ["--port", "11500"]
+    log = NOTES / "update.log"
+    with log.open("w") as f:
+        done = subprocess.run([sys.executable, REPO / "tools/release/try_update.py", "--auto", *own], stdout=f, stderr=subprocess.STDOUT, timeout=1800)
+    lines = log.read_text(errors="replace").splitlines()
+    said = [l for l in lines if l.startswith(("ok: ", "FAIL: "))]
+    check(36, done.returncode == 0, "下载、校验、替换、重启都成功：" + "；".join(said), "；".join(said) or "看 ~/lmm-device-test/update.log：" + " | ".join(lines[-12:])[-900:])
+    info = {l[6:].split("=", 1)[0]: l.split("=", 1)[1] for l in lines if l.startswith("info: ") and "=" in l}
+    if own and info.get("copied") == "True" and info.get("theme") not in (None, "None"):
+        rec(37, "PASS", f"旧标识下的网页存储复制过来了，主题 {info['theme']} 也进了新配置")
+    else:
+        rec(37, "SKIP", f"没法判断：{info}（旧版没选过主题、或没有旧存储时就是这样）")
+
+
 # ---- clean-up ----
 RESIDUE = [HOME / "Library" / d / "local-model-manager" for d in ("WebKit", "Caches", "HTTPStorages")]
 
@@ -1264,6 +1374,9 @@ def cleanup():
             bad.append(f"{f.name} 有变化")
     if STATE.get("webui") and webui_config(STATE["webui"][0]) != STATE["webui"][1]:
         bad.append("Open WebUI 设置有变化")
+    if MAC:
+        # Set for the test build only; the installed app would otherwise open the wrong settings.
+        subprocess.run(["launchctl", "unsetenv", "LMM_CONFIG_DIR"], check=False)
     for d in (T, T2, XDG):
         shutil.rmtree(d, ignore_errors=True)
     for d in STATE.get("residue", []):
@@ -1333,6 +1446,7 @@ def main():
         step([16], t_switch, p)
         step([21], t_residency, p, ev)
         step([22], t_wait, p)
+        step([40], t_give_up, p)
         step([24, 17], t_speed, p)
         step([12], t_lan)
         step([23], t_embed, p)
@@ -1349,7 +1463,8 @@ def main():
         say("modeld 退出用时", f"{stop(d):.1f} 秒")
         if not A.no_app:
             step([3, 2, 8, 17, 21, 25], t_window, p)
-            step([1, 19, 25], t_quit, p)
+            step([1, 19, 25, 38], t_quit, p)
+            step([36, 37], t_update, p)
     except (Exception, SystemExit, KeyboardInterrupt) as e:
         rec(0, "FAIL", f"测试中断：{e!r}"[:700])
         traceback.print_exc()

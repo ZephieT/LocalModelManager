@@ -346,7 +346,7 @@ impl Manager {
 
     /// An Ollama client asked to unload a model (`keep_alive: 0` without a prompt).
     /// A model that isn't loaded is left alone and counts as done.
-    pub(crate) async fn release(&self, id: &str, caller: &Caller) -> Result<()> {
+    pub(crate) async fn release(self: &Arc<Self>, id: &str, caller: &Caller) -> Result<()> {
         let id = &self.resolve_id(id).await;
         let _guard = self.load_lock.lock().await;
         if matches!(caller, Caller::Remote(_)) && crate::sharing::approved(self, id).await.is_none() {
@@ -415,7 +415,7 @@ impl Manager {
         }
     }
 
-    async fn sweep_idle(&self) {
+    async fn sweep_idle(self: &Arc<Self>) {
         let list: Vec<Arc<Instance>> = self.instances.read().await.values().filter(|i| i.managed).cloned().collect();
         for i in list {
             if !self.idle_deadline(&i).await.1.is_some_and(|at| at <= now()) {
