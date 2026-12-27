@@ -32,7 +32,8 @@ def call(base, path, data=None, *, key=None, method=None, expected=200, stream=F
     body = None if data is None else json.dumps(data).encode()
     req = request.Request(base + path, data=body, headers=headers, method=method)
     try:
-        response = HTTP.open(req, timeout=12)
+        # An engine that ignores its stop request is ended after 15 seconds.
+        response = HTTP.open(req, timeout=20)
     except error.HTTPError as exc:
         response = exc
     if stream:

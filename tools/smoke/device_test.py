@@ -44,7 +44,7 @@ NAMES = {
     12: "家庭共享上的 Claude Code 请求", 13: "接口和配置版本", 14: "提示缓存的估算", 15: "别的程序里的模型", 16: "切换模型时的启动命令", 17: "自动调参和页面排版",
     18: "取消调参", 19: "调参中途退出", 20: "keep_alive 0", 21: "闲置倒计时和钉住", 22: "换模型时等待", 23: "嵌入接口", 24: "不流式请求的速度", 25: "用量记录",
     32: "嵌入模型和聊天模型同时驻留", 33: "Tailscale 和 IPv6 共享", 34: "配对码", 36: "真的替换应用", 37: "换标识后保留主题",
-    38: "回答到一半时退出",
+    38: "回答到一半时退出", 40: "换模型途中取消请求",
 }
 
 
@@ -652,6 +652,24 @@ def t_residency(p, ev):
     finally:
         call(path_of(p.a) + "/pin", {"pinned": False}, "PUT")
         call("/lmm/settings", {"residency": {"idle_unload_minutes": old}}, "PUT")
+
+
+def t_give_up(p):
+    """The client of a switch goes away while the old engine is still ending."""
+    if not (p.a and p.b):
+        return rec(40, "SKIP", "放得下的模型不足两个")
+    unload_all()
+    load(p.a)
+    state = lambda: (models()[p.a]["instance"] or {}).get("state")
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+    c.request("POST", "/v1/chat/completions", json.dumps({"model": p.b, "max_tokens": 4, "messages": [{"role": "user", "content": "1"}]}),
+              {"Content-Type": "application/json"})
+    caught = wait(lambda: state() != "ready", 20, 0.005) and state() == "stopping"
+    c.sock.shutdown(socket.SHUT_RDWR)
+    c.close()
+    gone = wait(lambda: state() != "stopping", 20)
+    s, _, d = chat(p.a, n=4)
+    check(40, gone and s == 200, "取消后旧模型正常卸载，再请求它能重新加载" + ("" if caught else "（引擎退得太快，没卡在要测的那一刻）"), f"旧模型停在 {state()}，再请求它返回 {s} {str(d)[:200]}")
 
 
 def t_wait(p):
@@ -1428,6 +1446,7 @@ def main():
         step([16], t_switch, p)
         step([21], t_residency, p, ev)
         step([22], t_wait, p)
+        step([40], t_give_up, p)
         step([24, 17], t_speed, p)
         step([12], t_lan)
         step([23], t_embed, p)

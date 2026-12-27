@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde::Serialize;
@@ -292,7 +293,7 @@ impl Manager {
     /// Unloads an idle embedding model that a chat model would push out anyway, before
     /// `id` is tuned. Trials start beside what is loaded, so they would otherwise get
     /// less room than loading the model does. `always` is for finding the longest context.
-    pub(crate) async fn make_way_for_tuning(&self, id: &str, params: &LoadParams, always: bool) -> Result<()> {
+    pub(crate) async fn make_way_for_tuning(self: &Arc<Self>, id: &str, params: &LoadParams, always: bool) -> Result<()> {
         let _guard = self.load_lock.lock().await;
         let budget = self.admission().await.budget;
         let leaving = match self.arrange(id, params, 1, budget).await {
