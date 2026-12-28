@@ -361,6 +361,7 @@ pub(crate) mod tests {
             kv_bytes: None,
             prompt_cache: None,
             projector_bytes: 0,
+            weights_bytes: 0,
             fatal_logs: fatal.iter().map(|s| s.to_string()).collect(),
             mapped_files: vec![],
             stop_path: None,

@@ -8,6 +8,7 @@ pub struct Adapter {
     total_bytes: u64,
     budget_bytes: u64,
     #[serde(skip)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) luid: Option<(i32, u32)>,
 }
 

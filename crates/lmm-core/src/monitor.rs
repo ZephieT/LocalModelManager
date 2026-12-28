@@ -422,6 +422,7 @@ impl Monitor {
     }
 
     /// The newest dedicated VRAM sample (Windows), if available.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn vram_bytes(&self) -> Option<u64> {
         self.inner.lock().unwrap().samples.back().and_then(|s| s.vram_bytes)
     }
