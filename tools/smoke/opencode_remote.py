@@ -131,8 +131,10 @@ def check_provider(base, root, executable, remote, key, provider):
             return
         log.write_text("")
         call(remote, "/api/generate", {"model": B, "prompt": "hello", "think": False, "stream": False}, key=key)
-        call(remote, "/api/chat", {"model": A, "messages": [], "think": "high", "stream": False}, key=key)
-        call(remote, "/api/chat", {"model": A, "messages": [], "think": None, "stream": False}, key=key)
+        # Without messages the model is only loaded, so nothing would reach the engine.
+        hello = [{"role": "user", "content": "hello"}]
+        call(remote, "/api/chat", {"model": A, "messages": hello, "think": "high", "stream": False}, key=key)
+        call(remote, "/api/chat", {"model": A, "messages": hello, "think": None, "stream": False}, key=key)
         assert [json.loads(line) for line in log.read_text().splitlines()] == [
             {"chat_template_kwargs": {"enable_thinking": False}},
             {"reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": True}},
