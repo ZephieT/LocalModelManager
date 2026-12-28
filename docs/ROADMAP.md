@@ -22,7 +22,7 @@
 - 家庭共享可以经 Tailscale 和私有 IPv6 访问，两台管理器可以用配对码连接，都要手动打开。
 - 小嵌入模型和聊天模型可以同时驻留。模型可以钉住或闲置自动卸载，内存估算计入提示缓存和别的程序里的模型。
 - 新增「用量」页，自动调参可以选目标、随时取消并保留历史。
-- Apple Silicon Mac 上用真实引擎和模型跑过自动化真机测试。Windows 11 独显真机已验证本地 llama.cpp 加载与推理、系统代理更新检查、Windows 防火墙检测和 Cindy 同步与推理；双机跨设备配对、Tailscale/IPv6 与 Windows 应用内安装包升级仍待真机验收。
+- Apple Silicon Mac 上用真实引擎和模型跑过自动化真机测试。Windows 11 独显真机已验证本地 llama.cpp 加载与推理、系统代理更新检查、Windows 防火墙检测、Cindy 同步与推理，以及与 Apple Silicon Mac 之间的局域网 8 位配对码跨机连接；Tailscale/IPv6 跨设备访问与 Windows 应用内安装包升级仍待真机验收。
 
 ## 已知限制
 
@@ -34,7 +34,7 @@
 - Open WebUI 的自动同步面向 0.13 系列本机 SQLite 配置，OpenCode 的兼容性验证使用 2.5.1。手动修改受管条目后请在本机核对，客户端升级后数据库或配置格式可能变化。
 - Responses 和 Embeddings 接口需要上游引擎支持。启动脚本导入只能识别部分 Shell 语法，保存前请核对预览。
 - 应用内更新用临时密钥在 Linux 和一台 Apple 芯片的 Mac 上完整走通过，Windows 上从应用里运行安装包还没有验证。先在预发布版上开放。
-- 通过 Tailscale 从另一台设备访问、两台真机之间用配对码连接，还没有在真机上验证。
+- 通过 Tailscale 或私有 IPv6 从另一台设备访问，还没有在真机上验证。两台真机（Windows 11 与 Apple Silicon Mac）之间的局域网 8 位配对码连接已完成验证。
 - Windows 桌面程序、Intel Mac 和多用户服务器未纳入首发验收。
 
 ## 后续计划

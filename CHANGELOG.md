@@ -1,6 +1,8 @@
 # 更新记录
 
-## 未发布
+## 1.2.0-beta.2（公开预发布）
+
+1.2 的第二个预发布版。装着 `1.2.0-beta.1` 的桌面版可直接在「本机状态」里检查并安装本次更新。
 
 - **多协议网关兼容性升级**：
   - 为 OpenAI-only 引擎（如 `mlx-lm`、KoboldCpp、外部 Ollama / LM Studio）增加网关层 Anthropic `/v1/messages` → `/v1/chat/completions` 桥接（支持非流式与 SSE 流式、思考块、图片、工具调用与缓存用量统计）。
