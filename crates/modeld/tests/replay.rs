@@ -79,7 +79,7 @@ async fn start(with_record: bool) -> Modeld {
         .spawn()
         .expect("start modeld");
     let modeld = Modeld { child, base: format!("http://127.0.0.1:{port}"), record, dir };
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if http.get(format!("{}/lmm/status", modeld.base)).send().await.is_ok_and(|r| r.status().is_success()) {
@@ -171,7 +171,7 @@ async fn replay(modeld: &Modeld, http: &reqwest::Client, name: &str, fixture: &V
 #[tokio::test]
 async fn client_requests_replay_against_the_gateway() {
     let modeld = start(true).await;
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replay");
     let mut files: Vec<_> =
         std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension() == Some("json".as_ref())).collect();
@@ -192,7 +192,7 @@ async fn client_requests_replay_against_the_gateway() {
 #[tokio::test]
 async fn quitting_ends_a_long_answer_and_leaves_no_engine_behind() {
     let mut modeld = start(false).await;
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let body = json!({"model": MODEL, "stream": true, "max_tokens": 3000, "messages": [{"role": "user", "content": "hi"}]});
     let mut answer = http.post(format!("{}/v1/chat/completions", modeld.base)).json(&body).send().await.unwrap();
     assert!(answer.chunk().await.unwrap().is_some());

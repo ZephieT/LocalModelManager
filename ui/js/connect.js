@@ -1,5 +1,5 @@
 "use strict";
-// The connect view: sharing, devices, Open WebUI and OpenCode.
+// The connect view: sharing, devices, Open WebUI, OpenCode and Cindy.
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
 function renderConnect() {
@@ -13,6 +13,7 @@ function renderConnect() {
     <div class="glass card" id="sharing"></div>
     <div class="glass card client" id="open-webui"><h3>Open WebUI</h3><p class="muted">正在检查配置…</p></div>
     <div class="glass card client" id="opencode"><h3>OpenCode</h3><p class="muted">正在检查配置…</p></div>
+    <div class="glass card client" id="cindy"><h3>Cindy</h3><p class="muted">正在检查配置…</p></div>
     <div class="glass card endpoints"><h3>本机接口地址</h3>
       <dl class="kv">
         <dt>OpenAI</dt><dd><code>${esc(g.openai_base_url)}</code></dd>
@@ -23,6 +24,7 @@ function renderConnect() {
   refreshSharing();
   renderClient($("#open-webui"));
   renderClient($("#opencode"));
+  renderClient($("#cindy"));
 }
 
 function accessError(status) {
@@ -457,35 +459,53 @@ function webuiDetails(data) {
     </details>`;
 }
 
-function databaseControls(data) {
+function cindyCandidateLabel(path, info) {
+  const file = String(path).split(/[\\/]/).pop() || "";
+  const kind = info?.kind || (file.startsWith("cindy-local-") ? "local" : "account");
+  const base = kind === "local" ? "离线访客库" : "登录账号库";
+  if (!info?.modified_ms) return base;
+  const d = new Date(info.modified_ms);
+  const pad = n => String(n).padStart(2, "0");
+  return `${base}（最近使用 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}）`;
+}
+
+function databaseControls(data, isCindy = false) {
   const path = data.path ? `<p class="mono muted small">${esc(data.path)}</p>` : "";
   if (data.auto_sync) return path;
   const native = !!window.__TAURI__;
   const candidates = data.candidates || [];
   const label = data.path && data.state !== "not_found" ? "更换数据库" : "选择数据库";
+  const placeholder = isCindy ? "请输入 cindy-*.db 的完整路径" : "请输入 webui.db 的完整路径";
   return `${path}
-    ${candidates.map((candidate, i) => `<button class="btn small db-candidate" data-index="${i}">${esc(candidate)}</button>`).join("")}
+    ${candidates.map((candidate, i) => `<button class="btn small db-candidate" data-index="${i}">${isCindy
+      ? `<strong>${esc(cindyCandidateLabel(candidate, data.candidate_info?.[i]))}</strong><br><span class="mono small muted">${esc(candidate)}</span>`
+      : esc(candidate)}</button>`).join("")}
     <div class="row">
       ${native ? `<button class="btn small" id="db-browse">${label}…</button>` : ""}
       ${data.database_selected ? '<button class="btn small" id="db-reset">恢复默认位置</button>' : ""}
     </div>
     ${native ? "" : `<details><summary>${label}</summary>
       <form id="db-form" class="row">
-        <input class="glass-input" required aria-label="数据库绝对路径" placeholder="请输入 webui.db 的完整路径">
+        <input class="glass-input" required aria-label="数据库绝对路径" placeholder="${placeholder}">
         <button class="btn small">使用此路径</button>
       </form></details>`}`;
 }
 
-function bindDatabaseControls(card, data) {
+function bindDatabaseControls(card, data, isCindy = false) {
+  const endpoint = isCindy ? "/lmm/clients/cindy/database" : "/lmm/clients/open-webui/database";
+  const pickTitle = isCindy ? "选择 Cindy 的本地数据库（cindy-*.db）" : "选择 Open WebUI 的 webui.db";
+  const failText = isCindy
+    ? "无法切换数据库。请关闭自动同步，选择已初始化的 Cindy 数据库，并检查文件权限。"
+    : "无法切换数据库。请关闭自动同步，选择已初始化的 Open WebUI 0.13 数据库，并检查文件权限。";
   const select = async path => {
     const message = path ? `使用这个数据库？只记住路径，点击“连接”或开启自动同步后才写入。\n\n${path}`
       : "清除已选择的路径？管理器将优先使用 config.toml 指定的位置，否则自动查找。";
     if (!await ask(message, [{ label: path ? "使用此数据库" : "恢复默认位置", value: true, primary: true }])) return;
     try {
-      await api("/lmm/clients/open-webui/database", { method: "PUT", body: { path } });
+      await api(endpoint, { method: "PUT", body: { path } });
       await renderClient(card);
     } catch {
-      toast("无法切换数据库。请关闭自动同步，选择已初始化的 Open WebUI 0.13 数据库，并检查文件权限。", 6000);
+      toast(failText, 6000);
     }
   };
   for (const button of card.querySelectorAll(".db-candidate")) {
@@ -494,7 +514,7 @@ function bindDatabaseControls(card, data) {
   const browse = $("#db-browse", card);
   if (browse) browse.onclick = async () => {
     try {
-      const path = await pickPath(false, "选择 Open WebUI 的 webui.db");
+      const path = await pickPath(false, pickTitle);
       if (path) await select(path);
     } catch {
       toast("无法打开文件选择器，请重试。");
@@ -508,6 +528,33 @@ function bindDatabaseControls(card, data) {
   };
   const reset = $("#db-reset", card);
   if (reset) reset.onclick = () => select("");
+}
+
+function cindyDetails(data, provider) {
+  const url = data.url || status.gateway.openai_base_url;
+  const anthropic = url.replace(/\/v1$/, "");
+  const list = provider?.runtimes?.pi?.models || [];
+  const meta = m => {
+    if (m.mode === "embedding") return "嵌入模型";
+    const parts = [];
+    if (m.reasoningEfforts?.length) parts.push(`推理档位 ${m.reasoningEfforts.join(" / ")}`);
+    else if (m.thinkingToggle) parts.push("支持思考开关");
+    if (m.supportsImageInput) parts.push("图片");
+    return parts.join("，");
+  };
+  return `${list.length ? `<details><summary>${list.length} 个模型（Pi / Codex / Claude Code）</summary>
+    <div class="oc-models">${list.map(m => {
+      const note = meta(m);
+      return `<div title="${esc(m.id)}">
+        <span>${esc(m.name || m.id)}${note ? `<br><span class="muted">${esc(note)}</span>` : ""}</span>
+        ${m.contextWindow ? `<span class="small muted">${fmtNum(m.contextWindow)} tokens</span>` : ""}</div>`;
+    }).join("")}</div></details>` : ""}
+    ${data.auth_required ? '<p class="warn-line">管理器启用了 API 密钥，同步后请在 Cindy 的「设置 → 模型服务商 → Local Model Manager」中填入密钥。</p>' : ""}
+    <details><summary>手动连接与跨设备使用</summary>
+      <p class="small">OpenAI（Pi / Codex）：<code>${esc(url)}</code></p>
+      <p class="small">Anthropic（Claude Code）：<code>${esc(anthropic)}</code></p>
+      <p class="small muted">在另一台电脑使用 Cindy 时，可开启上方家庭共享或 Tailscale，在 Cindy 中添加自定义服务商，填写共享地址和设备密钥。Cindy 会自动从 <code>/v1/models</code> 读取上下文、视觉、工具、嵌入类型和推理档位。</p>
+    </details>`;
 }
 
 function takeoverPreview(data) {
@@ -535,7 +582,9 @@ function openCodeDetails(provider, entries) {
 
 async function renderClient(card, body = null, recheck = true) {
   const isCode = card.id === "opencode";
-  const name = isCode ? "OpenCode" : "Open WebUI";
+  const isCindy = card.id === "cindy";
+  const isDb = !isCode;
+  const name = isCode ? "OpenCode" : isCindy ? "Cindy" : "Open WebUI";
   let data;
   try {
     data = await api("/lmm/clients/" + card.id, body ? { method: "PUT", body } : {});
@@ -545,21 +594,24 @@ async function renderClient(card, body = null, recheck = true) {
       return renderClient(card);
     }
     card.innerHTML = `<h3>${name}</h3><p>无法读取配置，请检查文件权限。</p>
-      ${isCode ? "" : webuiDetails({})}<button class="btn small">重试</button>`;
+      ${isCode ? "" : isCindy ? cindyDetails({}, null) : webuiDetails({})}<button class="btn small">重试</button>`;
     $("button", card).onclick = () => renderClient(card);
     return;
   }
   card.clientData = data;
   const { config, path, state, auto_sync: enabled } = data;
   const provider = config?.providers?.lmm;
-  const entries = Object.entries(provider?.models || {});
+  const entries = isCode ? Object.entries(provider?.models || {}) : [];
+  const cindyModels = isCindy ? (provider?.runtimes?.pi?.models || []) : [];
   const labels = {
     current: "已连接", missing: "未配置", outdated: "有变更", manual: "需手动配置", empty: "暂无可用模型",
     unavailable: "无法读取配置", modified: "同步已暂停", not_found: "未找到本机数据库", multiple: "找到多个实例", disabled: "连接已停用",
     not_detected: "未检测到本机安装",
   };
   const reasons = {
-    provider_conflict: ["已有手动配置", `已有 providers.lmm，包含 ${data.existing_models?.length} 个模型。接管前可以核对变更。`],
+    provider_conflict: isCindy
+      ? ["已有手动配置", `Cindy 中已有 ID 为 lmm 的自定义服务商，包含 ${data.existing_models?.length || 0} 个模型。请在 Cindy 中改名或移除后再自动连接。`]
+      : ["已有手动配置", `已有 providers.lmm，包含 ${data.existing_models?.length} 个模型。接管前可以核对变更。`],
     invalid_json: ["配置解析失败", `请检查第 ${data.line} 行、第 ${data.column} 列附近的 JSON 语法。`],
     invalid_utf8: ["无法识别文件编码", "请将配置文件保存为 UTF-8。"],
     invalid_root: ["配置格式不符", "配置文件的最外层应为 JSON 对象。"],
@@ -571,25 +623,28 @@ async function renderClient(card, body = null, recheck = true) {
   };
   const reason = reasons[data.reason];
   const hint = {
-    outdated: isCode ? "更新后请重载 OpenCode 配置。" : "更新后请刷新 Open WebUI。",
-    manual: isCode ? "请手动合并配置，保留现有服务商。" : "请在 Open WebUI 中手动连接。",
+    outdated: isCode ? "更新后请重载 OpenCode 配置。" : isCindy ? "更新后请重启 Cindy 使模型列表生效。" : "更新后请刷新 Open WebUI。",
+    manual: isCode ? "请手动合并配置，保留现有服务商。" : isCindy ? "请在 Cindy 的模型服务商设置中手动连接。" : "请在 Open WebUI 中手动连接。",
     empty: "请加载模型或开启自动加载。",
     unavailable: "请检查配置文件权限。",
     modified: "配置或路径有变，请关闭自动同步，核对后再开启。",
     not_detected: isCode ? (entries.length ? "安装后可重新检测，也可以先创建全局配置。" : "安装 OpenCode 后可重新检测。")
+      : isCindy ? "安装并打开过一次本机 Cindy 后可重新检测，或手动选择 cindy-*.db。"
       : "如果只用浏览器访问其他电脑上的 Open WebUI，请在那台电脑上配置连接。",
-    not_found: "请先启动本机 Open WebUI，或选择已有的 webui.db。",
-    multiple: "请选择要连接的 Open WebUI 数据库。",
+    not_found: isCindy ? "请先启动一次本机 Cindy，或选择已有的 cindy-*.db。" : "请先启动本机 Open WebUI，或选择已有的 webui.db。",
+    multiple: isCindy ? "检测到多个 Cindy 账号或本地数据库，请选择要连接的一个。" : "请选择要连接的 Open WebUI 数据库。",
     disabled: "请在 Open WebUI 中启用 OpenAI 连接。",
   };
   const canSave = state === "missing" || state === "outdated" || (isCode && state === "not_detected" && entries.length > 0);
-  const saveId = isCode ? "oc-save" : "webui-save";
-  const scope = isCode ? "网关地址、模型列表、推理档位和上下文容量" : "网关地址和推理档位";
+  const saveId = isCode ? "oc-save" : isCindy ? "cindy-save" : "webui-save";
+  const scope = isCode ? "网关地址、模型列表、推理档位和上下文容量"
+    : isCindy ? "网关地址、模型列表、推理档位、多模态和上下文容量"
+    : "网关地址和推理档位";
   card.innerHTML = `
     <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : ""}" title="${state === "current" ? "本机配置一致，尚未测试推理" : ""}">${reason?.[0] || labels[state]}</span></div>
     ${reason || hint[state] ? `<p>${esc(reason?.[1] || hint[state])}</p>` : ""}
     ${data.backup ? `<p class="small">原配置已备份至 <span class="mono">${esc(data.backup)}</span></p>` : ""}
-    ${!isCode ? databaseControls(data) : ""}
+    ${isDb ? databaseControls(data, isCindy) : ""}
     ${enabled || canSave || state === "current" ? `<label class="switch-row" title="同步${scope}，关闭后保留配置">
       <input class="sync" type="checkbox" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
     <div class="row client-actions">
@@ -599,7 +654,7 @@ async function renderClient(card, body = null, recheck = true) {
       ${isCode && (reason || state === "unavailable") ? '<button class="btn small" id="oc-open">打开配置目录</button>' : ""}
       ${(!canSave && state !== "current") || state === "not_detected" ? '<button class="btn small" id="client-retry">重新检测</button>' : ""}
     </div>
-    ${isCode ? openCodeDetails(provider, entries) : webuiDetails(data)}
+    ${isCode ? openCodeDetails(provider, entries) : isCindy ? cindyDetails(data, provider) : webuiDetails(data)}
     ${isCode && (entries.length || path) ? `<details class="oc-config"><summary>查看配置</summary>
       ${path ? `<p class="mono muted">${esc(path)}</p>` : ""}
       ${entries.length ? `<pre class="code">${esc(JSON.stringify(config, null, 2))}</pre>` : ""}
@@ -608,7 +663,8 @@ async function renderClient(card, body = null, recheck = true) {
     if (body.auto_sync === false) toast(`${name} 已关闭自动同步，保留现有配置`);
     else {
       const result = body.takeover ? "已接管配置" : body.auto_sync ? "已开启自动同步" : "配置已写入";
-      toast(`${name} ${result}。${isCode ? "如列表未更新，请执行 /reload。" : "请刷新 Open WebUI。"}`);
+      const followUp = isCode ? "如列表未更新，请执行 /reload。" : isCindy ? "如列表未更新，请重启 Cindy。" : "请刷新 Open WebUI。";
+      toast(`${name} ${result}。${followUp}`);
     }
   } else if (recheck && enabled && state === "outdated") {
     setTimeout(() => { if (card.isConnected && $(".sync", card)?.checked) renderClient(card, null, false); }, 950);
@@ -618,6 +674,7 @@ async function renderClient(card, body = null, recheck = true) {
       if (!await ask(takeoverPreview(data), [{ label: "备份并接管", value: true, primary: true }])) return;
     } else if (payload.auto_sync !== false) {
       const target = isCode ? `更新 providers.lmm，包含 ${entries.length} 个模型及可识别的推理档位。其他服务商和默认模型保持不变。`
+        : isCindy ? `写入 Cindy 的自定义服务商「Local Model Manager」（Pi、Codex、Claude Code），包含 ${cindyModels.length} 个模型。其他服务商和对话记录保持不变。`
         : `配置管理器连接 ${data.url}，为可识别的模型补充推理档位，保留手动设置。${status.gateway.auth_required ? "管理器密钥将保存在 Open WebUI 数据库中。" : ""}`;
       const message = (canSave ? target : "") + (payload.auto_sync ? `允许管理器自动同步 ${name} 的${scope}。` : "");
       const ok = await ask(`${message}\n\n${path}`, [{ label: payload.auto_sync ? "开启自动同步" : "写入配置", value: true, primary: true }]);
@@ -627,7 +684,7 @@ async function renderClient(card, body = null, recheck = true) {
     card.querySelectorAll("input, button").forEach(el => { el.disabled = true; });
     await renderClient(card, payload);
   };
-  if (!isCode) bindDatabaseControls(card, data);
+  if (isDb) bindDatabaseControls(card, data, isCindy);
   const retry = $("#client-retry", card);
   if (retry) retry.onclick = () => renderClient(card);
   const open = $("#oc-open", card);
@@ -663,7 +720,7 @@ document.addEventListener("change", async (e) => {
   try {
     status = await api("/lmm/settings", { method: "PUT", body: { auto_load: box.checked } });
     toast(box.checked ? "已开启自动加载" : "仅显示已加载的模型");
-    for (const card of [$("#open-webui"), $("#opencode")]) if (card) renderClient(card);
+    for (const card of [$("#open-webui"), $("#opencode"), $("#cindy")]) if (card) renderClient(card);
   } catch (err) { toast(err.message); box.checked = !box.checked; }
   finally { box.disabled = false; }
 });

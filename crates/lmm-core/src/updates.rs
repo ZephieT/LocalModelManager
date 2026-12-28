@@ -59,7 +59,11 @@ fn latest_update(current: &Version, releases: Vec<Release>) -> Option<Update> {
 
 pub async fn check() -> Result<Option<Update>> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let http = reqwest::Client::builder().user_agent("Local-Model-Manager").build()?;
+    let http = reqwest::Client::builder()
+        .user_agent("Local-Model-Manager")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
     let mut releases = Vec::new();
     for page in 1.. {
         let response = http

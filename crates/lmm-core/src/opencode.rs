@@ -295,6 +295,7 @@ mod tests {
             tools: None,
             explicit_variants: true,
             reasoning: crate::reasoning::Reasoning::from_template(template, None),
+            ..Default::default()
         };
         let qwen = "{%- if enable_thinking and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}";
         let models = model_config(BTreeMap::from([

@@ -91,6 +91,27 @@ impl Reasoning {
         self.default = None;
     }
 
+    pub fn is_toggle_only(&self) -> bool {
+        self.levels.is_empty() && self.toggle
+    }
+
+    pub fn has_off(&self) -> bool {
+        self.toggle || self.levels.iter().any(|l| matches!(l.as_str(), "off" | "none"))
+    }
+
+    pub fn default_effort(&self) -> Option<&str> {
+        self.default.as_deref()
+    }
+
+    pub fn levels(&self) -> &[String] {
+        &self.levels
+    }
+
+    /// Effort names normalized for clients that spell the off choice as `"none"`.
+    pub fn discovery_efforts(&self) -> Vec<&str> {
+        self.levels.iter().map(|l| if l == "off" { "none" } else { l.as_str() }).collect()
+    }
+
     pub fn ollama_thinking(&self) -> Option<Value> {
         let default = self.default.as_deref()?;
         let value = |id: &str| match id {
@@ -128,7 +149,8 @@ impl Reasoning {
     // template's default effort in effect.
     pub fn request(&self, effort: Option<&str>, enabled: Option<bool>) -> Option<Value> {
         if let Some(effort) = effort {
-            let (_, body) = self.options().find(|(id, _)| *id == effort)?;
+            let (_, body) =
+                self.options().find(|(id, _)| *id == effort || (matches!(effort, "off" | "none") && matches!(*id, "off" | "none")))?;
             if enabled.is_some_and(|on| body["chat_template_kwargs"]["enable_thinking"] != on) {
                 return None;
             }
@@ -380,6 +402,25 @@ mod tests {
         assert_eq!(levels(r#"Reply as {"name": "reasoning_effort not in ('low')"} {{ content }}"#), None);
         let strings = "{{ '}}' ~ enable_thinking }}{% set note = '%}' %}{% if reasoning_effort not in ('medium',) %}{% endif %}";
         assert_eq!(Reasoning::from_template(strings, None), Some(Reasoning { toggle: true, levels: vec!["medium".into()], default: None }));
+    }
+
+    #[test]
+    fn none_effort_maps_to_off_only_when_model_allows_turning_thinking_off() {
+        let qwen = Reasoning { toggle: true, levels: vec!["off".into(), "low".into(), "high".into()], default: Some("off".into()) };
+        let on_off = Reasoning { toggle: true, levels: vec![], default: None };
+        let fixed = Reasoning { toggle: false, levels: vec!["low".into(), "high".into()], default: None };
+        assert_eq!(
+            qwen.request(Some("none"), None),
+            Some(json!({"reasoning_effort":"off","chat_template_kwargs":{"enable_thinking":false}}))
+        );
+        assert_eq!(
+            qwen.anthropic(Some("none"), None),
+            Some(Some(json!({"reasoning_effort":"off","chat_template_kwargs":{"enable_thinking":false}})))
+        );
+        assert_eq!(qwen.discovery_efforts(), vec!["none", "low", "high"]);
+        assert_eq!(on_off.request(Some("none"), None), Some(json!({"chat_template_kwargs":{"enable_thinking":false}})));
+        assert_eq!(fixed.request(Some("none"), None), None);
+        assert_eq!(fixed.anthropic(Some("none"), None), None);
     }
 
     #[test]

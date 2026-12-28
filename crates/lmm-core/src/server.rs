@@ -134,6 +134,7 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/clients/opencode/export-plugin", post(export_plugin))
         .route("/lmm/clients/opencode/open", post(opencode_open))
         .route("/lmm/clients/open-webui/database", put(webui_database))
+        .route("/lmm/clients/cindy/database", put(cindy_database))
         .route("/lmm/clients/{client}", get(client_get).put(client_put))
         .route("/lmm/engines", get(engines_list).post(engine_install))
         .route("/lmm/engines/validate", post(engine_validate))
@@ -427,14 +428,34 @@ async fn visible_models(mgr: &Manager, remote: bool) -> Vec<(String, String, Cli
 // Only send public capabilities, never a launch spec or a profile. The
 // context is the real loaded capacity. When to compact is the client's choice.
 fn capabilities(model: &ClientModel, fixed_effort: bool) -> Value {
+    let mode = if model.embedding { "embedding" } else { "chat" };
+    let tools = !model.embedding && model.supports_tools();
+    let has_reasoning = !model.embedding && !fixed_effort && model.reasoning.is_some();
     let mut info = json!({
-        "mode":"chat", "supports_function_calling":model.supports_tools(),
-        "supports_reasoning":!fixed_effort && model.reasoning.is_some()
+        "mode": mode,
+        "supports_function_calling": tools,
+        "supports_reasoning": has_reasoning,
+        "capabilities": { "trained_for_tool_use": tools },
     });
     info["lmm"] = json!({"name":model.name});
-    if !fixed_effort {
+    if !fixed_effort && !model.embedding {
         info["supported_reasoning_efforts"] = json!(model.efforts());
         info["lmm"]["reasoning"] = json!(model.reasoning);
+        if let Some(reasoning) = &model.reasoning {
+            let efforts = reasoning.discovery_efforts();
+            if !efforts.is_empty() {
+                info["supported_efforts"] = json!(efforts);
+            } else if reasoning.is_toggle_only() {
+                info["supported_reasoning_levels"] = json!([{"effort": "none"}]);
+            }
+            if let Some(default) = reasoning.default_effort() {
+                info["default_effort"] = json!(if default == "off" { "none" } else { default });
+            }
+        } else if model.explicit_variants {
+            info["reasoning"] = json!(false);
+        }
+    } else if fixed_effort || model.embedding {
+        info["reasoning"] = json!(false);
     }
     if let Some(context) = model.context.filter(|&n| n > 0) {
         info["context_length"] = json!(context);
@@ -445,6 +466,8 @@ fn capabilities(model: &ClientModel, fixed_effort: bool) -> Value {
     }
     if let Some(vision) = model.vision {
         info["supports_vision"] = json!(vision);
+        info["supports_image_input"] = json!(vision);
+        info["capabilities"]["vision"] = json!(vision);
     }
     info
 }
@@ -703,6 +726,14 @@ async fn chat_instance(mgr: &Shared, id: &str, remote: bool, body: &mut Value, o
         if ollama {
             let model = clients::local_model(mgr, id, "", Client::OpenCode).await;
             apply_reasoning(&model, body, true)?;
+        } else if body.get("reasoning_effort").is_some() {
+            // Translate standard reasoning_effort (including "none" for off) into template
+            // arguments for local clients such as Cindy; leave unrecognized requests untouched.
+            let model = clients::local_model(mgr, id, "", Client::OpenCode).await;
+            let mut candidate = body.clone();
+            if apply_reasoning(&model, &mut candidate, false).is_ok() {
+                *body = candidate;
+            }
         }
     }
     mgr.instance_for(id, remote).await
@@ -1651,6 +1682,14 @@ struct DatabaseBody {
 async fn webui_database(State(mgr): State<Shared>, Json(body): Json<DatabaseBody>) -> Response {
     let path = (!body.path.is_empty()).then(|| body.path.into());
     match clients::select_database(&mgr, path).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+async fn cindy_database(State(mgr): State<Shared>, Json(body): Json<DatabaseBody>) -> Response {
+    let path = (!body.path.is_empty()).then(|| body.path.into());
+    match clients::select_cindy_database(&mgr, path).await {
         Ok(()) => Json(json!({"ok":true})).into_response(),
         Err(e) => err(StatusCode::CONFLICT, e.to_string()),
     }
@@ -3224,6 +3263,52 @@ mod tests {
         assert!(with(json!({"effort":"low","format":{"type":"json_schema"}})));
         assert!(!with(json!({"effort":"high","task_budget":1})));
         assert!(!with(json!("high")));
+    }
+
+    #[test]
+    fn capabilities_expose_cindy_discovery_fields_for_chat_reasoning_and_embeddings() {
+        let qwen = crate::reasoning::Reasoning::from_template(
+            "{%- if enable_thinking and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}",
+            None,
+        )
+        .unwrap()
+        .with_default(&["--reasoning-effort".into(), "off".into()]);
+        let chat = ClientModel {
+            name: "Qwen4".into(),
+            context: Some(32768),
+            output: Some(4096),
+            vision: Some(true),
+            tools: Some(true),
+            explicit_variants: true,
+            reasoning: Some(qwen),
+            embedding: false,
+            anthropic: true,
+        };
+        let info = capabilities(&chat, false);
+        assert_eq!(info["mode"], "chat");
+        assert_eq!(info["supports_image_input"], true);
+        assert_eq!(info["capabilities"], json!({"trained_for_tool_use": true, "vision": true}));
+        assert_eq!(info["supported_efforts"], json!(["none", "low", "high", "xhigh"]));
+        assert_eq!(info["default_effort"], "none");
+
+        let gemma = ClientModel {
+            name: "Gemma4".into(),
+            explicit_variants: true,
+            reasoning: crate::reasoning::Reasoning::from_template("{% if enable_thinking %}", None),
+            ..Default::default()
+        };
+        assert_eq!(capabilities(&gemma, false)["supported_reasoning_levels"], json!([{"effort": "none"}]));
+
+        let plain = ClientModel { name: "Plain".into(), explicit_variants: true, ..Default::default() };
+        assert_eq!(capabilities(&plain, false)["reasoning"], false);
+
+        let embed = ClientModel { name: "BGE".into(), context: Some(2048), embedding: true, ..Default::default() };
+        let einfo = capabilities(&embed, false);
+        assert_eq!(einfo["mode"], "embedding");
+        assert_eq!(einfo["supports_function_calling"], false);
+        assert_eq!(einfo["reasoning"], false);
+        let row = listed_model("bge", "llamacpp", einfo, None);
+        assert!(ClientModel::remote(&row).unwrap().embedding);
     }
 
     #[test]

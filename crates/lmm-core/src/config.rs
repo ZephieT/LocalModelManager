@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub api_key: Option<String>,
     /// Optional path for a local Open WebUI installation outside the usual data directories.
     pub open_webui_db: Option<PathBuf>,
+    /// Optional path for a local Cindy profile database outside the usual data directories.
+    pub cindy_db: Option<PathBuf>,
     /// First port handed to backend processes; each loaded model takes the next free one.
     pub backend_port_start: u16,
     /// When true, `/v1/models` lists every known model and a request loads it on demand.
@@ -78,6 +80,7 @@ impl Default for AppConfig {
             gateway_port: DEFAULT_GATEWAY_PORT,
             api_key: None,
             open_webui_db: None,
+            cindy_db: None,
             backend_port_start: 18100,
             auto_load: true,
             model_dirs: Vec::new(),
@@ -340,6 +343,8 @@ pub struct AppSettings {
     pub ui: UiPrefs,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_webui_db: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cindy_db: Option<PathBuf>,
     #[serde(skip_serializing_if = "FolderSettings::is_empty")]
     pub folders: FolderSettings,
     pub max_loaded_models: Option<usize>,
@@ -367,6 +372,9 @@ impl AppSettings {
     pub fn apply(&self, cfg: &mut AppConfig) {
         if self.open_webui_db.is_some() {
             cfg.open_webui_db.clone_from(&self.open_webui_db);
+        }
+        if self.cindy_db.is_some() {
+            cfg.cindy_db.clone_from(&self.cindy_db);
         }
         cfg.folders.clone_from(&self.folders);
         cfg.ui.clone_from(&self.ui);

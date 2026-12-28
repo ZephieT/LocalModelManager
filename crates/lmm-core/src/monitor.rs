@@ -440,6 +440,18 @@ pub fn estimate_prompt_tokens(v: &Value) -> u64 {
     for k in ["messages", "prompt", "system", "input", "instructions"] {
         text_len(&v[k], &mut ascii, &mut other);
     }
+    // Tool schemas (OpenAI, Responses, Anthropic) are serialized into the prompt by the template.
+    if let Some(tools) = v.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
+        if let Ok(raw) = serde_json::to_string(tools) {
+            for c in raw.chars() {
+                if c.is_ascii() {
+                    ascii += 1;
+                } else {
+                    other += 1;
+                }
+            }
+        }
+    }
     let msgs = v["messages"].as_array().or(v["input"].as_array()).map(|a| a.len() as u64).unwrap_or(0);
     ascii.div_ceil(4) + (other * 3).div_ceil(5) + msgs * 4
 }
@@ -1195,6 +1207,14 @@ mod tests {
         t.estimate_prompt(&json!({"messages":[{"role":"user","content":"a long question"}]}));
         t.set_status(200);
         t.finish();
+
+        // Tool schemas count toward the prompt estimate when a request stops before usage arrives.
+        let plain = estimate_prompt_tokens(&json!({"messages": [{"role": "user", "content": "hi"}]}));
+        let with_tools = estimate_prompt_tokens(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "read_file", "description": "Read a file from disk", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}]
+        }));
+        assert!(with_tools > plain + 20, "expected tool schema tokens: {with_tools} vs {plain}");
         // An engine that logs no speed: unknown, and recorded at once.
         let mut t = mon.begin("openai", "/v1/responses", false);
         t.set_log_mark(output.total());

@@ -1,5 +1,12 @@
 # 更新记录
 
+## 未发布
+
+- **接入并适配 Cindy**：在「连接客户端」新增本机 Cindy 卡片，自动检测 Cindy 账号和本地数据库（`cindy-*.db`），支持选择数据库、一键连接与自动同步，将模型列表、上下文容量、输出上限、视觉/工具能力、嵌入模型和推理档位同步到 Cindy 的 `custom_providers`（覆盖 Pi、Codex、Claude Code 三套运行时，开启 API 密钥时不写入明文密钥）。
+- **网关适配 Cindy 模型发现与推理控制**：`/v1/models` 补充 `mode: "embedding"`、`supports_image_input`、`capabilities.trained_for_tool_use`、`supported_efforts`、`supported_reasoning_levels` 和 `default_effort` 字段；本机 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 均支持将 `"none"` 推理档位映射到模型的关闭思考参数（`"off"` / `enable_thinking: false`）。
+- **检查更新支持系统代理**：为 `reqwest` 开启 `system-proxy`，修复 Windows / macOS 仅配置系统代理（未设 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量）时「检查更新」返回 `502 update_check_failed` 的问题；本机引擎与局域网/Tailscale 客户端仍保持直连不走代理。
+- **监控输入估算计入工具定义**：请求中途停止且引擎未回报 token 数时，输入估算会计入 `tools` 参数结构，避免带大量 MCP/插件工具的请求（例如 Claude Code）显示偏低。
+
 ## 1.2.0-beta.1（公开预发布）
 
 1.2 的第一个预发布版。这一版要手动安装；应用内更新从它的下一版开始用得上。

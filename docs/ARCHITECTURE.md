@@ -53,7 +53,7 @@
 | `tune.js` | 抽屉里的「自动调参」：测速、调参进度和取消、结果对比表、历史 |
 | `monitor.js` | 抽屉里的实时监控：统计块和图表，请求表格 `requestTable`（用量页也用） |
 | `usage.js` | 「用量」：按天、模型和设备的合计，请求明细，记录保留多久和清空 |
-| `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode |
+| `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode、Cindy |
 | `engines.js` | 「推理引擎」、外部服务和添加引擎向导 |
 | `update.js` | 「本机状态」的第一张卡片：检查更新，在桌面程序里下载、重启安装 |
 | `system.js` | 「本机状态」：系统信息、多模型开关、配置修复 |
@@ -247,7 +247,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | 新参数、默认值、自动规则 | 对应引擎的 TOML：`[[params]]`、`auto`、`memory_limit` |
 | 共享模型能力与推理参数 | `clients.rs`、`reasoning.rs`、`sharing.rs`、`server.rs` |
 | 共享监听的网络、配对码 | `network.rs`、`pairing.rs`、`sharing.rs`，界面在 `ui/js/connect.js` 和 `engines.js` |
-| 接收端目录刷新和客户端配置 | `remote.rs`、`manager.rs`、`opencode.rs`、`open_webui.rs` |
+| 接收端目录刷新和客户端配置 | `remote.rs`、`manager.rs`、`opencode.rs`、`open_webui.rs`、`cindy.rs` |
 | OpenCode 直连插件 | [插件源码](../tools/opencode/lmm-remote.js) 和 [客户端联调](../tools/smoke/opencode_remote.py) |
 | 新的客户端接口 | `server.rs` 的 `gateway` 路由 |
 | 管理接口 | `server.rs` 的 `/lmm` 路由，同时更新 [API.md](API.md) |
@@ -284,7 +284,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | --- | --- | --- |
 | `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
 | `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、驻留设置和钉住的模型（`residency`）、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
-| `opencode-sync.json`、`open-webui-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
+| `opencode-sync.json`、`open-webui-sync.json`、`cindy-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 和 Cindy 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
 | `profiles.json` | 每个模型保存的参数 | app，用户点“保存”或“采用这组参数”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
 | `sharing.json` | 共享开关、Tailscale 和 IPv6 开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |

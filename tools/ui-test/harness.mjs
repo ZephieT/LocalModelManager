@@ -71,7 +71,8 @@ export async function startModeld({ models = ["tiny-test"] } = {}) {
   await writeFile(
     path.join(root, "config.toml"),
     `gateway_port = ${port}\nmodel_dirs = [${JSON.stringify(modelDir)}]\nprobe_ports = []\n` +
-      `open_webui_db = ${JSON.stringify(path.join(root, "missing.db"))}\n[engine_paths]\nfake = ${JSON.stringify(engine)}\n`,
+      `open_webui_db = ${JSON.stringify(path.join(root, "missing.db"))}\n` +
+      `cindy_db = ${JSON.stringify(path.join(root, "missing-cindy.db"))}\n[engine_paths]\nfake = ${JSON.stringify(engine)}\n`,
   );
   const base = `http://127.0.0.1:${port}`;
   let child = await launch(root, base);

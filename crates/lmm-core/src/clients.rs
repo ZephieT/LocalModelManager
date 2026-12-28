@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{config, detect::CatalogEntry, manager::Instance, open_webui, opencode, reasoning::Reasoning, Manager};
+use crate::{cindy, config, detect::CatalogEntry, manager::Instance, open_webui, opencode, reasoning::Reasoning, Manager};
 
 // Per-model compaction thresholds that older versions wrote to Open WebUI.
 // Kept only so the values this app wrote can be handed back to Open WebUI.
@@ -18,6 +18,8 @@ pub enum Client {
     OpenCode,
     #[serde(rename = "open-webui")]
     OpenWebUi,
+    #[serde(rename = "cindy")]
+    Cindy,
 }
 
 #[derive(Clone, PartialEq)]
@@ -58,7 +60,7 @@ pub struct Link {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_models: bool,
     #[serde(flatten)]
-    web: WebSettings,
+    pub(crate) web: WebSettings,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -73,6 +75,8 @@ pub struct ClientModel {
     pub tools: Option<bool>,
     pub explicit_variants: bool,
     pub reasoning: Option<Reasoning>,
+    pub embedding: bool,
+    pub anthropic: bool,
 }
 
 impl ClientModel {
@@ -88,7 +92,18 @@ impl ClientModel {
             matches!(engine, "llamacpp" | "splash").then(|| args.iter().any(|arg| arg == "--mmproj" || arg.starts_with("--mmproj=")));
         // llama.cpp falls back to a generic tool-call format for templates without tools.
         let tools = entry.gguf.as_ref().and_then(|info| info.template_tools).map(|t| t || engine == "llamacpp");
-        Self { name: entry.display_name.clone(), context, output: None, vision, tools, explicit_variants, reasoning }
+        let embedding = entry.gguf.as_ref().is_some_and(|info| info.is_embedding());
+        Self {
+            name: entry.display_name.clone(),
+            context,
+            output: None,
+            vision,
+            tools,
+            explicit_variants,
+            reasoning,
+            embedding,
+            anthropic: false,
+        }
     }
 
     /// What clients are told about tool calling: supported unless known otherwise.
@@ -116,7 +131,8 @@ impl ClientModel {
         let vision = row["supports_vision"].as_bool();
         // A 1.1 sharer always says true.
         let tools = row["supports_function_calling"].as_bool();
-        Some(Self { name, context, output, vision, tools, explicit_variants: true, reasoning })
+        let embedding = row["mode"].as_str() == Some("embedding");
+        Some(Self { name, context, output, vision, tools, explicit_variants: true, reasoning, embedding, anthropic: false })
     }
 
     /// The output limit to report, never above the loaded context.
@@ -128,12 +144,16 @@ impl ClientModel {
     pub fn running(instance: &Instance) -> Option<Self> {
         let mut model = instance.client_model.clone()?;
         model.context = instance.monitor.engine_context().flatten().or(instance.context);
+        model.anthropic = instance.api.iter().any(|a| a == "anthropic");
         Some(model)
     }
 }
 
 pub(crate) async fn local_model(mgr: &Manager, id: &str, engine: &str, client: Client) -> ClientModel {
-    let model = capacity(mgr, id, engine, client).await;
+    let mut model = capacity(mgr, id, engine, client).await;
+    if !model.anthropic {
+        model.anthropic = mgr.serves_api(id, false, "anthropic").await == Some(true);
+    }
     with_saved_output(mgr, id, model).await
 }
 
@@ -158,7 +178,11 @@ async fn capacity(mgr: &Manager, id: &str, engine: &str, client: Client) -> Clie
         return ClientModel { name: id.to_owned(), context, ..Default::default() };
     };
     let params = mgr.effective_params(id, None).await;
-    let plan = if matches!(client, Client::OpenCode) { mgr.plan_launch(id, &params, 0).await.ok().map(|(spec, _, _)| spec) } else { None };
+    let plan = if matches!(client, Client::OpenCode | Client::Cindy) {
+        mgr.plan_launch(id, &params, 0).await.ok().map(|(spec, _, _)| spec)
+    } else {
+        None
+    };
     let engine = plan.as_ref().map(|s| s.engine_id.as_str()).or(params.engine.as_deref()).unwrap_or(engine);
     let args = plan.as_ref().map(|s| &s.args).unwrap_or(&params.extra_args);
     ClientModel::new(&entry, plan.as_ref().and_then(|s| s.context), engine, args)
@@ -183,6 +207,20 @@ pub async fn select_database(mgr: &Manager, path: Option<PathBuf>) -> Result<()>
     mgr.reload_config().await
 }
 
+pub async fn select_cindy_database(mgr: &Manager, path: Option<PathBuf>) -> Result<()> {
+    let _settings = mgr.settings_lock.lock().await;
+    let _clients = mgr.client_lock.lock().await;
+    anyhow::ensure!(!mgr.config_dir.join("cindy-sync.json").try_exists()?, "disable sync before changing databases");
+    anyhow::ensure!(config::issues(&mgr.config_dir).is_empty(), "repair local configuration first");
+    if let Some(candidate) = path.clone() {
+        tokio::task::spawn_blocking(move || cindy::validate_database(&candidate)).await??;
+    }
+    let mut settings = config::load_settings(&mgr.config_dir)?;
+    settings.cindy_db = path;
+    config::save_settings(&mgr.config_dir, &settings)?;
+    mgr.reload_config().await
+}
+
 async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Result<Value> {
     if action.writes_client() && !config::issues(&mgr.config_dir).is_empty() {
         anyhow::bail!("repair the local configuration before changing client settings");
@@ -190,6 +228,7 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
     let record = mgr.config_dir.join(match client {
         Client::OpenCode => "opencode-sync.json",
         Client::OpenWebUi => "open-webui-sync.json",
+        Client::Cindy => "cindy-sync.json",
     });
     let mut previous: Option<Link> = if record.try_exists()? { Some(serde_json::from_slice(&std::fs::read(&record)?)?) } else { None };
     // Opting out is local and remains possible if another file needs repair.
@@ -214,6 +253,17 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
     let mut applied = WebSettings::default();
     let probe = match client {
         Client::OpenCode => opencode::configure(models, &cfg, &action, previous.as_ref()),
+        Client::Cindy => {
+            let action = action.clone();
+            let prev = previous.as_ref().map(|link| Link {
+                path: link.path.clone(),
+                url: link.url.clone(),
+                provider: link.provider.clone(),
+                shared_models: link.shared_models,
+                web: link.web.clone(),
+            });
+            tokio::task::spawn_blocking(move || cindy::configure(models, &cfg, &action, prev.as_ref())).await?
+        }
         Client::OpenWebUi => {
             let old = previous.as_ref().map(|link| (link.path.clone(), link.url.clone()));
             let mut last = previous.as_ref().map(|link| link.web.clone()).unwrap_or_default();
@@ -252,7 +302,7 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
             path: serde_json::from_value(data["path"].clone())?,
             url,
             provider: data.pointer("/config/providers/lmm").cloned(),
-            shared_models: matches!(client, Client::OpenCode) && shared_models,
+            shared_models: matches!(client, Client::OpenCode | Client::Cindy) && shared_models,
         };
         if previous.as_ref() != Some(&link) {
             config::save_json(&record, &link)?;
@@ -262,6 +312,8 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
     data["auto_sync"] = Value::Bool(enabled);
     if matches!(client, Client::OpenWebUi) {
         data["database_selected"] = json!(config::load_settings(&mgr.config_dir).is_ok_and(|s| s.open_webui_db.is_some()));
+    } else if matches!(client, Client::Cindy) {
+        data["database_selected"] = json!(config::load_settings(&mgr.config_dir).is_ok_and(|s| s.cindy_db.is_some()));
     }
     Ok(data)
 }
@@ -275,7 +327,7 @@ pub async fn watch(mgr: Arc<Manager>) {
         if !config::issues(&mgr.config_dir).is_empty() {
             continue;
         }
-        for client in [Client::OpenCode, Client::OpenWebUi] {
+        for client in [Client::OpenCode, Client::OpenWebUi, Client::Cindy] {
             let mut result = configure(&mgr, client, Action::Refresh).await;
             // A checkpoint or another client write can briefly lock SQLite.
             // Re-read consent and destination on each retry, outside the lock.
@@ -343,5 +395,41 @@ mod tests {
             assert_eq!(configure(&mgr, Client::OpenWebUi, Action::Preview).await.unwrap()["state"], "current");
             assert_eq!(versions(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn cindy_database_selection_and_sync_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = test_manager(dir.path(), 32 << 30);
+        let path = dir.path().join("cindy-local-v1.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE custom_providers (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                runtimes TEXT DEFAULT '{}' NOT NULL,
+                sort_order INTEGER DEFAULT 0 NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                auth TEXT
+            );"#,
+        )
+        .unwrap();
+
+        select_cindy_database(&mgr, Some(path.clone())).await.unwrap();
+        let preview = configure(&mgr, Client::Cindy, Action::Preview).await.unwrap();
+        assert_eq!(preview["state"], "missing");
+        assert_eq!(preview["database_selected"], true);
+
+        let enable = Action::Apply { target: Some(path.clone()), enable: true };
+        let connected = configure(&mgr, Client::Cindy, enable).await.unwrap();
+        assert_eq!(connected["state"], "current");
+        assert_eq!(connected["auto_sync"], true);
+        // Changing database while sync is active must be rejected.
+        assert!(select_cindy_database(&mgr, None).await.is_err());
+
+        let disabled = configure(&mgr, Client::Cindy, Action::Disable).await.unwrap();
+        assert_eq!(disabled["auto_sync"], false);
+        assert!(select_cindy_database(&mgr, None).await.is_ok());
     }
 }
