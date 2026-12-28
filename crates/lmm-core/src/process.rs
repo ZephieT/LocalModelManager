@@ -519,6 +519,7 @@ pub(crate) mod tests {
                 uncapped_bytes: 0,
                 kv_bytes: None,
                 projector_bytes: 0,
+                weights_bytes: 0,
                 prompt_cache: None,
                 fatal_logs: vec![],
                 mapped_files: vec![],

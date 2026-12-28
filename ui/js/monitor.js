@@ -67,14 +67,63 @@ function resultPill(r) {
   return r.result === "stopped" || r.aborted ? `<span class="pill">已停止</span>` : `<span class="pill ok">完成</span>`;
 }
 
+function anatomyParts(a, cached, promptTotal) {
+  if (!a) return [];
+  const parts = [];
+  if (a.system_tokens) parts.push(`系统约 ${fmtNum(a.system_tokens)}`);
+  if (a.tool_count || a.tools_tokens) {
+    parts.push(`工具 ${fmtNum(a.tool_count)} 个约 ${fmtNum(a.tools_tokens)}`);
+  }
+  if (a.history_tokens) parts.push(`对话约 ${fmtNum(a.history_tokens)}`);
+  if (a.image_count) parts.push(`图片 ${fmtNum(a.image_count)} 张`);
+  if (cached > 0 && promptTotal > 0) {
+    const pct = Math.min(100, Math.round((cached / promptTotal) * 100));
+    parts.push(`缓存命中 ${pct}%`);
+  }
+  return parts;
+}
+
+function promptTooltip(r) {
+  const lines = [];
+  if (r.cached_tokens) lines.push(`其中缓存命中 ${fmtNum(r.cached_tokens)}`);
+  const parts = anatomyParts(r.anatomy, 0, 0);
+  if (parts.length) lines.push(`输入构成：${parts.join("，")}`);
+  return lines.join("\n");
+}
+
+function diagText(diag) {
+  switch (diag.code) {
+    case "vram_spilled":
+      return `有 ${gb(diag.shared_bytes)} 溢出到 Windows 共享显存（专用显存 ${gb(diag.dedicated_bytes)}），速度可能大幅下降。建议调小上下文、开启 KV 量化（q8_0 或 q4_0），或精简客户端工具数量。`;
+    case "heavy_tools": {
+      const pct = diag.prompt_tokens > 0 && diag.tools_tokens
+        ? Math.min(100, Math.round((diag.tools_tokens / diag.prompt_tokens) * 100))
+        : 0;
+      return `本次请求携带 ${fmtNum(diag.tool_count)} 个工具定义（约 ${fmtNum(diag.tools_tokens)} token${pct ? `，占输入约 ${pct}%` : ""}）。大量工具定义会拖慢读提示并占满显存，可关闭不用的 MCP 或插件，或换用轻量运行时（如 Pi）。`;
+    }
+    case "cache_miss":
+      return `连续长输入（${fmtNum(diag.prompt_tokens)} token）几乎未命中提示缓存（仅命中 ${fmtNum(diag.cached_tokens)}）。可检查客户端是否每轮改动系统提示或工具顺序，并确认调参页未关闭提示缓存。`;
+    case "context_near_full":
+      return `当前上下文已使用约 ${diag.context_pct}%（${fmtNum(diag.prompt_tokens)} token），继续对话可能触发截断或降速，建议新建会话或由客户端压缩历史。`;
+    default:
+      return diag.message;
+  }
+}
+
 // Rows of finished requests, for the monitor and the usage page.
 // `extra(r)` adds cells after the time, `live` holds rows to put first.
 function requestTable(rows, { live = "", extraHead = "", extra = () => "", apiHead = "来源" } = {}) {
-  return `<table><tr><th>时间</th>${extraHead}<th>${apiHead}</th><th>输入</th><th>输出</th><th>首字</th><th>速度</th><th>耗时</th><th>结果</th></tr>${live}${rows.map((r) => `<tr>
+  return `<table><tr><th>时间</th>${extraHead}<th>${apiHead}</th><th>输入</th><th>输出</th><th>首字</th><th>速度</th><th>耗时</th><th>结果</th></tr>${live}${rows.map((r) => {
+        const tip = promptTooltip(r);
+        const toolBadge = r.anatomy?.tools_tokens >= 8000
+          ? ` <span class="tag warn" title="携带 ${fmtNum(r.anatomy.tool_count)} 个工具定义，约 ${fmtNum(r.anatomy.tools_tokens)} token">${fmtNum(r.anatomy.tool_count)} 工具</span>`
+          : "";
+        return `<tr>
         <td>${whenText(r.started_ms)}${RUN_TAG[r.kind] ? ` <span class="tag">${RUN_TAG[r.kind]}</span>` : ""}</td>${extra(r)}<td>${esc(API_NAME[r.api] || r.api)}${r.stream ? "" : " <span class='muted'>整段</span>"}</td>
-        <td${r.cached_tokens ? ` title="其中缓存命中 ${fmtNum(r.cached_tokens)}"` : ""}>${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}</td><td>${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
+        <td${tip ? ` title="${esc(tip)}"` : ""}>${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}${toolBadge}</td><td>${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
         <td>${fmtMs(r.ttft_ms)}</td><td><b>${speedCell(r)}</b></td><td>${fmtMs(r.duration_ms)}</td>
-        <td>${resultPill(r)}</td></tr>`).join("")}</table>`;
+        <td>${resultPill(r)}</td></tr>`;
+      }).join("")}</table>`;
 }
 
 // Bars for the generation speed of recent requests (oldest left).
@@ -109,12 +158,15 @@ function usageSize(bytes) {
 function resourceLegend(proc, unified) {
   const ram = unified ? "统一内存" : "内存";
   const vram = proc && proc.vram_bytes == null ? "暂无数据" : usageSize(proc?.vram_bytes);
+  const shared = !unified && proc?.shared_vram_bytes > 0
+    ? `<span><i class="shared-vram"></i>共享显存 ${esc(usageSize(proc.shared_vram_bytes))}</span>`
+    : "";
   return `<span><i class="ram"></i>${ram} ${esc(usageSize(proc?.memory_bytes))}</span>
-    ${unified ? "" : `<span><i class="vram"></i>专用显存 ${esc(vram)}</span>`}
+    ${unified ? "" : `<span><i class="vram"></i>专用显存 ${esc(vram)}</span>${shared}`}
     <span><i class="cpu"></i>CPU</span>`;
 }
 
-// RAM and dedicated VRAM share a GiB scale. CPU uses its own percentage scale.
+// RAM and dedicated/shared VRAM share a GiB scale. CPU uses its own percentage scale.
 function resourceChart(samples, unified) {
   const W = 600, H = 150, pad = 4;
   if (samples.length < 2) return `<div class="chart-empty">采集中…</div>`;
@@ -122,33 +174,46 @@ function resourceChart(samples, unified) {
   const x = (t) => pad + ((t - t0) / (t1 - t0 || 1)) * (W - pad * 2);
   const peakMem = Math.max(...samples.map((s) => s.memory_bytes));
   const vramValues = unified ? [] : samples.map((s) => s.vram_bytes).filter(Number.isFinite);
+  const sharedValues = unified ? [] : samples.map((s) => s.shared_vram_bytes).filter((v) => Number.isFinite(v) && v > 0);
   const peakVram = vramValues.length ? Math.max(...vramValues) : null;
-  const maxMem = Math.max(peakMem, peakVram ?? 0, 1) * 1.15;
+  const peakShared = sharedValues.length ? Math.max(...sharedValues) : null;
+  const maxMem = Math.max(peakMem, peakVram ?? 0, peakShared ?? 0, 1) * 1.15;
   const maxCpu = Math.max(100, ...samples.map((s) => s.cpu_percent)) * 1.1;
   const y = (bytes) => H - 18 - (bytes / maxMem) * (H - 30);
   const mem = smoothPath(samples.map((s) => [x(s.t), y(s.memory_bytes)]));
-  // Start a new segment after a missing measurement.
-  let vram = "";
-  if (vramValues.length) {
+  const seriesPath = (pick) => {
+    let path = "";
     let start = true;
     for (const s of samples) {
-      if (Number.isFinite(s.vram_bytes)) {
-        vram += `${start ? "M" : "L"}${x(s.t).toFixed(1)},${y(s.vram_bytes).toFixed(1)}`;
+      const val = pick(s);
+      if (Number.isFinite(val)) {
+        path += `${start ? "M" : "L"}${x(s.t).toFixed(1)},${y(val).toFixed(1)}`;
         start = false;
       } else {
         start = true;
       }
     }
-  }
+    return path;
+  };
+  // Start a new segment after a missing measurement.
+  const vram = vramValues.length ? seriesPath((s) => s.vram_bytes) : "";
+  const sharedVram = sharedValues.length ? seriesPath((s) => s.shared_vram_bytes) : "";
   const cpu = smoothPath(samples.map((s) => [x(s.t), H - 18 - (s.cpu_percent / maxCpu) * (H - 30)]));
   const span = Math.round((t1 - t0) / 60000);
-  const gpuNote = unified ? "CPU 和 GPU 共享内存" : peakVram == null ? "" : `显存最高 ${usageSize(peakVram)}`;
+  const gpuNote = unified
+    ? "CPU 和 GPU 共享内存"
+    : peakVram == null
+      ? ""
+      : peakShared != null && peakShared >= 512 * MiB
+        ? `显存最高 ${usageSize(peakVram)}，共享显存 ${usageSize(peakShared)}`
+        : `显存最高 ${usageSize(peakVram)}`;
   return `<div class="chart-wrap"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
     <defs><linearGradient id="memfill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:var(--accent);stop-opacity:.32"/><stop offset="1" style="stop-color:var(--accent);stop-opacity:0"/></linearGradient></defs>
     <g class="tick"><line x1="0" x2="${W}" y1="${H - 18}" y2="${H - 18}"/></g>
     <path d="${mem} L${x(t1)},${H - 18} L${x(samples[0].t)},${H - 18} Z" fill="url(#memfill)"/>
     <path d="${mem}" class="line ram" vector-effect="non-scaling-stroke"/>
     ${vram ? `<path d="${vram}" class="line vram" vector-effect="non-scaling-stroke"/>` : ""}
+    ${sharedVram ? `<path d="${sharedVram}" class="line shared-vram" vector-effect="non-scaling-stroke"/>` : ""}
     <path d="${cpu}" class="line cpu" vector-effect="non-scaling-stroke"/></svg>
     ${axLabel(`内存最高 ${usageSize(peakMem)}`, 0.5, 0)}
     ${gpuNote ? axLabel(gpuNote, 99.5, 0, "end") : ""}
@@ -262,6 +327,7 @@ function drawMonitor(d) {
   if (!box.querySelector(".mon-grid")) {
     box.innerHTML = `
       <div class="mon-head" id="mon-head"></div>
+      <div class="glass-inset panel diag-panel hidden" id="mon-diag"></div>
       <div class="mon-grid" id="mon-stats"></div>
       <div class="mon-charts">
         <div class="glass-inset panel"><div class="panel-title">生成速度 <span class="muted small">tok/s</span></div><div id="mon-speed"></div></div>
@@ -286,6 +352,15 @@ function drawMonitor(d) {
     <span>${d.managed ? `已运行 ${fmtDur(d.uptime_s)}` : "外部服务"}</span>
     ${proc?.pid ? `<span>PID ${proc.pid}</span>` : ""}
     ${d.paged_out ? `<div class="warn-line small mon-warn">${esc(warnText({ code: "model_paged_out", model_id: d.model_id, bytes: d.paged_out.in_memory_bytes, limit_bytes: d.paged_out.peak_bytes }))}</div>` : ""}`;
+
+  const diags = d.diagnostics || [];
+  const diagBox = $("#mon-diag");
+  diagBox.classList.toggle("hidden", !diags.length);
+  if (diags.length) {
+    setHtml(diagBox, `<div class="panel-title">运行诊断</div><div class="diag-list">${diags.map((diag) =>
+      `<div class="diag-item small ${diag.severity === "warn" ? "warn-line" : "muted"}" data-diag="${esc(diag.code)}">${esc(diagText(diag))}</div>`
+    ).join("")}</div>`);
+  }
 
   const gen = recent.map((r) => r.gen_tps).reverse();
   const queued = d.queued ? `，排队 ${d.queued}` : "";
@@ -321,10 +396,18 @@ function drawMonitor(d) {
   const ctx = d.context || {};
   const pct = ctx.size && ctx.last_tokens ? Math.min(100, (ctx.last_tokens / ctx.size) * 100) : 0;
   const t = d.totals;
+  const refReq = cur?.anatomy ? cur : (last?.anatomy ? last : recent.find((r) => r.anatomy));
+  const refParts = refReq
+    ? anatomyParts(refReq.anatomy, refReq === cur ? 0 : (refReq.cached_tokens || 0), refReq === cur ? (cur.prompt_total || cur.prompt_estimate || 0) : (refReq.prompt_tokens || 0))
+    : [];
+  const anatomyHtml = refParts.length
+    ? `<div class="anatomy-line small muted">${refReq === cur ? "当前输入构成：" : "最近输入构成："}${esc(refParts.join("，"))}</div>`
+    : "";
   $("#mon-ctx").innerHTML = `<div class="ctx-row"><div style="flex:1">
       <div class="panel-title">上下文 <span class="muted small">${ctx.last_tokens ? `上次 ${d.last?.approx_prompt ? "约 " : ""}${fmtNum(ctx.last_tokens)} / ${fmtNum(ctx.size)} token` : ctx.size ? `上限 ${fmtNum(ctx.size)} token` : "上限未知"}</span>
         <span class="tag" title="${esc(ctxNote(ctx))}">${esc(ctxSource(ctx))}</span></div>
-      <div class="bar ctx-bar"><div class="${pct > 90 ? "hot" : pct > 70 ? "warm" : ""}" style="width:${pct}%"></div></div></div>
+      <div class="bar ctx-bar"><div class="${pct > 90 ? "hot" : pct > 70 ? "warm" : ""}" style="width:${pct}%"></div></div>
+      ${anatomyHtml}</div>
       <div class="totals"><div><b>${fmtNum(t.prompt_tokens)}</b><span>输入 token</span></div><div><b>${fmtNum(t.completion_tokens)}</b><span>输出 token</span></div>
       <div><b class="${t.errors ? "bad" : ""}">${fmtNum(t.errors)}</b><span>出错</span></div><div><b>${fmtNum(t.aborted)}</b><span>中途停止</span></div></div></div>`;
 
@@ -333,11 +416,17 @@ function drawMonitor(d) {
     if (waiting(l)) return "等待响应";
     return l.prompt_total ? `读提示 ${Math.round((l.prompt_done / l.prompt_total) * 100)}%` : "读提示";
   };
-  const liveRows = live.slice().reverse().map((l) => `<tr class="live">
+  const liveRows = live.slice().reverse().map((l) => {
+    const tip = promptTooltip(l);
+    const toolBadge = l.anatomy?.tools_tokens >= 8000
+      ? ` <span class="tag warn" title="携带 ${fmtNum(l.anatomy.tool_count)} 个工具定义，约 ${fmtNum(l.anatomy.tools_tokens)} token">${fmtNum(l.anatomy.tool_count)} 工具</span>`
+      : "";
+    return `<tr class="live">
         <td>${clock(l.started_ms)}</td><td>${esc(API_NAME[l.api] || l.api)}${l.stream ? "" : " <span class='muted'>整段</span>"}</td>
-        <td>${l.prompt_total ? fmtNum(l.prompt_total) : l.prompt_estimate ? fmtNum(l.prompt_estimate) + "<span class='muted'>≈</span>" : "–"}</td><td>${fmtNum(l.tokens)}</td>
+        <td${tip ? ` title="${esc(tip)}"` : ""}>${l.prompt_total ? fmtNum(l.prompt_total) : l.prompt_estimate ? fmtNum(l.prompt_estimate) + "<span class='muted'>≈</span>" : "–"}${toolBadge}</td><td>${fmtNum(l.tokens)}</td>
         <td>${fmtMs(l.ttft_ms)}</td><td><b>${fmtTps(l.current_tps ?? l.gen_tps)}</b></td><td>${fmtMs(l.elapsed_ms)}</td>
-        <td><span class="pill live">${liveLabel(l)}</span></td></tr>`).join("");
+        <td><span class="pill live">${liveLabel(l)}</span></td></tr>`;
+  }).join("");
   $("#mon-recent").innerHTML = recent.length || live.length
     ? requestTable(recent.slice(0, 20), { live: liveRows })
     : `<div class="chart-empty">暂无请求</div>`;

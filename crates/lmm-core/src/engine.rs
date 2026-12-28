@@ -209,6 +209,9 @@ pub struct MemInfo {
     /// The part of that budget cached prompts may use, when it is less than the whole:
     /// loaded models' caches may still grow, and other apps hold memory too.
     pub cache_room_bytes: Option<u64>,
+    /// Dedicated GPU memory budget on discrete-GPU hosts (Windows), used to keep
+    /// auto-fitted context from silently spilling into WDDM shared memory.
+    pub vram_budget_bytes: Option<u64>,
 }
 
 impl MemInfo {
@@ -807,6 +810,8 @@ pub struct LaunchSpec {
     /// Memory for cached prompts, when the engine keeps such a cache.
     pub prompt_cache: Option<PromptCache>,
     pub projector_bytes: u64,
+    /// Total model weights on GPU/RAM (main model + draft + vision projector).
+    pub weights_bytes: u64,
     pub fatal_logs: Vec<String>,
     /// Model files the engine maps into memory (see EngineManifest::maps_model_file).
     pub mapped_files: Vec<PathBuf>,
@@ -1009,7 +1014,9 @@ pub fn build_launch(
                 });
                 let fitted = if rule.fit && is_context {
                     let max = entry.gguf.as_ref().and_then(|g| g.context_length);
-                    fit_with_weights(entry, params, &p.tune, allocation, weights, cache_rule.as_ref(), preferred.or(max))
+                    let mut fit_mem = allocation;
+                    fit_mem.vram_budget_bytes = vram_fit_budget(m, entry, params, weights, allocation.vram_budget_bytes);
+                    fit_with_weights(entry, params, &p.tune, fit_mem, weights, cache_rule.as_ref(), preferred.or(max))
                 } else {
                     None
                 };
@@ -1154,6 +1161,7 @@ pub fn build_launch(
         kv_bytes,
         prompt_cache,
         projector_bytes,
+        weights_bytes: weights,
         fatal_logs: m.fatal_logs.clone(),
         mapped_files,
         stop_path: http_stop.map(|s| s.path.clone()),
@@ -1252,6 +1260,65 @@ pub fn fit_context(entry: &CatalogEntry, params: &LoadParams, steps: &[Value], m
     fit_with_weights(entry, params, steps, mem, entry.size_bytes, None, max)
 }
 
+/// Apply the discrete-GPU VRAM budget to auto-context only when the model is expected
+/// to keep all layers on GPU and its weights fit in VRAM.
+fn vram_fit_budget(
+    manifest: &EngineManifest,
+    entry: &CatalogEntry,
+    params: &LoadParams,
+    weights: u64,
+    vram_budget: Option<u64>,
+) -> Option<u64> {
+    let budget = vram_budget.filter(|&b| b > 0)?;
+    if !manifest.params.iter().any(|p| p.key == "gpu_layers") {
+        return None;
+    }
+    let layers = entry.gguf.as_ref().and_then(|g| g.block_count);
+    let partial = params
+        .values
+        .get("gpu_layers")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .is_some_and(|n| n == 0 || layers.is_some_and(|l| n < l));
+    if partial || estimate_bytes(weights, 0) >= budget {
+        return None;
+    }
+    Some(budget)
+}
+
+/// Largest context smaller than `current_ctx` that fits weights + KV within `vram_budget`.
+/// Returns None when weights alone exceed `vram_budget` or no smaller step fits.
+pub(crate) fn fit_context_for_vram(
+    entry: &CatalogEntry,
+    params: &LoadParams,
+    steps: &[Value],
+    weights: u64,
+    vram_budget: u64,
+    current_ctx: u64,
+) -> Option<u64> {
+    let max = entry.gguf.as_ref()?.context_length.unwrap_or(current_ctx).min(current_ctx);
+    if vram_budget == 0 || weights == 0 || estimate_bytes(weights, 0) >= vram_budget {
+        return None;
+    }
+    let mut cands: Vec<u64> = [4096u64, 8192, 16384, 32768, 65536, 131072, 196608, 262144]
+        .into_iter()
+        .chain(steps.iter().filter_map(Value::as_u64))
+        .filter(|&c| c > 0 && c < current_ctx && c <= max)
+        .collect();
+    cands.sort_unstable();
+    cands.dedup();
+    cands.into_iter().rev().find(|&c| kv_cache_bytes(entry, params, c).is_some_and(|kv| estimate_bytes(weights, kv) <= vram_budget))
+}
+
+/// Returns true when switching KV cache from f16/f32 to q8_0 makes `ctx` fit inside `vram_budget`.
+pub(crate) fn q8_kv_fits_vram(entry: &CatalogEntry, params: &LoadParams, weights: u64, vram_budget: u64, ctx: u64) -> bool {
+    if vram_budget == 0 || weights == 0 || ctx == 0 || kv_bytes_per_elem(params) <= 1.1 {
+        return false;
+    }
+    let mut q8 = params.clone();
+    q8.values.insert("cache_type".into(), Value::String("q8_0".into()));
+    kv_cache_bytes(entry, &q8, ctx).is_some_and(|kv| estimate_bytes(weights, kv) <= vram_budget)
+}
+
 fn fit_with_weights(
     entry: &CatalogEntry,
     params: &LoadParams,
@@ -1273,8 +1340,12 @@ fn fit_with_weights(
     cands.dedup();
     let fits = |c: u64| {
         kv_cache_bytes(entry, params, c).is_some_and(|kv| {
+            let est = estimate_bytes(weights, kv);
             let cached = cache.map_or(0, |rule| rule.set_bytes(kv));
-            estimate_bytes(weights, kv).saturating_add(cached).saturating_add(1 << 30) <= mem.free_budget_bytes
+            // Prompt cache stays in system RAM, not dedicated VRAM.
+            let ram_ok = est.saturating_add(cached).saturating_add(1 << 30) <= mem.free_budget_bytes;
+            let vram_ok = mem.vram_budget_bytes.is_none_or(|vb| est <= vb);
+            ram_ok && vram_ok
         })
     };
     // The smallest step is the floor even if it doesn't fit; the load check reports memory.
@@ -2274,6 +2345,54 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         // Without the model's layout the fixed rule applies.
         let spec = build_launch(&eng, &entry(), &LoadParams::default(), None, 1, roomy).unwrap();
         assert_eq!((spec.context, spec.context_source), (Some(8192), "auto"));
+    }
+
+    #[test]
+    fn vram_budget_caps_auto_context_and_suggests_smaller_context() {
+        let eng = installed("llamacpp", "--parallel --metrics");
+        let mut e = entry();
+        e.size_bytes = 15 * GB;
+        e.gguf = Some(crate::detect::gguf::GgufInfo {
+            architecture: Some("qwen4".into()),
+            context_length: Some(262144),
+            block_count: Some(30),
+            embedding_length: Some(2816),
+            head_count: Some(16),
+            head_count_kv: Some(8),
+            key_length: Some(256),
+            value_length: Some(256),
+            ..Default::default()
+        });
+        let p = LoadParams::default();
+        // Plenty of system RAM (64 GiB) but a 20 GiB dedicated VRAM budget caps auto-context.
+        let ram_only = MemInfo { total_bytes: 64 * GB, free_budget_bytes: 50 * GB, ..Default::default() };
+        let with_vram = MemInfo { vram_budget_bytes: Some(20 * GB), ..ram_only };
+        let uncapped = build_launch(&eng, &e, &p, None, 1, ram_only).unwrap();
+        let capped = build_launch(&eng, &e, &p, None, 1, with_vram).unwrap();
+        assert!(uncapped.context.unwrap() > capped.context.unwrap(), "{:?} vs {:?}", uncapped.context, capped.context);
+        assert!(capped.uncapped_bytes <= 20 * GB, "expected {} <= 20 GiB", capped.uncapped_bytes);
+
+        // Explicit partial offload leaves VRAM auto-capping off so CPU/RAM layers can be used.
+        let mut partial = LoadParams::default();
+        partial.values.insert("gpu_layers".into(), 10.into());
+        let partial_spec = build_launch(&eng, &e, &partial, None, 1, with_vram).unwrap();
+        assert_eq!(partial_spec.context, uncapped.context);
+
+        // fit_context_for_vram finds a smaller step that fits when the chosen context overflows VRAM.
+        let steps: Vec<Value> = [8192, 16384, 32768, 65536, 131072, 262144].into_iter().map(Value::from).collect();
+        let suggested = fit_context_for_vram(&e, &p, &steps, e.size_bytes, 20 * GB, 262144);
+        assert_eq!(suggested, capped.context);
+        // If weights themselves do not fit in VRAM, no context shrink can fix it.
+        assert_eq!(fit_context_for_vram(&e, &p, &steps, e.size_bytes, 10 * GB, 262144), None);
+
+        // q8_kv_fits_vram returns true when switching from f16 to q8_0 brings the context under VRAM budget.
+        let kv_f16 = kv_cache_bytes(&e, &p, 262144).unwrap();
+        let mut p_q8 = p.clone();
+        p_q8.values.insert("cache_type".into(), Value::String("q8_0".into()));
+        let kv_q8 = kv_cache_bytes(&e, &p_q8, 262144).unwrap();
+        let mid_budget = (estimate_bytes(e.size_bytes, kv_q8) + estimate_bytes(e.size_bytes, kv_f16)) / 2;
+        assert!(q8_kv_fits_vram(&e, &p, e.size_bytes, mid_budget, 262144));
+        assert!(!q8_kv_fits_vram(&e, &p_q8, e.size_bytes, mid_budget, 262144));
     }
 
     #[test]

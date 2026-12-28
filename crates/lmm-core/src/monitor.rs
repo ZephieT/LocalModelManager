@@ -13,16 +13,76 @@ use serde_json::Value;
 use crate::process::LogBuffer;
 use crate::requests::{Caller, Entry, Kind, Pending, RequestLog};
 
-#[cfg(any(windows, test))]
-mod vram;
+pub(crate) mod vram;
 
 /// Two seconds apart, so five minutes of history.
 const SAMPLES: usize = 150;
 /// Non-streaming bodies larger than this are passed through without reading the usage.
 const MAX_BODY: usize = 8 << 20;
+/// Sustained shared GPU memory threshold (Windows WDDM spillover warning).
+const SPILL_MIN_SHARED: u64 = 1 << 30;
+const SPILL_MIN_DEDICATED: u64 = 1 << 30;
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Estimated token breakdown of a request's prompt, without storing any prompt text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PromptAnatomy {
+    /// Estimated tokens from system / developer instructions.
+    pub system_tokens: u64,
+    /// Estimated tokens from serialized tool / function schemas.
+    pub tools_tokens: u64,
+    /// Number of tool definitions attached to the request.
+    pub tool_count: u32,
+    /// Estimated tokens from user, assistant and tool conversation turns.
+    pub history_tokens: u64,
+    /// Number of conversation messages (excluding system / developer).
+    pub message_count: u32,
+    /// Number of images attached to the request.
+    pub image_count: u32,
+}
+
+impl PromptAnatomy {
+    pub fn total(&self) -> u64 {
+        self.system_tokens
+            .saturating_add(self.tools_tokens)
+            .saturating_add(self.history_tokens)
+            .saturating_add(u64::from(self.message_count) * 4)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.system_tokens == 0
+            && self.tools_tokens == 0
+            && self.tool_count == 0
+            && self.history_tokens == 0
+            && self.message_count == 0
+            && self.image_count == 0
+    }
+}
+
+/// Actionable evidence-based diagnostic for the monitoring view.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    /// "warn" or "info".
+    pub severity: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedicated_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_pct: Option<u64>,
 }
 
 /// One request that went through the gateway to this model.
@@ -49,6 +109,9 @@ pub struct RequestRecord {
     /// said, usually because the client stopped the request before the end.
     #[serde(default)]
     pub approx_prompt: bool,
+    /// Structural breakdown of the prompt (system, tools, history). No text is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anatomy: Option<PromptAnatomy>,
     pub ttft_ms: Option<u64>,
     pub duration_ms: u64,
     pub prompt_tps: Option<f64>,
@@ -89,6 +152,9 @@ pub struct ResourceSample {
     pub memory_bytes: u64,
     /// Dedicated GPU memory only. None when shared with RAM or unavailable.
     pub vram_bytes: Option<u64>,
+    /// Windows WDDM shared GPU memory (system RAM mapped for GPU spillover).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_vram_bytes: Option<u64>,
     /// Part of `memory_bytes` that is model files mapped into memory (llama.cpp does this
     /// by default). Activity Monitor counts these pages under Cached Files, not under the
     /// process, so its Memory column shows `memory_bytes - mapped_bytes`. 0 where unknown.
@@ -140,6 +206,7 @@ pub struct LiveState {
     pub api: String,
     pub stream: bool,
     prompt_estimate: AtomicU64,
+    anatomy: Mutex<Option<PromptAnatomy>>,
     tokens: AtomicU64,
     first_token_ms: AtomicU64,
     /// Engine log lines written before the request started (see `prompt_progress`).
@@ -159,6 +226,9 @@ pub struct LiveView {
     pub phase: &'static str,
     /// Rough prompt size from the request text.
     pub prompt_estimate: Option<u64>,
+    /// Estimated prompt breakdown (system, tools, history).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anatomy: Option<PromptAnatomy>,
     /// Streamed chunks so far (about one token each).
     pub tokens: u64,
     pub ttft_ms: Option<u64>,
@@ -200,6 +270,7 @@ impl LiveState {
             stream: self.stream,
             phase: if first > 0 { "generating" } else { "prompt" },
             prompt_estimate: (est > 0).then_some(est),
+            anatomy: self.anatomy.lock().unwrap().clone(),
             tokens,
             ttft_ms: (first > 0).then(|| first.saturating_sub(self.started_ms)),
             gen_tps,
@@ -350,6 +421,31 @@ impl Monitor {
         self.inner.lock().unwrap().samples.back().map(|s| s.memory_bytes)
     }
 
+    /// The newest dedicated VRAM sample (Windows), if available.
+    pub fn vram_bytes(&self) -> Option<u64> {
+        self.inner.lock().unwrap().samples.back().and_then(|s| s.vram_bytes)
+    }
+
+    /// Windows WDDM shared GPU memory spillover: returns `(shared_bytes, dedicated_bytes)`
+    /// when the engine holds >= 1 GiB in shared GPU memory across two consecutive recent samples.
+    pub fn vram_spilled(&self) -> Option<(u64, u64)> {
+        let time = now_ms();
+        let inner = self.inner.lock().unwrap();
+        let mut samples = inner.samples.iter().rev();
+        let last = samples.next()?;
+        let prev = samples.next()?;
+        if time.saturating_sub(last.t) > 6000 {
+            return None;
+        }
+        let ok = |s: &ResourceSample| match (s.shared_vram_bytes, s.vram_bytes) {
+            (Some(shared), Some(ded)) if shared >= SPILL_MIN_SHARED && ded >= SPILL_MIN_DEDICATED => Some((shared, ded)),
+            _ => None,
+        };
+        let (shared, ded) = ok(last)?;
+        ok(prev)?;
+        Some((shared, ded))
+    }
+
     /// Newest sample's mapped-file part (see `ResourceSample::mapped_bytes`).
     pub fn mapped_bytes(&self) -> u64 {
         self.inner.lock().unwrap().samples.back().map(|s| s.mapped_bytes).unwrap_or(0)
@@ -407,60 +503,239 @@ pub struct Tracker {
     done: bool,
 }
 
+fn count_chars(s: &str, ascii: &mut u64, other: &mut u64) {
+    for c in s.chars() {
+        if c.is_ascii() {
+            *ascii += 1;
+        } else {
+            *other += 1;
+        }
+    }
+}
+
+fn chars_to_tokens(ascii: u64, other: u64) -> u64 {
+    ascii.div_ceil(4) + (other * 3).div_ceil(5)
+}
+
+fn walk_text_and_images(v: &Value, ascii: &mut u64, other: &mut u64, images: &mut u32) {
+    match v {
+        Value::String(s) => count_chars(s, ascii, other),
+        Value::Array(a) => a.iter().for_each(|x| walk_text_and_images(x, ascii, other, images)),
+        Value::Object(o) => {
+            if matches!(o.get("type").and_then(Value::as_str), Some("image" | "image_url" | "input_image")) {
+                *images = images.saturating_add(1);
+                return;
+            }
+            if let Some(arr) = o.get("images").and_then(Value::as_array) {
+                *images = images.saturating_add(arr.len() as u32);
+            }
+            for (k, x) in o {
+                // Images and other base64 payloads aren't text.
+                if matches!(k.as_str(), "text" | "content" | "prompt" | "system" | "input" | "messages" | "instructions" | "arguments") {
+                    walk_text_and_images(x, ascii, other, images);
+                } else if k == "tool_calls" {
+                    if let Ok(raw) = serde_json::to_string(x) {
+                        count_chars(&raw, ascii, other);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Breaks down an incoming OpenAI / Responses / Anthropic / Ollama request into estimated
+/// token buckets (system, tools, history) and counts, without retaining any text.
+pub fn analyze_prompt(v: &Value) -> PromptAnatomy {
+    let (mut sys_a, mut sys_o) = (0u64, 0u64);
+    let (mut hist_a, mut hist_o) = (0u64, 0u64);
+    let (mut tools_a, mut tools_o) = (0u64, 0u64);
+    let mut tool_count = 0u32;
+    let mut message_count = 0u32;
+    let mut image_count = 0u32;
+
+    for k in ["system", "instructions"] {
+        if let Some(val) = v.get(k) {
+            walk_text_and_images(val, &mut sys_a, &mut sys_o, &mut image_count);
+        }
+    }
+    if let Some(val) = v.get("prompt") {
+        walk_text_and_images(val, &mut hist_a, &mut hist_o, &mut image_count);
+    }
+    if let Some(arr) = v.get("images").and_then(Value::as_array) {
+        image_count = image_count.saturating_add(arr.len() as u32);
+    }
+    for k in ["messages", "input"] {
+        if let Some(val) = v.get(k) {
+            match val {
+                Value::Array(items) => {
+                    for item in items {
+                        let role = item.get("role").and_then(Value::as_str);
+                        if matches!(role, Some("system" | "developer")) {
+                            walk_text_and_images(item, &mut sys_a, &mut sys_o, &mut image_count);
+                        } else {
+                            walk_text_and_images(item, &mut hist_a, &mut hist_o, &mut image_count);
+                        }
+                        message_count = message_count.saturating_add(1);
+                    }
+                }
+                _ => walk_text_and_images(val, &mut hist_a, &mut hist_o, &mut image_count),
+            }
+        }
+    }
+    for k in ["tools", "functions"] {
+        if let Some(arr) = v.get(k).and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            tool_count = tool_count.saturating_add(arr.len() as u32);
+            if let Ok(raw) = serde_json::to_string(arr) {
+                count_chars(&raw, &mut tools_a, &mut tools_o);
+            }
+        }
+    }
+    PromptAnatomy {
+        system_tokens: chars_to_tokens(sys_a, sys_o),
+        tools_tokens: chars_to_tokens(tools_a, tools_o),
+        tool_count,
+        history_tokens: chars_to_tokens(hist_a, hist_o),
+        message_count,
+        image_count,
+    }
+}
+
 /// A rough token count for a request's text (OpenAI chat or completion, the Responses
 /// API, Anthropic Messages, Ollama): about four characters per token for ASCII, and
 /// 0.6 per character for other scripts such as Chinese (what Qwen's and Gemma's
 /// tokenizers give on ordinary Chinese text), plus a few per message. Only used when the
 /// engine gives no count.
 pub fn estimate_prompt_tokens(v: &Value) -> u64 {
-    fn text_len(v: &Value, ascii: &mut u64, other: &mut u64) {
-        match v {
-            Value::String(s) => {
-                for c in s.chars() {
-                    if c.is_ascii() {
-                        *ascii += 1;
-                    } else {
-                        *other += 1;
-                    }
-                }
-            }
-            Value::Array(a) => a.iter().for_each(|x| text_len(x, ascii, other)),
-            Value::Object(o) => {
-                for (k, x) in o {
-                    // Images and other base64 payloads aren't text.
-                    if matches!(k.as_str(), "text" | "content" | "prompt" | "system" | "input" | "messages" | "instructions") {
-                        text_len(x, ascii, other);
-                    }
-                }
-            }
-            _ => {}
+    analyze_prompt(v).total()
+}
+
+/// Produces concise, evidence-based diagnostics for a loaded model from live VRAM spillover,
+/// prompt anatomy, cache hit rates, and context utilization.
+pub fn diagnose(
+    vram_spilled: Option<(u64, u64)>,
+    live: &[LiveView],
+    recent: &[RequestRecord],
+    context_size: Option<u64>,
+) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    const GIB: f64 = (1u64 << 30) as f64;
+    if let Some((shared, dedicated)) = vram_spilled {
+        out.push(Diagnostic {
+            code: "vram_spilled",
+            severity: "warn",
+            message: format!(
+                "{:.1} GiB spilled into Windows shared GPU memory (dedicated {:.1} GiB). Inference may slow sharply.",
+                shared as f64 / GIB,
+                dedicated as f64 / GIB
+            ),
+            tool_count: None,
+            tools_tokens: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            shared_bytes: Some(shared),
+            dedicated_bytes: Some(dedicated),
+            context_pct: None,
+        });
+    }
+
+    // Prefer the active request's anatomy; otherwise inspect the most recent request.
+    let active_anatomy = live.iter().rev().find_map(|l| {
+        let a = l.anatomy.as_ref()?;
+        Some((a, l.prompt_total.or(l.prompt_estimate).unwrap_or_else(|| a.total())))
+    });
+    let latest_anatomy = active_anatomy.or_else(|| {
+        let r = recent.first()?;
+        let a = r.anatomy.as_ref()?;
+        Some((a, r.prompt_tokens.unwrap_or_else(|| a.total())))
+    });
+    if let Some((a, total)) = latest_anatomy {
+        let heavy = a.tools_tokens >= 8_000 || (a.tools_tokens >= 4_000 && total >= 8_000 && a.tools_tokens * 100 >= total * 40);
+        if heavy {
+            out.push(Diagnostic {
+                code: "heavy_tools",
+                severity: "warn",
+                message: format!(
+                    "Request carries {} tool definitions (~{} tokens). Large tool schemas slow prompt reading and consume KV cache.",
+                    a.tool_count, a.tools_tokens
+                ),
+                tool_count: Some(a.tool_count),
+                tools_tokens: Some(a.tools_tokens),
+                prompt_tokens: Some(total),
+                cached_tokens: None,
+                shared_bytes: None,
+                dedicated_bytes: None,
+                context_pct: None,
+            });
         }
     }
-    let (mut ascii, mut other) = (0, 0);
-    for k in ["messages", "prompt", "system", "input", "instructions"] {
-        text_len(&v[k], &mut ascii, &mut other);
-    }
-    // Tool schemas (OpenAI, Responses, Anthropic) are serialized into the prompt by the template.
-    if let Some(tools) = v.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
-        if let Ok(raw) = serde_json::to_string(tools) {
-            for c in raw.chars() {
-                if c.is_ascii() {
-                    ascii += 1;
-                } else {
-                    other += 1;
+
+    // Detect repeated large prompts with near-zero prompt cache hits.
+    let mut done_reqs = recent.iter().filter(|r| r.result() == "done" && r.prompt_tokens.is_some());
+    if let (Some(latest), Some(prev)) = (done_reqs.next(), done_reqs.next()) {
+        let p = latest.prompt_tokens.unwrap_or(0);
+        let prev_p = prev.prompt_tokens.unwrap_or(0);
+        let gap_ms = latest.started_ms.saturating_sub(prev.started_ms);
+        if p >= 8_000 && prev_p >= 8_000 && gap_ms <= 30 * 60 * 1000 {
+            if let Some(cached) = latest.cached_tokens {
+                if cached * 10 < p {
+                    out.push(Diagnostic {
+                        code: "cache_miss",
+                        severity: "info",
+                        message: format!(
+                            "Large prompt ({p} tokens) had only {cached} cached tokens. Check whether the client changes system prompts or tool order between turns."
+                        ),
+                        tool_count: None,
+                        tools_tokens: None,
+                        prompt_tokens: Some(p),
+                        cached_tokens: Some(cached),
+                        shared_bytes: None,
+                        dedicated_bytes: None,
+                        context_pct: None,
+                    });
                 }
             }
         }
     }
-    let msgs = v["messages"].as_array().or(v["input"].as_array()).map(|a| a.len() as u64).unwrap_or(0);
-    ascii.div_ceil(4) + (other * 3).div_ceil(5) + msgs * 4
+
+    if let Some(ctx) = context_size.filter(|&c| c > 0) {
+        let used = live
+            .iter()
+            .rev()
+            .find_map(|l| l.prompt_total.or(l.prompt_estimate).map(|p| p.saturating_add(l.tokens)))
+            .or_else(|| recent.first().map(|r| r.prompt_tokens.unwrap_or(0).saturating_add(r.completion_tokens.unwrap_or(0))))
+            .unwrap_or(0);
+        let pct = used.saturating_mul(100) / ctx;
+        if pct >= 85 {
+            out.push(Diagnostic {
+                code: "context_near_full",
+                severity: "warn",
+                message: format!(
+                    "Context is {pct}% full ({used} / {ctx} tokens). Start a new chat or compact history to avoid truncation."
+                ),
+                tool_count: None,
+                tools_tokens: None,
+                prompt_tokens: Some(used),
+                cached_tokens: None,
+                shared_bytes: None,
+                dedicated_bytes: None,
+                context_pct: Some(pct.min(100)),
+            });
+        }
+    }
+    out
 }
 
 impl Tracker {
-    /// Keeps a rough prompt token count from the request, used only if the engine gives none.
+    /// Keeps a rough prompt token count and structural breakdown from the request.
     pub fn estimate_prompt(&mut self, request: &Value) {
-        self.prompt_estimate = estimate_prompt_tokens(request);
+        let anatomy = analyze_prompt(request);
+        self.prompt_estimate = anatomy.total();
         self.live.prompt_estimate.store(self.prompt_estimate, Ordering::Relaxed);
+        if !anatomy.is_empty() {
+            *self.live.anatomy.lock().unwrap() = Some(anatomy.clone());
+            self.rec.anatomy = Some(anatomy);
+        }
     }
 
     /// Engine log lines written so far, so progress lines from before this request are skipped.
@@ -808,13 +1083,14 @@ pub(crate) fn sample_process(sys: &mut sysinfo::System, pid: u32, mapped_files: 
     usage
 }
 
-/// Use the same process tree for RAM, dedicated GPU memory and CPU.
-fn tree_usage(sys: &sysinfo::System, root: u32, t: u64, gpu: &HashMap<u32, u64>) -> ResourceSample {
+/// Use the same process tree for RAM, dedicated/shared GPU memory and CPU.
+fn tree_usage(sys: &sysinfo::System, root: u32, t: u64, gpu: &HashMap<u32, vram::GpuMemory>) -> ResourceSample {
     let procs = sys.processes();
     let mut usage = ResourceSample {
         t,
         memory_bytes: 0,
         vram_bytes: None,
+        shared_vram_bytes: None,
         mapped_bytes: 0,
         cpu_percent: 0.0,
         disk_read_bytes: sys.process(sysinfo::Pid::from_u32(root)).map_or(0, |p| p.disk_usage().total_read_bytes),
@@ -829,8 +1105,9 @@ fn tree_usage(sys: &sysinfo::System, root: u32, t: u64, gpu: &HashMap<u32, u64>)
                 usage.memory_bytes += memory;
                 usage.mapped_bytes += mapped;
                 usage.cpu_percent += p.cpu_usage();
-                if let Some(bytes) = gpu.get(&id) {
-                    *usage.vram_bytes.get_or_insert(0) += bytes;
+                if let Some(mem) = gpu.get(&id) {
+                    *usage.vram_bytes.get_or_insert(0) += mem.dedicated;
+                    *usage.shared_vram_bytes.get_or_insert(0) += mem.shared;
                 }
                 break;
             }
@@ -971,6 +1248,7 @@ mod tests {
                 disk_read_bytes: i * (6 << 30),
                 memory_bytes: 15 << 30,
                 vram_bytes: None,
+                shared_vram_bytes: None,
                 mapped_bytes: 13 << 30,
                 cpu_percent: 0.0,
             });
@@ -1224,5 +1502,118 @@ mod tests {
         let rows = log.list(Default::default(), 5).await.unwrap();
         assert_eq!((rows.len(), rows[0].record.gen_tps), (2, None));
         assert_eq!(mon.view().totals.requests, 2);
+    }
+
+    #[test]
+    fn analyzes_prompt_anatomy_across_protocols() {
+        let openai = analyze_prompt(&json!({
+            "messages": [
+                {"role": "system", "content": "You are a concise assistant."},
+                {"role": "user", "content": [{"type": "text", "text": "describe"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]}
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "write", "parameters": {"type": "object"}}}
+            ]
+        }));
+        assert!(openai.system_tokens > 0);
+        assert_eq!(openai.tool_count, 2);
+        assert!(openai.tools_tokens > 20);
+        assert!(openai.history_tokens > 0);
+        assert_eq!(openai.image_count, 1);
+
+        let anthropic = analyze_prompt(&json!({
+            "system": [{"type": "text", "text": "System prompt here"}],
+            "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64"}}, {"type": "text", "text": "你好"}]}],
+            "tools": [{"name": "bash", "description": "Run shell commands", "input_schema": {"type": "object"}}]
+        }));
+        assert!(anthropic.system_tokens > 0);
+        assert_eq!(anthropic.tool_count, 1);
+        assert_eq!(anthropic.image_count, 1);
+        assert!(anthropic.history_tokens > 0);
+    }
+
+    #[test]
+    fn detects_sustained_vram_spill_and_produces_diagnostics() {
+        let mon = Monitor::default();
+        let now = now_ms();
+        // A single sample or small staging buffer (< 1 GiB) does not trigger spillover.
+        mon.push_sample(ResourceSample {
+            t: now - 4000,
+            memory_bytes: 4 << 30,
+            vram_bytes: Some(20 << 30),
+            shared_vram_bytes: Some(300 << 20),
+            mapped_bytes: 0,
+            cpu_percent: 0.0,
+            disk_read_bytes: 0,
+        });
+        mon.push_sample(ResourceSample {
+            t: now - 2000,
+            memory_bytes: 6 << 30,
+            vram_bytes: Some(21 << 30),
+            shared_vram_bytes: Some(2 << 30),
+            mapped_bytes: 0,
+            cpu_percent: 0.0,
+            disk_read_bytes: 0,
+        });
+        assert_eq!(mon.vram_spilled(), None);
+        mon.push_sample(ResourceSample {
+            t: now,
+            memory_bytes: 8 << 30,
+            vram_bytes: Some(22 << 30),
+            shared_vram_bytes: Some(3 << 30),
+            mapped_bytes: 0,
+            cpu_percent: 0.0,
+            disk_read_bytes: 0,
+        });
+        let spilled = mon.vram_spilled();
+        assert_eq!(spilled, Some((3 << 30, 22 << 30)));
+
+        let heavy = RequestRecord {
+            started_ms: now,
+            status: 200,
+            prompt_tokens: Some(90_000),
+            cached_tokens: Some(0),
+            completion_tokens: Some(200),
+            anatomy: Some(PromptAnatomy {
+                system_tokens: 4_000,
+                tools_tokens: 62_000,
+                tool_count: 48,
+                history_tokens: 24_000,
+                message_count: 8,
+                image_count: 0,
+            }),
+            ..Default::default()
+        };
+        let prev = RequestRecord {
+            started_ms: now - 60_000,
+            status: 200,
+            prompt_tokens: Some(85_000),
+            cached_tokens: Some(0),
+            completion_tokens: Some(100),
+            ..Default::default()
+        };
+        let diags = diagnose(spilled, &[], &[heavy, prev], Some(100_000));
+        let codes: Vec<&str> = diags.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["vram_spilled", "heavy_tools", "cache_miss", "context_near_full"]);
+
+        // Healthy request with high cache hit and small tools produces no diagnostics.
+        let healthy = RequestRecord {
+            started_ms: now,
+            status: 200,
+            prompt_tokens: Some(14_000),
+            cached_tokens: Some(13_500),
+            completion_tokens: Some(200),
+            anatomy: Some(PromptAnatomy {
+                system_tokens: 2_000,
+                tools_tokens: 1_500,
+                tool_count: 6,
+                history_tokens: 10_500,
+                message_count: 4,
+                image_count: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(diagnose(None, &[], &[healthy], Some(327_680)).is_empty());
     }
 }

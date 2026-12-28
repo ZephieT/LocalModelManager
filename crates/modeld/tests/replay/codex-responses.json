@@ -1,0 +1,48 @@
+{
+  "client": "Codex CLI",
+  "source": "reconstructed from Codex CLI's /v1/responses streaming request with prompt_cache_key and reasoning.effort",
+  "request": {
+    "method": "POST",
+    "path": "/v1/responses",
+    "headers": {
+      "Content-Type": "application/json",
+      "Authorization": "Bearer {key}"
+    },
+    "body": {
+      "model": "{model}",
+      "instructions": "You are a helpful coding assistant.",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Say hello."
+            }
+          ]
+        }
+      ],
+      "prompt_cache_key": "codex-session-1",
+      "reasoning": {
+        "effort": "medium"
+      },
+      "max_output_tokens": 8,
+      "stream": true
+    }
+  },
+  "expect": {
+    "status": 200,
+    "content_type": "text/event-stream",
+    "contains": [
+      "response.output_text.delta",
+      "response.completed"
+    ],
+    "engine": {
+      "path": "/v1/responses",
+      "json": {
+        "/prompt_cache_key": "codex-session-1",
+        "/stream": true
+      }
+    }
+  }
+}

@@ -239,10 +239,13 @@ function trialTable(r, baseName) {
     }
     const diff = (text) => (base && i > 0 ? ` <span class="muted">${text}</span>` : "");
     const runs = (b.runs || []).map((x) => fmtTps(x.decode_tps)).join("、");
+    const spill = b.peak_shared_vram_bytes >= 1024 ** 3
+      ? ` <span class="pill bad" title="超过专用显存，溢出到 Windows 共享显存">溢出 ${gb(b.peak_shared_vram_bytes)}</span>`
+      : "";
     return `<tr${i === r.best_index ? ' class="live"' : ""}><td>${name}</td>
       <td title="各次：${runs} token/秒">${fmtTps(b.decode_tps)}${diff(faster(times(b.decode_tps, base?.decode_tps)))}</td>
       <td>${fmtMs(b.ttft_ms)}${diff(shorter(times(b.ttft_ms, base?.ttft_ms)))}</td>
-      <td>${gb(b.peak_memory_bytes)}</td>${vram ? `<td>${gb(b.peak_vram_bytes)}</td>` : ""}</tr>`;
+      <td>${gb(b.peak_memory_bytes)}</td>${vram ? `<td>${gb(b.peak_vram_bytes)}${spill}</td>` : ""}</tr>`;
   }).join("");
   return `<div class="mon-table tune-table"><table><thead><tr><th>参数</th><th>生成速度（token/秒）</th><th>首个 token</th><th>峰值内存</th>${vram ? "<th>峰值显存</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
