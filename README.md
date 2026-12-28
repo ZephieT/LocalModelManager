@@ -16,7 +16,7 @@
 
 ## 安装与升级
 
-当前[稳定版 v1.1.1](https://github.com/ZephieT/LocalModelManager/releases/tag/v1.1.1) 适用于 Apple Silicon Mac，同一发布页附带 [Windows x64](#windows-x64-预发布版) 预发布安装包。运行模型的电脑需自行准备推理引擎和模型权重。
+当前[稳定版 v1.1.1](https://github.com/ZephieT/LocalModelManager/releases/tag/v1.1.1) 适用于 Apple Silicon Mac，同一发布页附带 [Windows x64](#windows-x64-预发布版) 预发布安装包。1.2 目前是预发布版，想先试用可以在[发布页](https://github.com/ZephieT/LocalModelManager/releases)下载，稳定版不会提示更新到它。运行模型的电脑需自行准备推理引擎和模型权重。
 
 1. Mac 用户从所选版本的发布页下载 `.dmg` 和同名的 `.sha256` 文件。把两个文件放在同一目录，在该目录运行下方的校验命令。
 2. 如果已安装旧版，等生成结束后，点菜单栏图标，选择“卸载全部模型并退出”。关闭窗口只会隐藏程序。升级前可复制 `~/Library/Application Support/local-model-manager/` 作为备份。备份可能包含密钥，请妥善保管。

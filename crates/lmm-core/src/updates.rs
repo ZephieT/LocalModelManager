@@ -95,6 +95,14 @@ mod tests {
         assert_eq!(check("1.1.0-rc.1", &[("v1.1.0", false, false)]).as_deref(), Some("1.1.0"));
         assert_eq!(check("1.1.0", &tags), None);
         assert_eq!(check("1.0.1", &[("v1.0.1+build.2", false, false)]), None);
+        // 1.2: stable copies aren't offered the betas, and a beta moves on to the final version.
+        let beta = ("v1.2.0-beta.1", true, false);
+        assert_eq!(check("1.1.1", &[beta]), None);
+        assert_eq!(check("1.1.2-rc.1", &[beta]).as_deref(), Some("1.2.0-beta.1"));
+        assert_eq!(check("1.2.0-beta.1", &[beta, ("v1.1.1", false, false)]), None);
+        assert_eq!(check("1.2.0-beta.1", &[beta, ("v1.2.0-beta.2", true, false)]).as_deref(), Some("1.2.0-beta.2"));
+        assert_eq!(check("1.2.0-beta.2", &[beta, ("v1.2.0", false, false)]).as_deref(), Some("1.2.0"));
+        assert_eq!(check("1.2.0", &[beta]), None);
     }
 
     #[test]

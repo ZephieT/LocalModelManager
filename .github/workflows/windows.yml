@@ -71,7 +71,7 @@ jobs:
           name: windows-x64
           path: dist/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
       - name: Install, launch and uninstall the packaged desktop app
         timeout-minutes: 5
         env:
