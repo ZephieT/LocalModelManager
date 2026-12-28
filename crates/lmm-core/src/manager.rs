@@ -899,6 +899,21 @@ impl Manager {
                     ..Default::default()
                 });
             }
+            if let Some((shared, dedicated)) = i.monitor.vram_spilled() {
+                out.push(Warning {
+                    code: "vram_spilled".into(),
+                    message: format!(
+                        "{} spilled {:.1} GiB into Windows shared GPU memory (dedicated {:.1} GiB). Generation may be very slow.",
+                        i.model_id,
+                        shared as f64 / GIB,
+                        dedicated as f64 / GIB
+                    ),
+                    model_id: Some(i.model_id.clone()),
+                    bytes: Some(shared),
+                    limit_bytes: Some(dedicated),
+                    ..Default::default()
+                });
+            }
         }
         if insts.is_empty() {
             return out;
@@ -1094,7 +1109,8 @@ impl Manager {
         if let Some(path) = draft.as_deref().map(std::path::Path::new).filter(|p| p.is_absolute()) {
             anyhow::ensure!(path.exists(), "draft model is missing");
         }
-        let mem = engine::MemInfo { total_bytes: self.hardware.total_memory_bytes, free_budget_bytes, cache_room_bytes };
+        let vram_budget_bytes = (!self.hardware.unified_memory).then(|| self.hardware.gpu.as_ref().map(|g| g.budget_bytes())).flatten();
+        let mem = engine::MemInfo { total_bytes: self.hardware.total_memory_bytes, free_budget_bytes, cache_room_bytes, vram_budget_bytes };
         let spec = engine::build_launch(&eng, &entry, params, draft.as_deref(), port, mem)?;
         let est = spec.memory_limit.unwrap_or(spec.uncapped_bytes);
         Ok((spec, est, eng.manifest.api.clone()))
@@ -2037,6 +2053,42 @@ pub(crate) mod tests {
         })
     }
 
+    pub(crate) fn test_external_instance(model_id: &str, engine_id: &str, base_url: &str, api: Vec<String>) -> Arc<Instance> {
+        Arc::new(Instance {
+            model_id: model_id.into(),
+            engine_id: engine_id.into(),
+            port: None,
+            base_url: base_url.into(),
+            api_key: None,
+            api,
+            managed: false,
+            client_model: None,
+            shared_model: None,
+            remote_load: false,
+            residency: Default::default(),
+            in_use: AtomicU64::new(0),
+            state: RwLock::new(InstanceState::Ready),
+            upstream_model: RwLock::new(model_id.into()),
+            proc_: None,
+            logs: LogBuffer::default(),
+            command_line: String::new(),
+            params: LoadParams::default(),
+            est_memory_bytes: 0,
+            unasked_cache: 0,
+            side: false,
+            failed: AtomicBool::new(false),
+            started_at: 0,
+            last_used: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
+            warnings: vec![],
+            context: Some(32768),
+            context_source: "engine",
+            slots: None,
+            mapped_files: vec![],
+            monitor: Default::default(),
+        })
+    }
+
     pub(super) fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
         let inst = Instance {
             model_id: id.into(),
@@ -2076,6 +2128,7 @@ pub(crate) mod tests {
             disk_read_bytes: 0,
             memory_bytes: resident,
             vram_bytes: None,
+            shared_vram_bytes: None,
             mapped_bytes: mapped,
             cpu_percent: 0.0,
         });

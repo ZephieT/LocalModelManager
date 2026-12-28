@@ -360,15 +360,43 @@ function renderParams() {
       const slot = embeddingSlotText(r);
       if (slot && !slot.warn) parts.push(slot.text);
       if (r.projector_bytes) parts.push(`视觉投影 ${gb(r.projector_bytes)}`);
-      if (r.gpu) parts.push(`${r.gpu.adapter.name} 专用显存估算 ${gb(r.gpu.estimated_bytes)}，参考预算 ${gb(r.gpu.adapter.budget_bytes)}`);
+      if (r.gpu) {
+        const gpuBudget = r.gpu.available_bytes != null
+          ? `当前可用约 ${gb(r.gpu.available_bytes)}${r.gpu.other_used_bytes ? `（其他程序已用 ${gb(r.gpu.other_used_bytes)}，参考预算 ${gb(r.gpu.adapter.budget_bytes)}）` : `（参考预算 ${gb(r.gpu.adapter.budget_bytes)}）`}`
+          : `参考预算 ${gb(r.gpu.adapter.budget_bytes)}`;
+        parts.push(`${r.gpu.adapter.name} 专用显存估算 ${gb(r.gpu.estimated_bytes)}，${gpuBudget}`);
+      }
       $("#est").innerHTML = parts.map((part) => `<span>${esc(part)}</span>`).join("");
       if (r.gpu?.over_budget) {
         const warning = document.createElement("div");
         warning.className = "warn-line";
         warning.textContent = gpuHint(r.gpu);
         $("#est").append(warning);
+        const cacheInput = form.elements.p_cache_type;
+        if (cacheInput && r.gpu.suggested_cache_type) {
+          const applyCache = document.createElement("button");
+          applyCache.type = "button";
+          applyCache.className = "btn small";
+          applyCache.textContent = "改用 Q8 KV 缓存";
+          applyCache.onclick = () => {
+            cacheInput.value = r.gpu.suggested_cache_type;
+            const fa = form.elements.p_flash_attn;
+            if (fa && (!fa.value || fa.value === "off")) fa.value = "on";
+            preview();
+          };
+          warning.append(" ", applyCache);
+        }
+        const ctxInput = form.elements.p_ctx_size;
+        if (ctxInput && r.gpu.suggested_ctx) {
+          const applyCtx = document.createElement("button");
+          applyCtx.type = "button";
+          applyCtx.className = "btn small";
+          applyCtx.textContent = `上下文设为 ${fmtNum(r.gpu.suggested_ctx)}`;
+          applyCtx.onclick = () => { ctxInput.value = r.gpu.suggested_ctx; preview(); };
+          warning.append(" ", applyCtx);
+        }
         const input = form.elements.p_gpu_layers;
-        if (input) {
+        if (input && r.gpu.suggested_layers < r.gpu.layers) {
           const apply = document.createElement("button");
           apply.type = "button";
           apply.className = "btn small";

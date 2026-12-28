@@ -242,13 +242,20 @@ details[open] > summary.panel-title::before { transform: rotate(90deg); }
 .chart .line { fill: none; stroke-width: 2; }
 .chart .line.ram { stroke: var(--accent); }
 .chart .line.vram { stroke: var(--ok); }
+.chart .line.shared-vram { stroke: var(--bad); stroke-dasharray: 5 3; stroke-width: 1.8; }
 .chart .line.cpu { stroke: var(--warn); stroke-dasharray: 4 3; stroke-width: 1.5; }
 .legend { margin-left: auto; font-size: 11.5px; font-weight: 400; color: var(--muted); display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 10px; font-variant-numeric: tabular-nums; }
 .legend span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .legend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; }
 .legend i.ram { background: var(--accent); }
 .legend i.vram { background: var(--ok); }
+.legend i.shared-vram { background: repeating-linear-gradient(90deg, var(--bad) 0 5px, transparent 5px 8px); }
 .legend i.cpu { background: repeating-linear-gradient(90deg, var(--warn) 0 4px, transparent 4px 7px); }
+.diag-panel.hidden { display: none; }
+.diag-list { display: flex; flex-direction: column; gap: 6px; }
+.diag-item { line-height: 1.5; }
+.anatomy-line { margin-top: 6px; line-height: 1.4; }
+.tag.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
 .chart-empty { height: 150px; display: flex; align-items: center; justify-content: center; text-align: center; color: var(--muted); font-size: 12.5px; padding: 0 18px; }
 #mon-recent .chart-empty { height: auto; padding: 18px; }
 .ctx-row { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }

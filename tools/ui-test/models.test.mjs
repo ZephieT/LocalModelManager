@@ -185,3 +185,72 @@ test("the monitor shows a running model's request", async () => {
     await unloadAll();
   }
 });
+
+test("the monitor surfaces prompt anatomy and diagnostics for heavy tool requests", async () => {
+  const page = await openPage(lmm.base);
+  try {
+    await page.waitFor(() => page.card(A));
+    page.click(page.card(A).querySelector('[data-act="load"]'));
+    await page.waitFor(() => state(page, A) === "运行中", LOAD);
+    const bigDesc = "Inspect workspace files and produce structured summaries. ".repeat(40);
+    const tools = Array.from({ length: 16 }, (_, i) => ({
+      type: "function",
+      function: { name: `tool_${i}`, description: bigDesc, parameters: { type: "object", properties: { path: { type: "string" } } } },
+    }));
+    const r = await fetch(lmm.base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: A,
+        stream: true,
+        messages: [
+          { role: "system", content: "You are a helpful coding assistant." },
+          { role: "user", content: "hi" },
+        ],
+        tools,
+      }),
+    });
+    await r.text();
+    page.click(page.card(A).querySelector('[data-act="monitor"]'));
+    await page.waitFor(() => page.$('#mon-diag [data-diag="heavy_tools"]'), { message: "heavy_tools diagnostic" });
+    assert.match(page.text("#mon-diag"), /16 个工具定义/);
+    assert.match(page.text("#mon-ctx"), /输入构成：/);
+    assert.match(page.text("#mon-recent"), /16 工具/);
+
+    const { diagText, gpuHint, warnText, resourceLegend } = page.window;
+    assert.match(diagText({ code: "vram_spilled", shared_bytes: 2 * 1024 ** 3, dedicated_bytes: 20 * 1024 ** 3 }), /共享显存/);
+    assert.match(diagText({ code: "cache_miss", prompt_tokens: 12000, cached_tokens: 0 }), /未命中提示缓存/);
+    assert.match(diagText({ code: "context_near_full", prompt_tokens: 90000, context_pct: 90 }), /90%/);
+    assert.match(warnText({ code: "vram_spilled", model_id: A, bytes: 2 * 1024 ** 3, limit_bytes: 20 * 1024 ** 3 }), /溢出到共享显存/);
+    assert.match(
+      gpuHint({
+        adapter: { name: "Test GPU", budget_bytes: 22 * 1024 ** 3 },
+        estimated_bytes: 23 * 1024 ** 3,
+        available_bytes: 20 * 1024 ** 3,
+        other_used_bytes: 2 * 1024 ** 3,
+        suggested_cache_type: "q8_0",
+        suggested_ctx: 131072,
+        suggested_layers: 24,
+        layers: 32,
+      }),
+      /KV 缓存改为 q8_0/,
+    );
+    assert.match(
+      gpuHint({
+        adapter: { name: "Test GPU", budget_bytes: 22 * 1024 ** 3 },
+        estimated_bytes: 23 * 1024 ** 3,
+        available_bytes: 20 * 1024 ** 3,
+        other_used_bytes: 2 * 1024 ** 3,
+        suggested_ctx: 131072,
+        suggested_layers: 24,
+        layers: 32,
+      }),
+      /上下文调小到 131,072/,
+    );
+    assert.match(resourceLegend({ memory_bytes: 4 * 1024 ** 3, vram_bytes: 18 * 1024 ** 3, shared_vram_bytes: 2 * 1024 ** 3 }, false), /共享显存 2\.0 GiB/);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+    await unloadAll();
+  }
+});

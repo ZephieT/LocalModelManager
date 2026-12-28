@@ -2,6 +2,14 @@
 
 ## 未发布
 
+- **多协议网关兼容性升级**：
+  - 为 OpenAI-only 引擎（如 `mlx-lm`、KoboldCpp、外部 Ollama / LM Studio）增加网关层 Anthropic `/v1/messages` → `/v1/chat/completions` 桥接（支持非流式与 SSE 流式、思考块、图片、工具调用与缓存用量统计）。
+  - `/v1/responses`（Codex CLI、Cindy Codex 运行时、Open WebUI 等）新增 `reasoning.effort` 模板级推理映射，并放行 `prompt_cache_key`、`prompt_cache_retention`、`safety_identifier`、`verbosity` 与 `cache_control` 等跨设备安全字段。
+  - 本机入口同步开放 `/variants/v1`（如 `模型ID:high`、`模型ID:off`），方便 Cherry Studio、Continue、Cursor 等只有模型选择器的本机客户端选档。
+  - `/v1/messages/count_tokens` 仅在目标模型已就绪且原生支持 Anthropic 时转发（上游不支持时自动降级），未加载或无原生接口时由网关直接估算，不再误唤醒或挤掉正在运行的模型。
+  - 内置 `llama.cpp` / `splash` 的 OpenAI 流式请求未显式指定 `stream_options` 时自动补齐 `include_usage: true`，确保监控和用量能拿到准确 token 与缓存命中数。
+- **Windows 显存护栏**：自动上下文在 Windows 独显上受专用显存预算约束（权重放得下且未手动拆层时不再只按系统内存放大上下文）；加载预览通过 DXGI LUID 关联 PDH 实时扣除其他程序占用的专用显存，超预算时优先给出「改用 Q8 KV 缓存」（自动联动 Flash Attention）和「上下文设为 X」一键按钮（保住全层 GPU 速度）再给「填入建议层数」；实时监控和自动调参同时采集 Windows WDDM 共享显存（`Shared Usage`），持续溢出达到 1 GiB 时在顶栏与监控页触发 `vram_spilled` 警告并在资源曲线中标出。
+- **Agent 请求解剖与运行诊断**：在不保存任何对话原文的前提下，网关实时拆解 OpenAI、Responses、Anthropic 与 Ollama 请求的系统提示、工具定义（数量与估算 token）、对话历史和图片数，持久化到 `requests.db`（自动兼容迁移）并在监控页展示「输入构成」、大工具请求标签和证据驱动的「运行诊断」（共享显存溢出、大体积工具定义、长输入提示缓存未命中、上下文接近上限）。
 - **接入并适配 Cindy**：在「连接客户端」新增本机 Cindy 卡片，自动检测 Cindy 账号和本地数据库（`cindy-*.db`），支持选择数据库、一键连接与自动同步，将模型列表、上下文容量、输出上限、视觉/工具能力、嵌入模型和推理档位同步到 Cindy 的 `custom_providers`（覆盖 Pi、Codex、Claude Code 三套运行时，开启 API 密钥时不写入明文密钥）。
 - **网关适配 Cindy 模型发现与推理控制**：`/v1/models` 补充 `mode: "embedding"`、`supports_image_input`、`capabilities.trained_for_tool_use`、`supported_efforts`、`supported_reasoning_levels` 和 `default_effort` 字段；本机 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 均支持将 `"none"` 推理档位映射到模型的关闭思考参数（`"off"` / `enable_thinking: false`）。
 - **检查更新支持系统代理**：为 `reqwest` 开启 `system-proxy`，修复 Windows / macOS 仅配置系统代理（未设 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量）时「检查更新」返回 `502 update_check_failed` 的问题；本机引擎与局域网/Tailscale 客户端仍保持直连不走代理。

@@ -98,7 +98,7 @@
 
 `lan_guard` 为每次请求建立独立的 `PRINCIPAL` 与 `VISIT` 作用域。`sharing::approved` 在生成候选前后检查通用密钥或当前设备授权；缺少请求身份时拒绝。流式转发只将访问记录句柄交给 `Tracker`，以便在 HTTP 响应头发出后继续更新完成、失败和停止状态。仅本机可读最近 50 条记录。设备名称来自凭据，接口类型来自路径。
 
-`server.rs` 在 `lan_router` 中将同一个路由挂到 `/variants/v1` 和 `/opencode/v1`。前者供只有模型选择器的 Chat Completions 客户端使用，后者供 OpenCode 内置 LiteLLM 直连。OpenCode 2.5.1 的[发现逻辑](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/litellm.ts)只识别一个上下文窗口和推理布尔值。`variant_catalog` 的 `max_input_tokens` 就是实际加载的容量，把每个可选档位列为 `模型ID:档位`。`variant_chat` 将后缀还原为待校验的 `reasoning_effort`，沿用 `checked_instance_for` 的授权和参数校验。档位不进入模型注册表、实例表或普通模型目录。
+`server.rs` 在 `gateway` 中为本机和共享入口都挂上 `/variants/v1`，共享入口额外挂 `/opencode/v1`。前者供只有模型选择器的 Chat Completions 客户端使用，后者供 OpenCode 内置 LiteLLM 直连。`anthropic.rs` 为只有 OpenAI 接口的引擎（`mlx-lm`、KoboldCpp、外部 Ollama/LM Studio 等）提供 `/v1/messages` 协议桥接（含思考块、图片、工具调用和 SSE 转换）；`/v1/messages/count_tokens` 仅在目标模型已就绪且原生支持 Anthropic 时转发，未加载时由网关直接估算以避免误唤醒模型；`/v1/responses` 的 `reasoning.effort` 也按 `reasoning.rs` 映射成模板参数。OpenCode 2.5.1 的[发现逻辑](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/litellm.ts)只识别一个上下文窗口和推理布尔值。`variant_catalog` 的 `max_input_tokens` 就是实际加载的容量，把每个可选档位列为 `模型ID:档位`。`variant_chat` 将后缀还原为待校验的 `reasoning_effort`，沿用 `checked_instance_for` 的授权和参数校验。档位不进入模型注册表、实例表或普通模型目录。
 
 可选的 `tools/opencode/lmm-remote.js` 随应用编译，由本机管理接口导出。插件只使用 OpenCode 中当前连接的地址和凭据，定时读取共享端的 `/v1/model/info`，在目录变化时重载服务商。配置文件、凭据和其他服务商都由 OpenCode 管理。
 
@@ -167,9 +167,10 @@ llama.cpp 默认把模型文件映射进内存，这部分是真占着内存的�
 直接问系统模型文件（含分片和草稿）有多少页在内存里，比进程常驻内存多就用它：Apple Silicon 上 GPU 直接读映射的文件，
 这些页有时不算进进程的常驻内存，刚加载时会显示得很小。侧栏内存条的悬停提示保留了模型占用、估算值、映射部分和预算。
 
-Windows 上，`monitor/vram.rs` 每轮采样用 PDH 读取一次 `\GPU Process Memory(*)\Dedicated Usage`。
-先按 PID 合并多张显卡的计数，再按内存采样使用的进程树汇总。计数器缺失时保留空值，图表在缺口处断开。
-Windows 加载预览由 `detect/gpu.rs` 单独通过 DXGI 读取本地显存预算，选预算最大的硬件适配器，预留 512 MiB。该值是进程参考预算，不代表显卡当前空闲量。按层均摊主模型文件大小，保守预留 KV、草稿、投影和运行开销；多卡、非均匀层或引擎自动分配可能产生偏差。提示不改变系统内存准入。Apple 芯片的 Mac 沿用统一内存的统计方式。
+Windows 上，`monitor/vram.rs` 每轮采样在一次 PDH 查询里同时读取 `\GPU Process Memory(*)\Dedicated Usage` 和 `\GPU Process Memory(*)\Shared Usage`，先按 PID 合并多张显卡的计数，再按内存采样使用的进程树汇总；连续两轮出现 1 GiB 以上共享显存且专用显存达到 1 GiB 时触发 `vram_spilled` 告警与诊断。计数器缺失时保留空值，图表在缺口处断开。
+Windows 加载预览由 `detect/gpu.rs` 通过 DXGI 读取本地显存预算并记录适配器 LUID，再结合 PDH `\GPU Adapter Memory(*)\Dedicated Usage` 扣除其他程序已占用的专用显存（同时扣回本次切换将卸载的托管模型显存），优先在权重放得下时给出缩减上下文建议 `suggested_ctx`，放不下时给出按层卸载建议 `suggested_layers`。在 Windows 独显上，当模型权重装得下专用显存且未手动指定部分 GPU 层数时，`engine::fit_with_weights` 也会同步受专用显存预算约束，避免自动上下文直接溢入共享显存。Apple 芯片的 Mac 沿用统一内存的统计方式。
+
+请求进入网关时，`monitor::analyze_prompt` 会把系统提示、工具定义、对话历史和图片数拆成 `PromptAnatomy`（不保留任何正文内容，结构化计数随 `requests.db` 迁移写入），供实时监控展示输入构成并在 `/lmm/models/{id}/monitor` 中输出 `diagnostics`（`vram_spilled`、`heavy_tools`、`cache_miss`、`context_near_full`）。
 
 窗口可见时，侧栏每秒从 `/lmm/memory` 读取整机已用物理内存和总量。macOS 通过 `host_statistics64` 统计匿名页减去可清除页，
 再加上固定页和压缩器实际占用的页。其他平台读取 `sysinfo` 的 `used_memory()`。模型文件缓存不额外叠加到整机读数上。

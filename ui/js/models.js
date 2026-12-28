@@ -247,7 +247,15 @@ async function unloadModel(id) {
 }
 
 function gpuHint(gpu) {
-  return `按 ${gpu.adapter.name} 估算，专用显存需要约 ${gb(gpu.estimated_bytes)}，参考预算 ${gb(gpu.adapter.budget_bytes)}。建议将 GPU 层数调到 ${gpu.suggested_layers} 层或更少。`;
+  const avail = gpu.available_bytes != null
+    ? `当前可用约 ${gb(gpu.available_bytes)}${gpu.other_used_bytes ? `（其他程序已用 ${gb(gpu.other_used_bytes)}，参考预算 ${gb(gpu.adapter.budget_bytes)}）` : `（参考预算 ${gb(gpu.adapter.budget_bytes)}）`}`
+    : `参考预算 ${gb(gpu.adapter.budget_bytes)}`;
+  const advice = gpu.suggested_cache_type === "q8_0"
+    ? `建议先将 KV 缓存改为 q8_0 并开启 Flash Attention（可保留当前上下文且全部留在显存里）${gpu.suggested_ctx ? `，或将上下文调小到 ${fmtNum(gpu.suggested_ctx)}` : ""}。`
+    : gpu.suggested_ctx
+      ? `建议先将上下文调小到 ${fmtNum(gpu.suggested_ctx)}（可全部留在显存里，速度更快），或将 GPU 层数调到 ${gpu.suggested_layers} 层或更少。`
+      : `建议将 GPU 层数调到 ${gpu.suggested_layers} 层或更少。`;
+  return `按 ${gpu.adapter.name} 估算，专用显存需要约 ${gb(gpu.estimated_bytes)}，${avail}。${advice}`;
 }
 
 async function loadModel(id, params, opts = {}) {

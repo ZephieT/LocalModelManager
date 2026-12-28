@@ -42,6 +42,9 @@ pub struct Measurement {
     /// Most dedicated GPU memory (Windows only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_vram_bytes: Option<u64>,
+    /// Most Windows WDDM shared GPU memory (nonzero spillover when dedicated VRAM was exceeded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_shared_vram_bytes: Option<u64>,
 }
 
 pub(crate) fn median(mut v: Vec<f64>) -> Option<f64> {
@@ -80,6 +83,7 @@ impl Measurement {
             runs,
             peak_memory_bytes: None,
             peak_vram_bytes: None,
+            peak_shared_vram_bytes: None,
         }
     }
 }
@@ -243,14 +247,15 @@ async fn request(
 pub(crate) struct PeakMemory {
     memory: Arc<AtomicU64>,
     vram: Arc<AtomicU64>,
+    shared_vram: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl PeakMemory {
     pub fn watch(pid: u32, mapped_files: Vec<std::path::PathBuf>) -> Self {
-        let (memory, vram) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (memory, vram, shared_vram) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let task = tokio::spawn({
-            let (memory, vram) = (memory.clone(), vram.clone());
+            let (memory, vram, shared_vram) = (memory.clone(), vram.clone(), shared_vram.clone());
             async move {
                 let mut sys = sysinfo::System::new();
                 loop {
@@ -263,17 +268,19 @@ impl PeakMemory {
                     sys = back;
                     memory.fetch_max(s.memory_bytes, Ordering::Relaxed);
                     vram.fetch_max(s.vram_bytes.unwrap_or(0), Ordering::Relaxed);
+                    shared_vram.fetch_max(s.shared_vram_bytes.unwrap_or(0), Ordering::Relaxed);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
         });
-        Self { memory, vram, task }
+        Self { memory, vram, shared_vram, task }
     }
 
     pub fn write_to(&self, m: &mut Measurement) {
         let some = |v: &AtomicU64| Some(v.load(Ordering::Relaxed)).filter(|n| *n > 0);
         m.peak_memory_bytes = some(&self.memory);
         m.peak_vram_bytes = some(&self.vram);
+        m.peak_shared_vram_bytes = some(&self.shared_vram);
     }
 }
 

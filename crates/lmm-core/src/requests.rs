@@ -30,7 +30,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::monitor::{now_ms, RequestRecord};
+use crate::monitor::{now_ms, PromptAnatomy, RequestRecord};
 use crate::Manager;
 
 pub const FILE: &str = "requests.db";
@@ -49,7 +49,8 @@ const PRUNE_MS: u64 = DAY_MS / 4;
 /// Each entry upgrades the file by one version (SQLite's `user_version`). Only add
 /// entries, and only add tables or columns with a default: an older version of the app
 /// must still be able to use the file.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
 CREATE TABLE requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL DEFAULT 'request',
@@ -79,7 +80,15 @@ CREATE INDEX requests_by_model ON requests (model_id, id);
 CREATE INDEX requests_by_time ON requests (started_ms);
 CREATE INDEX requests_by_run ON requests (run_id) WHERE run_id IS NOT NULL;
 CREATE TABLE log_settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
-"];
+",
+    "
+ALTER TABLE requests ADD COLUMN tool_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE requests ADD COLUMN tools_tokens INTEGER;
+ALTER TABLE requests ADD COLUMN system_tokens INTEGER;
+ALTER TABLE requests ADD COLUMN history_tokens INTEGER;
+ALTER TABLE requests ADD COLUMN image_count INTEGER NOT NULL DEFAULT 0;
+",
+];
 
 /// What a row is about. Usage counts `Request` and `Test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -391,11 +400,13 @@ impl Store {
     fn add(&mut self, e: &Entry) -> rusqlite::Result<i64> {
         let r = &e.record;
         let int = |n: Option<u64>| n.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+        let a = r.anatomy.as_ref();
         self.db
             .prepare_cached(
                 "INSERT INTO requests (kind, run_id, model_id, engine_id, origin, device_id, device, started_ms, duration_ms, api, path,
                  stream, status, result, prompt_tokens, cached_tokens, completion_tokens, approx_prompt, approx_tokens, ttft_ms,
-                 prompt_tps, gen_tps) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 prompt_tps, gen_tps, tool_count, tools_tokens, system_tokens, history_tokens, image_count)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?
             .execute(params![
                 e.kind.name(),
@@ -420,6 +431,11 @@ impl Store {
                 int(r.ttft_ms),
                 r.prompt_tps.filter(|x| x.is_finite()),
                 r.gen_tps.filter(|x| x.is_finite()),
+                a.map_or(0i64, |a| i64::from(a.tool_count)),
+                a.and_then(|a| int(Some(a.tools_tokens))),
+                a.and_then(|a| int(Some(a.system_tokens))),
+                a.and_then(|a| int(Some(a.history_tokens))),
+                a.map_or(0i64, |a| i64::from(a.image_count)),
             ])?;
         Ok(self.db.last_insert_rowid())
     }
@@ -573,7 +589,8 @@ impl Store {
 }
 
 const COLUMNS: &str = "id, kind, run_id, model_id, engine_id, origin, device_id, device, started_ms, duration_ms, api, path, stream,
-    status, result, prompt_tokens, cached_tokens, completion_tokens, approx_prompt, approx_tokens, ttft_ms, prompt_tps, gen_tps";
+    status, result, prompt_tokens, cached_tokens, completion_tokens, approx_prompt, approx_tokens, ttft_ms, prompt_tps, gen_tps,
+    tool_count, tools_tokens, system_tokens, history_tokens, image_count";
 
 fn read_entry(row: &Row) -> rusqlite::Result<Entry> {
     let int = |i: usize| row.get::<_, Option<i64>>(i).map(|n| n.map(|n| n.max(0) as u64));
@@ -584,6 +601,21 @@ fn read_entry(row: &Row) -> rusqlite::Result<Entry> {
         "stopped" => "stopped",
         _ => "done",
     };
+    let tool_count = row.get::<_, i64>(23)?.max(0) as u32;
+    let tools_tokens = int(24)?;
+    let system_tokens = int(25)?;
+    let history_tokens = int(26)?;
+    let image_count = row.get::<_, i64>(27)?.max(0) as u32;
+    let anatomy = (tool_count > 0 || image_count > 0 || tools_tokens.is_some() || system_tokens.is_some() || history_tokens.is_some())
+        .then_some(PromptAnatomy {
+            system_tokens: system_tokens.unwrap_or(0),
+            tools_tokens: tools_tokens.unwrap_or(0),
+            tool_count,
+            history_tokens: history_tokens.unwrap_or(0),
+            message_count: 0,
+            image_count,
+        })
+        .filter(|a| !a.is_empty());
     Ok(Entry {
         id: row.get(0)?,
         kind,
@@ -604,6 +636,7 @@ fn read_entry(row: &Row) -> rusqlite::Result<Entry> {
             completion_tokens: int(17)?,
             approx_prompt: row.get(18)?,
             approx_tokens: row.get(19)?,
+            anatomy,
             ttft_ms: int(20)?,
             prompt_tps: row.get(21)?,
             gen_tps: row.get(22)?,
@@ -1172,5 +1205,38 @@ mod tests {
         assert_eq!(log.models().await.unwrap().len(), 2);
         log.clear().await.unwrap();
         assert!(all(&log).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_schema_and_roundtrips_prompt_anatomy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let now = now_ms();
+        {
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch(MIGRATIONS[0]).unwrap();
+            db.pragma_update(None, "user_version", 1i64).unwrap();
+            db.execute("INSERT INTO requests (model_id, started_ms, prompt_tokens) VALUES ('old', ?1, 50)", [now as i64 - 1000]).unwrap();
+        }
+        let log = RequestLog::open(dir.path());
+        let mut e = entry("new", now);
+        e.record.anatomy = Some(PromptAnatomy {
+            system_tokens: 1200,
+            tools_tokens: 18500,
+            tool_count: 24,
+            history_tokens: 3400,
+            message_count: 0,
+            image_count: 2,
+        });
+        log.add(e);
+        let rows = all(&log).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].model_id, "new");
+        assert_eq!(
+            rows[0].record.anatomy.as_ref().map(|a| (a.tool_count, a.tools_tokens, a.system_tokens, a.history_tokens, a.image_count)),
+            Some((24, 18500, 1200, 3400, 2))
+        );
+        assert_eq!(rows[1].model_id, "old");
+        assert_eq!(rows[1].record.anatomy, None);
     }
 }

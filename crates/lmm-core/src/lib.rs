@@ -1,6 +1,7 @@
 //! Core of Local Model Manager: model and engine detection, process management,
 //! the unified gateway and the management API.
 
+mod anthropic;
 mod cindy;
 mod clients;
 pub mod config;

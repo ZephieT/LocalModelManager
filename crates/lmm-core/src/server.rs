@@ -35,6 +35,14 @@ type Shared = Arc<Manager>;
 /// default rejects a single phone photo, so match OpenAI's 50 MB request cap.
 const GATEWAY_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
+fn variant_routes(remote: bool) -> Router<Shared> {
+    Router::new()
+        .route("/model/info", get(move |s| variant_catalog(s, remote, false)))
+        .route("/models", get(move |s| variant_catalog(s, remote, true)))
+        .route("/models/{id}", get(move |s, id| model_detail(s, id, remote, true)))
+        .route("/chat/completions", post(move |s, h, b| variant_chat(s, remote, h, b)))
+}
+
 fn gateway(remote: bool) -> Router<Shared> {
     Router::new()
         .route("/v1/models", get(move |s| openai_models(s, remote)))
@@ -52,6 +60,8 @@ fn gateway(remote: bool) -> Router<Shared> {
             "/v1/messages/count_tokens",
             post(move |s: State<Shared>, h: HeaderMap, b: Bytes| forward(s, remote, h, b, "/messages/count_tokens", false)),
         )
+        // Effort-suffixed model IDs (`model:high`, `model:off`) for clients that only have a model picker.
+        .nest("/variants/v1", variant_routes(remote))
         // Ollama-style endpoints, for tools that only speak Ollama.
         .route("/api/version", get(|| async { Json(json!({"version": "0.12.0"})) }))
         .route("/api/tags", get(move |s| ollama_tags(s, remote)))
@@ -84,18 +94,11 @@ pub(crate) struct Door {
 }
 
 pub(crate) fn lan_router(mgr: Shared, door: Door) -> Router {
-    // Clients that only offer a model picker can select an effort by ID.
-    let variants = Router::new()
-        .route("/model/info", get(|s| variant_catalog(s, false)))
-        .route("/models", get(|s| variant_catalog(s, true)))
-        .route("/models/{id}", get(|s, id| model_detail(s, id, true, true)))
-        .route("/chat/completions", post(variant_chat));
     gateway(true)
-        .nest("/variants/v1", variants.clone())
-        .nest("/opencode/v1", variants)
+        .nest("/opencode/v1", variant_routes(true))
         // OpenCode uses the configured baseURL verbatim for chat, even though
         // its LiteLLM discovery adds /v1 to the same URL.
-        .route("/opencode/chat/completions", post(variant_chat))
+        .route("/opencode/chat/completions", post(move |s, h, b| variant_chat(s, true, h, b)))
         .layer(DefaultBodyLimit::max(GATEWAY_BODY_LIMIT))
         .route_layer(middleware::from_fn_with_state(mgr.clone(), crate::drain::gate))
         .route_layer(middleware::from_fn_with_state((mgr.clone(), door), lan_guard))
@@ -532,9 +535,9 @@ async fn model_info(State(mgr): State<Shared>, remote: bool) -> Response {
 // OpenCode 2.5's built-in LiteLLM provider reads one context limit and
 // invents low/medium/high for supports_reasoning. Offer the actual choices
 // as separate IDs only on this endpoint. The bare ID keeps engine defaults.
-async fn variant_catalog(State(mgr): State<Shared>, listed: bool) -> Response {
+async fn variant_catalog(State(mgr): State<Shared>, remote: bool, listed: bool) -> Response {
     let mut data = Vec::new();
-    for (id, engine, model) in sharing::visible(&mgr).await {
+    for (id, engine, model) in visible_models(&mgr, remote).await {
         let info = capabilities(&model, true);
         for level in std::iter::once(None).chain(model.efforts().into_iter().map(Some)) {
             let name = level.map_or_else(|| id.clone(), |level| format!("{id}:{level}"));
@@ -549,7 +552,7 @@ async fn variant_catalog(State(mgr): State<Shared>, listed: bool) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(catalog)).into_response()
 }
 
-async fn variant_chat(State(mgr): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn variant_chat(State(mgr): State<Shared>, remote: bool, headers: HeaderMap, body: Bytes) -> Response {
     // Parse like /v1/chat/completions: no Content-Type requirement, OpenAI-style errors.
     let mut body: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -565,7 +568,7 @@ async fn variant_chat(State(mgr): State<Shared>, headers: HeaderMap, body: Bytes
         body["model"] = Value::String(id);
         body["reasoning_effort"] = Value::String(level);
     }
-    forward_json(mgr, true, headers, body, "/chat/completions", true).await
+    forward_json(mgr, remote, headers, body, "/chat/completions", true).await
 }
 
 fn request_error(e: anyhow::Error, remote: bool) -> Response {
@@ -644,6 +647,11 @@ fn inference_fields(v: &Value, chat: bool) -> bool {
                 | "store"
                 | "include"
                 | "service_tier"
+                | "prompt_cache_key"
+                | "prompt_cache_retention"
+                | "safety_identifier"
+                | "verbosity"
+                | "cache_control"
                 | "encoding_format"
                 | "dimensions"
                 | "truncation"
@@ -807,6 +815,84 @@ fn apply_anthropic_reasoning(body: &mut Value, options: &Value, engine: &str) {
     }
 }
 
+// The OpenAI Responses API reasoning field: `reasoning.effort`.
+fn responses_choice(body: &Value) -> Result<Option<String>, InvalidReasoning> {
+    match &body["reasoning"] {
+        Value::Null => Ok(None),
+        Value::Object(r) => match r.get("effort") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            _ => Err(InvalidReasoning),
+        },
+        _ => Err(InvalidReasoning),
+    }
+}
+
+fn responses_reasoning(model: &ClientModel, effort: &str) -> Result<Option<Value>, InvalidReasoning> {
+    let controls = model.reasoning.as_ref().ok_or(InvalidReasoning)?;
+    controls.anthropic(Some(effort), None).ok_or(InvalidReasoning)
+}
+
+fn apply_responses_reasoning(body: &mut Value, options: &Value) {
+    let Some(fields) = body.as_object_mut() else { return };
+    let mut kwargs = match fields.remove("chat_template_kwargs") {
+        Some(Value::Object(existing)) => existing,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(Value::Object(chosen)) = options.get("chat_template_kwargs") {
+        kwargs.extend(chosen.clone());
+    }
+    let effort = options.get("reasoning_effort").cloned();
+    let off = effort.as_ref().is_some_and(|level| matches!(level.as_str(), Some("off" | "none")));
+    if let Some(level) = &effort {
+        kwargs.insert("reasoning_effort".into(), level.clone());
+        if off {
+            kwargs.insert("enable_thinking".into(), json!(false));
+        }
+    }
+    if !kwargs.is_empty() {
+        fields.insert("chat_template_kwargs".into(), Value::Object(kwargs));
+    }
+    if let Some(reasoning) = fields.get_mut("reasoning").and_then(Value::as_object_mut) {
+        match effort {
+            Some(level) if !off => {
+                reasoning.insert("effort".into(), level);
+            }
+            _ => {
+                reasoning.remove("effort");
+            }
+        }
+        if reasoning.is_empty() {
+            fields.remove("reasoning");
+        }
+    }
+}
+
+async fn responses_instance(mgr: &Shared, id: &str, remote: bool, body: &mut Value) -> anyhow::Result<RequestLease> {
+    let Some(effort) = responses_choice(body)? else {
+        return mgr.instance_for(id, remote).await;
+    };
+    if remote {
+        let mut mapped = None;
+        let lease = mgr
+            .checked_instance_for(id, true, |model| {
+                mapped = responses_reasoning(model, &effort)?;
+                sharing::record_model(id, Some(&effort));
+                Ok(())
+            })
+            .await?;
+        if let Some(options) = &mapped {
+            apply_responses_reasoning(body, options);
+        }
+        return Ok(lease);
+    }
+    let model = clients::local_model(mgr, id, "", Client::OpenCode).await;
+    if let Ok(Some(options)) = responses_reasoning(&model, &effort) {
+        apply_responses_reasoning(body, &options);
+    }
+    mgr.instance_for(id, remote).await
+}
+
 async fn messages_instance(mgr: &Shared, id: &str, remote: bool, body: &mut Value) -> anyhow::Result<(RequestLease, Option<Value>)> {
     // Not an Anthropic field. Engines ignore it here; never forward it unchecked.
     if let Some(fields) = body.as_object_mut() {
@@ -912,9 +998,16 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     if remote && !inference_fields(&v, chat) {
         return err(StatusCode::BAD_REQUEST, "unsupported inference parameters");
     }
+    if suffix == "/messages/count_tokens" {
+        return count_tokens(mgr, remote, headers, v, &model).await;
+    }
     let anthropic = suffix.starts_with("/messages");
     // Check before loading: in single-model mode a load would stop the model another client is using.
-    if anthropic && mgr.serves_api(&model, remote, "anthropic").await == Some(false) {
+    // OpenAI-only engines are bridged by the gateway, so only refuse when neither API is supported.
+    if anthropic
+        && mgr.serves_api(&model, remote, "anthropic").await == Some(false)
+        && mgr.serves_api(&model, remote, "openai").await == Some(false)
+    {
         if remote {
             return err(StatusCode::BAD_REQUEST, "this model has no Anthropic Messages API");
         }
@@ -923,6 +1016,8 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     let mut reasoning = None;
     let lease = if chat {
         chat_instance(&mgr, &model, remote, &mut v, false).await
+    } else if suffix == "/responses" {
+        responses_instance(&mgr, &model, remote, &mut v).await
     } else if suffix == "/messages" {
         messages_instance(&mgr, &model, remote, &mut v).await.map(|(lease, mapped)| {
             reasoning = mapped;
@@ -941,6 +1036,9 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     };
     keep.apply(&mgr, &inst, remote, &mut v);
     if anthropic && !inst.api.iter().any(|a| a == "anthropic") {
+        if inst.api.iter().any(|a| a == "openai") {
+            return relay_anthropic_via_openai(&mgr, inst, &model, v, reasoning.as_ref(), remote).await;
+        }
         return err(StatusCode::BAD_REQUEST, format!("{} runs on {}, which has no Anthropic Messages API", inst.model_id, inst.engine_id));
     }
     if let Some(options) = &reasoning {
@@ -949,6 +1047,15 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     if let Some(obj) = v.as_object_mut() {
         if sampling && !anthropic {
             mgr.profile(&inst.model_id).await.sampling.apply(obj);
+        }
+        // Ask built-in engines for final usage & cached token counts on OpenAI streams
+        // when the client did not explicitly configure stream_options.
+        if chat
+            && obj.get("stream").and_then(Value::as_bool) == Some(true)
+            && !obj.contains_key("stream_options")
+            && matches!(inst.engine_id.as_str(), "llamacpp" | "splash")
+        {
+            obj.insert("stream_options".into(), json!({"include_usage": true}));
         }
         obj.insert("model".into(), Value::String(inst.upstream_model.read().await.clone()));
     }
@@ -967,6 +1074,179 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     tracker.set_log_mark(inst.logs.total());
     let idle = mgr.stream_idle_timeout().await;
     relay(req, tracker, inst, remote, idle).await
+}
+
+/// Counts tokens for `/v1/messages/count_tokens`. Forwards to the upstream engine only when
+/// the target model is already ready and natively supports Anthropic; otherwise answers from
+/// the gateway's prompt analyzer without waking or swapping models.
+async fn count_tokens(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Value, model: &str) -> Response {
+    let resolved = mgr.resolve_id(model).await;
+    if remote && sharing::approved(&mgr, &resolved).await.is_none() {
+        return err(StatusCode::NOT_FOUND, "model not available");
+    }
+    let ready_anthropic = {
+        let instances = mgr.instances.read().await;
+        match instances.get(&resolved) {
+            Some(i) if i.api.iter().any(|a| a == "anthropic") => {
+                matches!(*i.state.read().await, crate::manager::InstanceState::Ready)
+            }
+            _ => false,
+        }
+    };
+    let estimated = monitor::analyze_prompt(&v).total();
+    let estimate = || Json(json!({"input_tokens": estimated})).into_response();
+    if !ready_anthropic {
+        if !remote && !mgr.servable_models().await.iter().any(|(id, _)| id == &resolved) {
+            return err(StatusCode::NOT_FOUND, format!("unknown model {model}"));
+        }
+        return estimate();
+    }
+    let Ok(inst) = mgr.instance_for(model, remote).await else {
+        return estimate();
+    };
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("model".into(), Value::String(inst.upstream_model.read().await.clone()));
+    }
+    let mut req = mgr.http.post(format!("{}/messages/count_tokens", inst.base_url)).json(&v);
+    for h in ["anthropic-version", "anthropic-beta"] {
+        if let Some(val) = headers.get(h) {
+            req = req.header(h, val);
+        }
+    }
+    if let Some(k) = &inst.api_key {
+        req = req.bearer_auth(k);
+    }
+    let Ok(up) = send_within(req).await else {
+        return estimate();
+    };
+    let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED) {
+        return estimate();
+    }
+    let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_string();
+    let bytes = tokio::time::timeout(FIRST_RESPONSE, up.bytes()).await.ok().and_then(Result::ok).unwrap_or_default();
+    if !status.is_success() {
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        return if remote { remote_rejection(status, parsed.as_ref()) } else { (status, bytes).into_response() };
+    }
+    (status, [(header::CONTENT_TYPE, ct)], bytes).into_response()
+}
+
+/// Bridges `/v1/messages` to an OpenAI-only engine's `/v1/chat/completions` endpoint.
+async fn relay_anthropic_via_openai(
+    mgr: &Shared,
+    inst: RequestLease,
+    requested_model: &str,
+    v: Value,
+    reasoning: Option<&Value>,
+    remote: bool,
+) -> Response {
+    let upstream = inst.upstream_model.read().await.clone();
+    let mut oa = match crate::anthropic::to_openai(&v, &upstream, reasoning) {
+        Ok(oa) => oa,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+    };
+    if let Some(obj) = oa.as_object_mut() {
+        mgr.profile(&inst.model_id).await.sampling.apply(obj);
+    }
+    let stream = oa["stream"].as_bool().unwrap_or(false);
+    let mut req = mgr.http.post(format!("{}/chat/completions", inst.base_url)).json(&oa);
+    if let Some(k) = &inst.api_key {
+        req = req.bearer_auth(k);
+    }
+    let mut tracker = inst.monitor.begin("anthropic", "/v1/messages", stream);
+    tracker.estimate_prompt(&v);
+    tracker.set_log_mark(inst.logs.total());
+    let idle = mgr.stream_idle_timeout().await;
+    let up = match send_within(req).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracker.fail(format!("engine did not answer: {e}"));
+            tracker.finish();
+            return if remote {
+                err(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable")
+            } else {
+                err(StatusCode::BAD_GATEWAY, format!("engine did not answer: {e}"))
+            };
+        }
+    };
+    let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    tracker.set_status(status.as_u16());
+    if !status.is_success() {
+        let bytes = tokio::time::timeout(FIRST_RESPONSE, up.bytes()).await.ok().and_then(Result::ok).unwrap_or_default();
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        tracker.fail(monitor::error_text(parsed.as_ref(), &bytes));
+        tracker.finish();
+        return if remote { remote_rejection(status, parsed.as_ref()) } else { (status, bytes).into_response() };
+    }
+    if !stream {
+        let bytes = match tokio::time::timeout(FIRST_RESPONSE, up.bytes()).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                tracker.fail(e.to_string());
+                tracker.finish();
+                return err(StatusCode::BAD_GATEWAY, "engine response interrupted");
+            }
+            Err(_) => {
+                tracker.fail(idle_message(FIRST_RESPONSE));
+                tracker.finish();
+                return err(StatusCode::GATEWAY_TIMEOUT, "engine timed out");
+            }
+        };
+        let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+            tracker.fail("invalid engine JSON");
+            tracker.finish();
+            return err(StatusCode::BAD_GATEWAY, "engine returned invalid JSON");
+        };
+        tracker.observe(&parsed);
+        tracker.finish();
+        let out = crate::anthropic::from_openai_json(&parsed, requested_model);
+        return (StatusCode::OK, Json(out)).into_response();
+    }
+    let model_name = requested_model.to_string();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    tokio::spawn(async move {
+        let mut bridge = crate::anthropic::StreamBridge::new(model_name);
+        let mut bytes_stream = up.bytes_stream();
+        loop {
+            let part = tokio::select! {
+                _ = tx.closed() => return,
+                part = tokio::time::timeout(idle, bytes_stream.next()) => part,
+            };
+            let Ok(part) = part else {
+                tracker.fail(idle_message(idle));
+                let _ = tx.send(Err(std::io::Error::other(idle_message(idle)))).await;
+                tracker.finish();
+                return;
+            };
+            let Some(part) = part else { break };
+            match part {
+                Ok(b) => {
+                    let translated = bridge.feed(&b, &mut tracker);
+                    if !translated.is_empty() && tx.send(Ok(Bytes::from(translated))).await.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    tracker.fail(format!("engine stream broke: {e}"));
+                    let _ = tx.send(Err(std::io::Error::other("engine stream broke"))).await;
+                    tracker.finish();
+                    return;
+                }
+            }
+        }
+        let tail = bridge.end();
+        if !tail.is_empty() {
+            let _ = tx.send(Ok(Bytes::from(tail))).await;
+        }
+        tracker.finish();
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-cache")],
+        Body::from_stream(response_stream(rx, inst)),
+    )
+        .into_response()
 }
 
 async fn no_messages_api(mgr: &Manager, model: &str) -> Response {
@@ -2781,6 +3061,9 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
         })
         .collect();
     let paged = i.monitor.paged_out();
+    let spilled = i.monitor.vram_spilled();
+    let recent_records: Vec<crate::monitor::RequestRecord> = recent.iter().map(|e| e.record.clone()).collect();
+    let diagnostics = crate::monitor::diagnose(spilled, &live, &recent_records, context_size);
     let mut out = json!({
         "model_id": id,
         "engine": i.engine_id,
@@ -2792,6 +3075,8 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
         "active": v.active,
         "live": live,
         "paged_out": paged.map(|(now, peak)| json!({"in_memory_bytes": now, "peak_bytes": peak})),
+        "vram_spilled": spilled.map(|(shared, dedicated)| json!({"shared_bytes": shared, "dedicated_bytes": dedicated})),
+        "diagnostics": diagnostics,
         "slots": i.slots,
         "queued": i.slots.map(|s| v.active.saturating_sub(s)),
         "totals": v.totals,
@@ -2801,6 +3086,7 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
             "pid": i.proc_.as_ref().and_then(|p| p.pid),
             "memory_bytes": p.memory_bytes,
             "vram_bytes": p.vram_bytes,
+            "shared_vram_bytes": p.shared_vram_bytes,
             "mapped_bytes": p.mapped_bytes,
             "cpu_percent": p.cpu_percent,
         })),
@@ -3060,26 +3346,71 @@ async fn model_import(State(mgr): State<Shared>, Path(id): Path<String>, Json(b)
     }
 }
 
-async fn gpu_preview(mgr: &Manager, id: &str, spec: &engine::LaunchSpec) -> Option<crate::detect::gpu::Estimate> {
+async fn gpu_preview(
+    mgr: &Manager,
+    id: &str,
+    params: &LoadParams,
+    spec: &engine::LaunchSpec,
+    leaving: &[String],
+) -> Option<crate::detect::gpu::Estimate> {
     mgr.hardware.gpu.as_ref()?;
     let entry = mgr.entry(id).await?;
     let layers = entry.gguf.as_ref()?.block_count?;
-    let parsed = {
+    let (parsed, ctx_steps, supports_q8_kv) = {
         let engines = mgr.engines.read().await;
         let engine = engines.iter().find(|e| e.id() == spec.engine_id)?;
         if !engine.manifest.params.iter().any(|p| p.key == "gpu_layers") {
             return None;
         }
-        engine::params_from_args(&engine.manifest, &spec.args)
+        let steps =
+            engine.manifest.params.iter().find(|p| p.tune_role.as_deref() == Some("context")).map(|p| p.tune.clone()).unwrap_or_default();
+        let has_q8 = engine.manifest.params.iter().find(|p| p.key == "cache_type").is_some_and(|p| p.choices.iter().any(|c| c == "q8_0"));
+        (engine::params_from_args(&engine.manifest, &spec.args), steps, has_q8)
     };
     let count = parsed.values.get("gpu_layers").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
     if count == Some(0) {
         return None;
     }
     let gpu = tokio::task::spawn_blocking(crate::detect::gpu::adapter).await.ok()??;
+    #[cfg(windows)]
+    let other_used = {
+        let luid = gpu.luid;
+        let used = tokio::task::spawn_blocking(crate::monitor::vram::adapter_dedicated_by_luid)
+            .await
+            .ok()
+            .and_then(|map| luid.and_then(|k| map.get(&k).copied()));
+        let reclaim: u64 = mgr
+            .instances
+            .read()
+            .await
+            .values()
+            .filter(|i| i.managed && (i.model_id == id || leaving.contains(&i.model_id)))
+            .filter_map(|i| i.monitor.vram_bytes())
+            .sum();
+        used.map(|u| u.saturating_sub(reclaim))
+    };
+    #[cfg(not(windows))]
+    let other_used: Option<u64> = {
+        let _ = leaving;
+        None
+    };
+    let limit = other_used.map(|u| gpu.budget_bytes().saturating_sub(u)).unwrap_or_else(|| gpu.budget_bytes());
+    let suggested_ctx =
+        spec.context.and_then(|ctx| engine::fit_context_for_vram(&entry, params, &ctx_steps, spec.weights_bytes, limit, ctx));
+    let suggested_cache_type = (supports_q8_kv
+        && spec.context.is_some_and(|ctx| engine::q8_kv_fits_vram(&entry, params, spec.weights_bytes, limit, ctx)))
+    .then_some("q8_0");
     // Cached prompts stay in system memory.
     let cache = spec.prompt_cache.as_ref().map_or(0, |c| c.bytes);
-    gpu.estimate(entry.size_bytes, spec.uncapped_bytes.saturating_sub(cache), layers, count)
+    gpu.estimate_with_live(
+        entry.size_bytes,
+        spec.uncapped_bytes.saturating_sub(cache),
+        layers,
+        count,
+        other_used,
+        suggested_ctx,
+        suggested_cache_type,
+    )
 }
 
 /// Shows the command line and memory estimate for given parameters without starting anything.
@@ -3098,7 +3429,7 @@ async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: 
             "kv_bytes": spec.kv_bytes, "prompt_cache": spec.prompt_cache, "projector_bytes": spec.projector_bytes,
             "memory_warning": mgr.launch_warning(&spec, est, mgr.reclaim_of(&leaving).await),
             "unloads": leaving, "embedding": spec.embedding, "embedding_slot": note,
-            "gpu": gpu_preview(&mgr, &id, &spec).await,
+            "gpu": gpu_preview(&mgr, &id, &params, &spec, &leaving).await,
         }))
         .into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
@@ -3506,5 +3837,243 @@ mod tests {
         let t = rfc3339_now();
         assert_eq!(t.len(), 20);
         assert!(t.starts_with("20"));
+    }
+
+    #[test]
+    fn responses_reasoning_translates_multi_level_and_toggle_models() {
+        let multi = ClientModel {
+            name: "Multi".into(),
+            reasoning: crate::reasoning::Reasoning::from_template(
+                "{% if reasoning_effort not in ['off', 'low', 'medium', 'high'] %}{% endif %}{% if enable_thinking %}{% endif %}",
+                None,
+            ),
+            ..Default::default()
+        };
+        let mut body = json!({"model": "m", "input": "hi", "reasoning": {"effort": "high", "summary": "auto"}});
+        let eff = responses_choice(&body).unwrap().unwrap();
+        let opts = responses_reasoning(&multi, &eff).unwrap().unwrap();
+        apply_responses_reasoning(&mut body, &opts);
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "high");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(body["reasoning"], json!({"effort": "high", "summary": "auto"}));
+
+        let mut off_body = json!({"model": "m", "input": "hi", "reasoning": {"effort": "none", "summary": "concise"}});
+        let eff = responses_choice(&off_body).unwrap().unwrap();
+        let opts = responses_reasoning(&multi, &eff).unwrap().unwrap();
+        apply_responses_reasoning(&mut off_body, &opts);
+        assert_eq!(off_body["chat_template_kwargs"]["reasoning_effort"], "off");
+        assert_eq!(off_body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(off_body["reasoning"], json!({"summary": "concise"}));
+
+        let toggle = ClientModel {
+            name: "Toggle".into(),
+            reasoning: crate::reasoning::Reasoning::from_template("{% if enable_thinking %}{% endif %}", None),
+            ..Default::default()
+        };
+        let mut t_body = json!({"model": "m", "input": "hi", "reasoning": {"effort": "medium"}});
+        let opts = responses_reasoning(&toggle, &responses_choice(&t_body).unwrap().unwrap()).unwrap().unwrap();
+        apply_responses_reasoning(&mut t_body, &opts);
+        assert_eq!(t_body["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(t_body.get("reasoning").is_none());
+
+        assert!(responses_choice(&json!({"model": "m", "reasoning": {"effort": 42}})).is_err());
+    }
+
+    #[test]
+    fn lan_allows_modern_client_fields() {
+        let codex = json!({
+            "model": "m",
+            "instructions": "Be brief",
+            "input": [{"role": "user", "content": "hi"}],
+            "prompt_cache_key": "session-1",
+            "prompt_cache_retention": "in_memory",
+            "safety_identifier": "user-1",
+            "verbosity": "low",
+            "reasoning": {"effort": "medium"},
+            "stream": true
+        });
+        assert!(inference_fields(&codex, false));
+        let anthropic = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "cache_control": {"type": "ephemeral"},
+            "max_tokens": 128
+        });
+        assert!(inference_fields(&anthropic, false));
+    }
+
+    async fn local_call(app: &Router, mut req: axum::http::Request<Body>) -> Response {
+        use tower::ServiceExt;
+        req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 50000))));
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_variants_and_count_tokens_work_without_loading_models() {
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        mgr.catalog.write().await.push(crate::detect::CatalogEntry {
+            id: "demo-q4".into(),
+            display_name: "Demo".into(),
+            format: crate::detect::ModelFormat::Gguf,
+            path: None,
+            shard_count: 1,
+            size_bytes: 1 << 30,
+            source: "folder".into(),
+            repo: None,
+            model_ref: None,
+            gguf: Some(crate::detect::gguf::GgufInfo {
+                context_length: Some(32768),
+                reasoning: crate::reasoning::Reasoning::from_template(
+                    "{% if reasoning_effort not in ['off', 'low', 'high'] %}{% endif %}",
+                    None,
+                ),
+                ..Default::default()
+            }),
+            quant: Some("Q4_K_M".into()),
+            is_draft: false,
+            mmproj: None,
+            draft_candidates: vec![],
+            engines: vec!["llamacpp".into()],
+            preferred_engine: Some("llamacpp".into()),
+        });
+        let app = router(mgr.clone());
+
+        // Local /variants/v1/models lists effort-suffixed entries for local OpenAI clients.
+        let req = axum::http::Request::get("/variants/v1/models").body(Body::empty()).unwrap();
+        let (st, list) = body(local_call(&app, req).await).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids: Vec<&str> = list["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+        assert!(ids.contains(&"demo-q4") && ids.contains(&"demo-q4:high") && ids.contains(&"demo-q4:off"), "{ids:?}");
+
+        // /v1/messages/count_tokens answers immediately from prompt analysis without loading the model.
+        let count_req = axum::http::Request::post("/v1/messages/count_tokens")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "demo-q4",
+                    "system": "You are helpful.",
+                    "messages": [{"role": "user", "content": "hello world"}],
+                    "tools": [{"name": "read", "description": "Read a file", "input_schema": {"type": "object"}}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (st, counted) = body(local_call(&app, count_req).await).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(counted["input_tokens"].as_u64().unwrap_or(0) > 20, "{counted}");
+        assert!(mgr.instances.read().await.is_empty(), "count_tokens must not wake unloaded models");
+
+        // Unknown models still return 404.
+        let missing_req = axum::http::Request::post("/v1/messages/count_tokens")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"model": "missing", "messages": [{"role": "user", "content": "hi"}]}).to_string()))
+            .unwrap();
+        assert_eq!(local_call(&app, missing_req).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_bridges_to_openai_only_engine() {
+        // Start a mock OpenAI-only engine that does not implement /v1/messages.
+        let mock = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(req): Json<Value>| async move {
+                if req["stream"] == json!(true) {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Bridged \"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_7\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"p\\\":\\\".\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                } else {
+                    Json(json!({
+                        "id": "cmpl_9",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "reasoning_content": "step",
+                                "content": "Hello via OpenAI",
+                                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}}]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 15, "prompt_tokens_details": {"cached_tokens": 30}}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let inst =
+            crate::manager::tests::test_external_instance("mlx-model", "mlx-lm", &format!("http://{addr}/v1"), vec!["openai".into()]);
+        mgr.instances.write().await.insert("mlx-model".into(), inst.clone());
+        let app = router(mgr.clone());
+
+        // Non-streaming /v1/messages bridges cleanly.
+        let req = axum::http::Request::post("/v1/messages")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "mlx-model",
+                    "max_tokens": 128,
+                    "system": "Be concise",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"name": "read", "description": "Read", "input_schema": {"type": "object"}}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (st, msg) = body(local_call(&app, req).await).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(msg["type"], "message");
+        assert_eq!(msg["stop_reason"], "tool_use");
+        assert_eq!(msg["content"][0]["type"], "thinking");
+        assert_eq!(msg["content"][1]["text"], "Hello via OpenAI");
+        assert_eq!(msg["content"][2]["name"], "read");
+        assert_eq!(msg["usage"], json!({"input_tokens": 20, "cache_read_input_tokens": 30, "output_tokens": 15}));
+
+        // Streaming /v1/messages bridges OpenAI SSE into valid Anthropic SSE events.
+        let stream_req = axum::http::Request::post("/v1/messages")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "mlx-model",
+                    "max_tokens": 128,
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = local_call(&app, stream_req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        assert!(raw.contains("event: message_start"), "{raw}");
+        assert!(raw.contains("thinking_delta"), "{raw}");
+        assert!(raw.contains("text_delta"), "{raw}");
+        assert!(raw.contains("input_json_delta"), "{raw}");
+        assert!(raw.contains("\"stop_reason\":\"tool_use\""), "{raw}");
+        assert!(raw.contains("event: message_stop"), "{raw}");
+        // Wait briefly for the spawned stream task to finalize the tracker.
+        for _ in 0..20 {
+            if inst.monitor.view().totals.requests == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(inst.monitor.view().totals.requests, 2);
+        let last = inst.monitor.view().last.unwrap();
+        assert_eq!((last.prompt_tokens, last.cached_tokens, last.completion_tokens), (Some(60), Some(40), Some(12)));
+
+        server_task.abort();
     }
 }

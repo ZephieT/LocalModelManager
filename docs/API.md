@@ -129,7 +129,7 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 
 #### 按档位选模型
 
-仅家庭共享入口提供 `/variants/v1`。只读取 ID 的 OpenAI 兼容客户端可直接使用以下接口，鉴权与 `/v1` 相同。
+本机和家庭共享入口都提供 `/variants/v1`。只读取 ID 的 OpenAI 兼容客户端可直接使用以下接口，鉴权与 `/v1` 相同。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -160,10 +160,12 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/v1/messages` | 引擎描述文件的 `api` 里有 `anthropic` 时转发（llama-server 和 splash 都有）。`thinking` 和 `output_config.effort` 先换成模板参数，见下文 |
-| POST | `/v1/messages/count_tokens` | 同上 |
+| POST | `/v1/messages` | 引擎描述文件的 `api` 里有 `anthropic` 时原生转发（llama-server 和 splash 都有）；仅支持 OpenAI 的引擎（如 `mlx-lm`、KoboldCpp 或外部 Ollama / LM Studio）由网关自动桥接到 `/v1/chat/completions`（含流式 SSE、思考块、图片和工具调用）。`thinking` 和 `output_config.effort` 先换成模板参数，见下文 |
+| POST | `/v1/messages/count_tokens` | 目标模型已就绪且原生支持 Anthropic 时转发给引擎（引擎不支持该接口时自动降级为网关估算）；模型未加载或引擎无原生 Anthropic 接口时直接由网关本地估算，不会为此唤醒或切换模型 |
 
-模型对应的引擎（已加载的看实例，没加载的看会选用的引擎描述文件，共享设备看授权时的引擎）没有 `anthropic` 时，两个接口都在加载前返回 400，不会为此卸载别的模型。共享设备请求未授权的模型仍返回 404。
+模型对应的引擎既没有 `anthropic` 也没有 `openai` 时，接口在加载前返回 400，不会为此卸载别的模型。共享设备请求未授权的模型仍返回 404。
+
+此外，`/v1/responses`（Codex CLI、Open WebUI 等）也会按同一套 `lmm.reasoning` 规则把 `reasoning.effort` 映射成 `chat_template_kwargs` 与引擎可接受的档位，并放行 `prompt_cache_key`、`prompt_cache_retention`、`safety_identifier`、`verbosity` 和 `cache_control` 等现代客户端请求字段；对内置 `llama.cpp` / `splash` 的 OpenAI 流式聊天请求，客户端未显式指定 `stream_options` 时网关会自动补齐 `include_usage: true` 以精确统计 token 与缓存命中。
 
 Claude Code 发送的 `context_management`（让服务端清理旧的思考内容）引擎不支持，网关直接去掉，不转发也不拒绝。
 
@@ -222,7 +224,7 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/config/open` | `{}` 打开管理器配置目录，不接受路径参数 |
 | POST | `/lmm/updates/check` | `{}` 查询公开仓库的 GitHub Releases。只返回比当前版本新的最高版本：`{"update":{"version":"…","url":"…","in_app":true}}`，`in_app` 表示附有应用内更新包（桌面程序自己下载安装，管理接口不提供安装）；没有更新时为 `{"update":null}`。正式版只检查正式更新，测试版也检查预发布版本。查询失败或超时返回 502 和 `error.code = "update_check_failed"` |
 | GET | `/lmm/memory` | 整机当前已用物理内存 `used_bytes` 和物理内存总量 `total_bytes`，单位为字节。读数不可用时 `used_bytes` 为 `null`。模型占用和预算见 `/lmm/status` |
-| GET | `/lmm/status` | 硬件、网关地址、内存使用（`memory.measured_bytes` 是引擎进程实测占用，`measured_mapped_bytes` 是其中映射进内存的模型文件，`in_use_bytes` 是估算，`other_programs` 是别的程序里的模型，每项有 `name` 和大约占用 `memory_bytes`，`other_programs_counted` 表示加载时是否从预算里扣除）、`max_loaded_models`、`auto_load`、`warnings`（`system_memory_low`；`stray_engine`：没人管的引擎进程，带 `pid`、`model_id`（引擎名）、`bytes`（占的内存）、`detail`（模型文件名）；`stale_engines_stopped`：启动时停掉了上次运行留下的引擎，`detail` 是模型名，显示 10 分钟；`model_paged_out`：模型文件驻留量大幅下降，或生成停顿且引擎持续大量读盘，`bytes` 是还在内存里的，`limit_bytes` 是最多时）、引擎检测结果、已在运行的外部服务 |
+| GET | `/lmm/status` | 硬件、网关地址、内存使用（`memory.measured_bytes` 是引擎进程实测占用，`measured_mapped_bytes` 是其中映射进内存的模型文件，`in_use_bytes` 是估算，`other_programs` 是别的程序里的模型，每项有 `name` 和大约占用 `memory_bytes`，`other_programs_counted` 表示加载时是否从预算里扣除）、`max_loaded_models`、`auto_load`、`warnings`（`system_memory_low`；`stray_engine`：没人管的引擎进程，带 `pid`、`model_id`（引擎名）、`bytes`（占的内存）、`detail`（模型文件名）；`stale_engines_stopped`：启动时停掉了上次运行留下的引擎，`detail` 是模型名，显示 10 分钟；`model_paged_out`：模型文件驻留量大幅下降，或生成停顿且引擎持续大量读盘，`bytes` 是还在内存里的，`limit_bytes` 是最多时；`vram_spilled`：Windows 引擎连续占用至少 1 GiB 共享显存，`bytes` 是共享显存，`limit_bytes` 是专用显存）、引擎检测结果、已在运行的外部服务 |
 | GET | `/lmm/events` | 事件流（SSE），见[事件流](#事件流)。`/lmm/events/recent` 返回最近保留的事件 |
 | GET | `/lmm/usage` | 用量合计，见[请求记录](#请求记录) |
 | GET | `/lmm/requests` | 请求明细，见[请求记录](#请求记录) |
@@ -248,7 +250,7 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/models/{id}/preview` | 返回启动命令、内存估计和预算，不启动。`est_memory_bytes` 为占用估算，`required_bytes` 为启动所需预算，`budget_bytes` 为本次预算，`pressure_limited` 表示系统内存压力是否降低了上限。`other_programs` 列出别的程序里的模型（`name`、`memory_bytes`），`other_programs_bytes` 是已经从 `budget_bytes` 里扣掉的部分。`kv_bytes` 为 KV 缓存估算（未知时为 null），`prompt_cache` 为已计入估算的提示缓存：`bytes`、`limit_mib`（-1 为不限）、`source`（`set` 用户、脚本或模型默认值给的，`engine` 引擎默认值，`auto` 默认值放不下、由管理器调小）和 `engine_default_mib`，引擎没有这种缓存时为 null。`unloads` 列出加载时会先卸载的模型，`embedding` 表示会按嵌入方式启动，`embedding_slot` 见[嵌入模型的位置](#嵌入模型的位置)。`projector_bytes` 为选中的视觉投影文件大小。`memory_warning` 在 Apple 芯片上预估占用超过系统当前可用值（加上为了不超过 `max_loaded_models` 会先停掉的模型腾出的内存）且引擎未设内存上限时返回 `memory_pressure_risk`，其余情况为 null。加载时这个检查在停掉旧模型之后进行 |
 | POST | `/lmm/models/{id}/import` | `{"command": "启动命令或整个启动脚本"}`、`{"path": "~/bin/start-model"}`（读这台电脑上的脚本，能解析 `$0` 和引入的配置文件）或 `{"scan": true}`（在正在运行的进程里找用这个模型的）；返回读出的 `engine`、`values`、`draft_model`、`extra_args`，`read`（读出的项数，和界面提示里的数一致）、`matched`（认出的参数个数，也算上值读不出的，用来判断是哪个引擎），以及 `unresolved`（用了读不出的变量的参数）。参数本身不保存；按 `path` 读成功时会记住这个脚本（`remembered: true`），以后加载时没保存的参数从它读 |
 | DELETE | `/lmm/models/{id}/script` | `{}`；不再从记住的启动脚本读参数 |
-| GET | `/lmm/models/{id}/monitor?logs_since=N&recent=N` | 实时监控：`active`、`live`（进行中的请求：`phase` 是 `prompt` 读提示或 `generating` 生成中，`elapsed_ms`、`tokens`、`ttft_ms`、`gen_tps`（首字以来的平均）、`current_tps`（最近 5 秒，停住时为 0）、`prompt_estimate`，最早一个请求还带 llama.cpp 日志里的 `prompt_done`/`prompt_total`）、`paged_out`（`in_memory_bytes`、`peak_bytes`，模型文件被挤出内存时才有）、`slots`、`queued`、`totals`、`last`、`recent`（这个模型最近的请求，含以前加载时的，字段同 `/lmm/requests`；`totals` 和 `last` 只算这次加载）、`process`（最近一次采样）、`resources`（每 2 秒一个点，保留最近 150 个点，字段见下文）、`context`（`size`、`source`、`set`、`engine_reported`、`model_max`、`last_tokens`）、`logs`（`lines`，`next` 传回 `logs_since` 只拿新行） |
+| GET | `/lmm/models/{id}/monitor?logs_since=N&recent=N` | 实时监控：`active`、`live`（进行中的请求：`phase` 是 `prompt` 读提示或 `generating` 生成中，`elapsed_ms`、`tokens`、`ttft_ms`、`gen_tps`（首字以来的平均）、`current_tps`（最近 5 秒，停住时为 0）、`prompt_estimate`、`anatomy`（输入构成估算：`system_tokens`、`tools_tokens`、`tool_count`、`history_tokens`、`message_count`、`image_count`，不保存正文），最早一个请求还带 llama.cpp 日志里的 `prompt_done`/`prompt_total`）、`paged_out`（`in_memory_bytes`、`peak_bytes`，模型文件被挤出内存时才有）、`vram_spilled`（`shared_bytes`、`dedicated_bytes`，Windows 引擎持续溢入共享显存时才有）、`diagnostics`（按实测信号生成的运行诊断列表，包含 `vram_spilled`、`heavy_tools`、`cache_miss`、`context_near_full`）、`slots`、`queued`、`totals`、`last`、`recent`（这个模型最近的请求，含以前加载时的，字段同 `/lmm/requests`；`totals` 和 `last` 只算这次加载）、`process`（最近一次采样）、`resources`（每 2 秒一个点，保留最近 150 个点，字段见下文）、`context`（`size`、`source`、`set`、`engine_reported`、`model_max`、`last_tokens`）、`logs`（`lines`，`next` 传回 `logs_since` 只拿新行） |
 | POST | `/lmm/models/{id}/bench` | 对已加载的模型测速，返回任务 id。可传 `{"repeats": 3}`，见[测速和自动调参](#测速和自动调参) |
 | POST | `/lmm/models/{id}/autotune` | `{"goal": "speed", "max_trials": 10, "repeats": 3}`，模型要先卸载，返回任务 id。见[测速和自动调参](#测速和自动调参) |
 | GET | `/lmm/models/{id}/tune-history` | `records`：这个模型（含它以前的 ID）的测速和调参记录，新的在前，每个模型最多保留 30 条 |
@@ -274,10 +276,10 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 
 接收端只对已识别的管理器定时刷新。共享端不可达、凭据失效或响应无效时，该连接暂时没有可用模型。`GET /lmm/remotes` 的 `servers[].service_status` 分别为 `unreachable`、`auth_required` 或 `invalid_response`。有效的空目录仍为 `online`。恢复后接收端重新同步，已删除的连接停止刷新。
 
-模型监控的 `process` 和 `resources[]` 都统计引擎及其子进程的 `cpu_percent`、`memory_bytes` 和 `vram_bytes`。
+模型监控的 `process` 和 `resources[]` 都统计引擎及其子进程的 `cpu_percent`、`memory_bytes`、`vram_bytes` 和（Windows 独有的）`shared_vram_bytes`。
 `mapped_bytes` 是 `memory_bytes` 中映射进内存的文件部分，macOS 活动监视器的“内存”列不计入这部分。
-Windows 的 `vram_bytes` 为各显卡的专用显存占用之和。实测为零时返回 0，无法读取或平台不支持时返回 null。
-`/lmm/status` 的 `hardware.gpu` 为启动时选定的参考显卡（`name`、`total_bytes`、`budget_bytes`）。`/lmm/models/{id}/preview` 的 `gpu` 包含重新查询的 `adapter`、`estimated_bytes`、`over_budget`、`layers` 和 `suggested_layers`。缺少 DXGI 预算、GGUF 层数或引擎 GPU 层数选项时为 null。显存建议独立于系统内存加载限制。
+Windows 的 `vram_bytes` 为各显卡的专用显存占用之和，`shared_vram_bytes` 为 Windows WDDM 共享显存占用之和。实测为零时返回 0，无法读取或平台不支持时返回 null（或省略）。
+`/lmm/status` 的 `hardware.gpu` 为启动时选定的参考显卡（`name`、`total_bytes`、`budget_bytes`）。`/lmm/models/{id}/preview` 的 `gpu` 包含重新查询的 `adapter`、`estimated_bytes`、`over_budget`、`layers`、`suggested_layers`，以及（在可读到实时适配器占用时）扣除其他程序专用显存后的 `other_used_bytes`、`available_bytes`，超预算时还会在适用场景下给出 `suggested_cache_type`（如 `q8_0`，可在不缩上下文也不拆层的前提下放进显存）和 `suggested_ctx`。在 Windows 独显上，当模型权重装得下专用显存且未手动指定部分 GPU 层数时，自动上下文也会同时受专用显存预算约束。缺少 DXGI 预算、GGUF 层数或引擎 GPU 层数选项时 `gpu` 为 null。
 Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`，CPU 和 GPU 共享内存，`vram_bytes` 为 null。
 
 加载时的内存处理：
@@ -354,7 +356,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 | `trials` | 每组的 `changed`、`values`、`draft_model`、`context`、`ok`、`error`、`est_memory_bytes`、`load_secs`、`gain` 和 `bench`。第一组是起始参数（`context` 除外） |
 | `params`、`bench` | 只有测速记录有：模型当时的加载参数和测量结果 |
 
-一次测量（`bench`；测速任务的 `result` 是同样的内容，另外带 `record_id` 和 `engine`）含中位数 `decode_tps`、`ttft_ms`、`total_ms`、`prefill_tps`、`prompt_tokens`、`completion_tokens`、`draft_acceptance`，各次的原始值 `runs`，波动 `decode_noise`、`ttft_noise`（占中位数的比例），以及引擎进程树的峰值内存 `peak_memory_bytes`（和监控的算法一致，每秒采样一次；Windows 另有 `peak_vram_bytes`）。取消测速时没有结果，也不留记录。
+一次测量（`bench`；测速任务的 `result` 是同样的内容，另外带 `record_id` 和 `engine`）含中位数 `decode_tps`、`ttft_ms`、`total_ms`、`prefill_tps`、`prompt_tokens`、`completion_tokens`、`draft_acceptance`，各次的原始值 `runs`，波动 `decode_noise`、`ttft_noise`（占中位数的比例），以及引擎进程树的峰值内存 `peak_memory_bytes`（和监控的算法一致，每秒采样一次；Windows 另有 `peak_vram_bytes` 和 `peak_shared_vram_bytes`）。取消测速时没有结果，也不留记录。
 
 ### 请求记录
 

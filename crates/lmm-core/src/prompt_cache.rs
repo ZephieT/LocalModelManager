@@ -211,7 +211,7 @@ mod tests {
     fn memory_in_use_right_now_limits_the_default_too() {
         let mut e = entry();
         e.size_bytes = 10 * GB;
-        let mem = MemInfo { total_bytes: 64 * GB, free_budget_bytes: 54 * GB, cache_room_bytes: Some(15 * GB) };
+        let mem = MemInfo { total_bytes: 64 * GB, free_budget_bytes: 54 * GB, cache_room_bytes: Some(15 * GB), ..Default::default() };
         let spec = build_launch(&installed("llamacpp", HELP), &e, &LoadParams::default(), None, 1, mem).unwrap();
         assert_eq!(spec.prompt_cache.unwrap().limit_mib, 3072);
     }
