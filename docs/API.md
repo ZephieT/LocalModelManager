@@ -230,9 +230,10 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | DELETE | `/lmm/requests` | `{}`；清空请求记录，测速和调参历史保留 |
 | PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true, "residency": {"idle_unload_minutes": 30, "switch_wait_secs": 10}}`，都可省略；`residency` 见[驻留时间](#驻留时间)，`idle_unload_minutes` 最大 43200，`switch_wait_secs` 最大 300，改动后已加载模型的空闲时间重新计算；`/lmm/status` 的 `residency` 是当前值；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。`{"ui":{"theme":"dark","lan_migrated":true}}` 保存界面偏好，`theme` 为 `system`、`light` 或 `dark`。保存到 settings.json，返回新的 status。status 的 `ui` 是当前偏好，`config_schema` 是配置格式版本 `version` 和 `newer`（配置被更新版本的管理器写过） |
 | POST | `/lmm/clients/opencode/export-plugin` | `{}` 将内置的 `lmm-remote.js` 导出到下载目录下的版本文件夹，返回 `path`。同内容可重复导出。已存在不同内容的同名文件或写入失败时返回 409 |
-| GET | `/lmm/clients/{client}` | 预览连接和自动同步状态 |
-| PUT | `/lmm/clients/{client}` | `{}` 立即应用并保留同步开关，`{"auto_sync":true}` 立即应用并开启同步，均可附带预览的 `target` 绝对路径以核对目标。`{"auto_sync":false}` 关闭同步并保留客户端配置。OpenCode 使用 `{"takeover":"预览确认值"}` 单独接管冲突的 `providers.lmm`，返回原文件的 `backup` 路径。目标变化、确认值失效、无法安全合并或首次连接 OpenCode 无可用模型时，写入请求返回 409 |
+| GET | `/lmm/clients/{client}` | 预览连接和自动同步状态（`client` 为 `opencode`、`open-webui` 或 `cindy`） |
+| PUT | `/lmm/clients/{client}` | `{}` 立即应用并保留同步开关，`{"auto_sync":true}` 立即应用并开启同步，均可附带预览的 `target` 绝对路径以核对目标。`{"auto_sync":false}` 关闭同步并保留客户端配置。OpenCode 使用 `{"takeover":"预览确认值"}` 单独接管冲突的 `providers.lmm`，返回原文件的 `backup` 路径。目标变化、确认值失效、无法安全合并或首次连接无可用模型时，写入请求返回 409 |
 | PUT | `/lmm/clients/open-webui/database` | `{"path":"数据库绝对路径"}` 只读验证后保存到管理器设置，空字符串清除覆盖。成功返回 `{"ok":true}`，同步开启中、数据库无效或无法保存返回 409 |
+| PUT | `/lmm/clients/cindy/database` | `{"path":"数据库绝对路径"}` 只读验证 Cindy 本地数据库（`cindy-*.db`，含 `custom_providers` 表）后保存到管理器设置，空字符串清除覆盖。成功返回 `{"ok":true}`，同步开启中、数据库无效或无法保存返回 409 |
 | POST | `/lmm/clients/opencode/open` | `{}` 打开 OpenCode 全局配置目录，目录不存在返回 404 |
 | POST | `/lmm/rescan` | 重新检测引擎、模型和外部服务 |
 | GET | `/lmm/model-dirs` | 返回最近一次扫描的 `folders`，每项含 `path`、`source`、`state` 和去重后的主模型数 `models`、草稿数 `drafts` |

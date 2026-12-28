@@ -1,0 +1,63 @@
+{
+  "client": "Cindy (Pi / Codex openai-chat)",
+  "source": "reconstructed from makecindy/cindy packages/responses-chat-bridge/src/translate-request.ts",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "{model}",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful coding assistant."
+        },
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "tool_choice": "auto"
+    }
+  },
+  "expect": {
+    "status": 200,
+    "content_type": "text/event-stream",
+    "body_contains": [
+      "data: [DONE]"
+    ],
+    "engine": {
+      "path": "/v1/chat/completions",
+      "json": {
+        "/stream": true,
+        "/tool_choice": "auto"
+      }
+    }
+  }
+}

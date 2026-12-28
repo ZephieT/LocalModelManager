@@ -382,8 +382,8 @@ test("a refused pairing code keeps the form, and a device key works as before", 
 test("client cards finish checking and show the state of a machine without the clients", async () => {
   const page = await openPage(lmm.base, { hash: "#connect" });
   try {
-    await page.waitFor(() => page.$("#open-webui .pill") && page.$("#opencode .pill"), { message: "both client cards checked" });
-    assert.ok(!checking(page, "#open-webui") && !checking(page, "#opencode"), "no card still checking");
+    await page.waitFor(() => page.$("#open-webui .pill") && page.$("#opencode .pill") && page.$("#cindy .pill"), { message: "all client cards checked" });
+    assert.ok(!checking(page, "#open-webui") && !checking(page, "#opencode") && !checking(page, "#cindy"), "no card still checking");
 
     // Open WebUI: the configured database does not exist.
     const web = page.$("#open-webui");
@@ -409,6 +409,15 @@ test("client cards finish checking and show the state of a machine without the c
     assert.match(code.querySelector(".oc-models").textContent, /Tiny Test/);
     assert.match(code.querySelector(".oc-models").textContent, /4,096 tokens/);
     assert.match(code.querySelector(".oc-config pre").textContent, /"baseURL": "http:\/\/127\.0\.0\.1:\d+\/v1"/);
+
+    // Cindy: the configured database does not exist, and the card previews models and manual URLs.
+    const cindy = page.$("#cindy");
+    assert.equal(cindy.querySelector("h3").textContent, "Cindy（本机）");
+    assert.equal(cindy.querySelector(".pill").textContent, "未找到本机数据库");
+    assert.match(cindy.textContent, /missing-cindy\.db/);
+    assert.ok(cindy.querySelector("#db-form input"), "Cindy database path form");
+    assert.match(cindy.textContent, /1 个模型（Pi \/ Codex \/ Claude Code）/);
+    assert.ok(cindy.textContent.includes(lmm.base + "/v1"), "Cindy manual OpenAI URL");
 
     // Recheck draws the same state again.
     page.click(code.querySelector("#client-retry"));
@@ -481,6 +490,96 @@ test("creating the OpenCode config asks first, then writes it and shows it conne
     const written = JSON.parse(await readFile(file, "utf8"));
     assert.equal(written.providers.lmm.settings.baseURL, lmm.base + "/v1");
     assert.ok(written.providers.lmm.models["tiny-test-q4_k_m"]);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
+test("Cindy card selects a database, connects, toggles auto-sync and shows model details", async () => {
+  const page = await openPage(lmm.base, { hash: "#connect" });
+  try {
+    await page.waitFor(() => page.$("#cindy .pill"), { message: "cindy card checked" });
+    const dbA = path.join(lmm.root, "cindy-local-v1.db");
+    const dbB = path.join(lmm.root, "cindy-user.db");
+    const spec = {
+      id: "lmm",
+      name: "Local Model Manager",
+      auth: { method: "none" },
+      runtimes: {
+        pi: {
+          baseUrl: lmm.base + "/v1",
+          wireProtocol: "openai-chat",
+          models: [
+            { id: "qwen4", name: "Qwen4", contextWindow: 51200, reasoningEfforts: ["low", "high"], supportsImageInput: true },
+            { id: "bge-m3", name: "BGE M3", mode: "embedding", contextWindow: 2048 },
+          ],
+        },
+      },
+    };
+    let state = {
+      state: "multiple",
+      url: lmm.base + "/v1",
+      auth_required: false,
+      auto_sync: false,
+      database_selected: false,
+      candidates: [dbB, dbA],
+      candidate_info: [
+        { path: dbB, kind: "account", modified_ms: Date.UTC(2026, 11, 28, 10, 30) },
+        { path: dbA, kind: "local", modified_ms: Date.UTC(2026, 11, 25, 8, 0) },
+      ],
+      config: { providers: { lmm: spec } },
+    };
+    const calls = [];
+    const real = page.window.fetch;
+    page.window.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u === "/lmm/clients/cindy") {
+        const method = init.method || "GET";
+        const body = init.body ? JSON.parse(init.body) : null;
+        calls.push({ method, u, body });
+        if (method === "PUT") {
+          state = {
+            ...state,
+            state: "current",
+            auto_sync: body.auto_sync === undefined ? state.auto_sync : body.auto_sync,
+          };
+        }
+        return Response.json(state);
+      }
+      if (u === "/lmm/clients/cindy/database") {
+        const body = JSON.parse(init.body);
+        calls.push({ method: init.method, u, body });
+        state = { ...state, state: "missing", path: body.path, candidates: [], database_selected: !!body.path };
+        return Response.json({ ok: true });
+      }
+      return real(url, init);
+    };
+
+    await page.window.eval('renderClient($("#cindy"))');
+    await page.waitFor(() => page.$("#cindy .pill")?.textContent === "找到多个实例", { message: "multiple Cindy DBs" });
+    const buttons = page.$$("#cindy .db-candidate");
+    assert.equal(buttons.length, 2);
+    assert.match(buttons[0].textContent, /登录账号库（最近使用 /);
+    assert.match(buttons[1].textContent, /离线访客库（最近使用 /);
+    assert.match(page.text("#cindy"), /2 个模型（Pi \/ Codex \/ Claude Code）/);
+    assert.match(page.text("#cindy"), /推理档位 low \/ high，图片/);
+    assert.match(page.text("#cindy"), /嵌入模型/);
+
+    page.click("#cindy .db-candidate");
+    await page.waitFor(() => askButton(page, "使用此数据库"), { message: "select Cindy DB confirm" });
+    page.click(askButton(page, "使用此数据库"));
+    await page.waitFor(() => page.$("#cindy #cindy-save"), { message: "connect button after DB pick" });
+    assert.equal(calls.at(-2).u, "/lmm/clients/cindy/database");
+    assert.equal(calls.at(-2).body.path, dbB);
+
+    page.click("#cindy #cindy-save");
+    await page.waitFor(() => askButton(page, "写入配置"), { message: "write Cindy config confirm" });
+    assert.match(page.text("#ask-text"), /Pi、Codex、Claude Code.*2 个模型/);
+    page.click(askButton(page, "写入配置"));
+    await page.waitFor(() => page.$("#cindy .pill")?.textContent === "已连接", { message: "Cindy connected" });
+    assert.equal(page.text("#toast"), "Cindy 配置已写入。如列表未更新，请重启 Cindy。");
+    assert.ok(page.$("#cindy .sync"), "auto-sync toggle present");
     assertNoErrors(assert, page);
   } finally {
     page.close();
