@@ -183,6 +183,11 @@ async fn client_requests_replay_against_the_gateway() {
         for key in ["client", "source", "request", "expect"] {
             assert!(!fixture[key].is_null(), "{name}: missing {key}");
         }
+        // A misspelled check would pass without checking anything.
+        for key in fixture["expect"].as_object().unwrap().keys() {
+            let known = ["status", "content_type", "body_contains", "json", "json_contains", "engine"];
+            assert!(known.contains(&key.as_str()), "{name}: unknown check {key}");
+        }
         replay(&modeld, &http, &name, &fixture).await;
     }
 }
