@@ -146,6 +146,18 @@ const LMMotion = (() => {
       });
     },
     appear: (el) => go(el, [{ opacity: 0, scale: ".72 .6", translate: "0 26px" }, { opacity: 1, offset: .3 }, { opacity: 1, scale: 1, translate: "0 0" }], 640, LIVELY),
+    // From the ring outwards, like a drop spreading; the words follow the edge.
+    unroll(el) {
+      if (still()) return go(el, [{ opacity: 0 }, { opacity: 1 }], 120);
+      const r = el.offsetHeight / 2, side = Math.max(0, el.offsetWidth - el.offsetHeight);
+      el.animate([{ clipPath: `inset(0 ${side}px 0 0 round ${r}px)`, translate: "0 40px", scale: ".8", opacity: 0 }, { clipPath: `inset(0 ${side}px 0 0 round ${r}px)`, translate: "0 0", scale: "1", opacity: 1, offset: .3 }, { clipPath: `inset(0 0 0 0 round ${r}px)`, translate: "0 0", scale: "1", opacity: 1 }], { duration: 680, easing: "cubic-bezier(.3,.9,.3,1)" });
+      [...el.children].filter((c) => !c.matches(".pic, .deck")).forEach((c, i) => c.animate([{ opacity: 0, translate: "-14px 0" }, { opacity: 1, translate: "0 0" }], { duration: 300, delay: 220 + i * 35, easing: "ease-out", fill: "backwards" }));
+    },
+    roll(el, done) {
+      if (still()) { go(el, [{ opacity: 1 }, { opacity: 0 }], 120).onfinish = done; return; }
+      const r = el.offsetHeight / 2, side = Math.max(0, el.offsetWidth - el.offsetHeight);
+      el.animate([{ clipPath: `inset(0 0 0 0 round ${r}px)`, opacity: 1 }, { clipPath: `inset(0 ${side}px 0 0 round ${r}px)`, opacity: 1, offset: .7, translate: "0 0" }, { clipPath: `inset(0 ${side}px 0 0 round ${r}px)`, opacity: 0, translate: "0 30px" }], { duration: 300, easing: "cubic-bezier(.5,0,.7,.5)" }).onfinish = done;
+    },
     leave: (el, done) => { go(el, [{ opacity: 1, scale: 1 }, { opacity: 0, scale: ".8 .7", translate: "0 20px" }], 240, "cubic-bezier(.5,0,.8,.4)").onfinish = done; },
     swap: (amb, old) => { const a = go(amb, [{ opacity: 0 }, {}], 900, "ease-in-out"); a.onfinish = () => old.forEach((o) => o.remove()); },
     pulse: (el) => { const r = el.getBoundingClientRect(); el.style.setProperty("--mx", "36px"); el.style.setProperty("--my", r.height / 2 + "px"); el.style.setProperty("--lit", "1"); setTimeout(() => el.style.removeProperty("--lit"), 420); if (!still()) el.animate([{ scale: 1 }, { scale: "1.02 1.05" }, { scale: 1 }], { duration: 560, easing: LIVELY }); },

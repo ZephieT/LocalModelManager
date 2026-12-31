@@ -61,8 +61,8 @@ body:has(.k-split) #view-models { overflow: hidden; }
 
 /* player: the bar itself is the live view */
 .dock .ctx { text-align: right; font-size: 12px; line-height: 1.25; color: light-dark(#26262c, #e2e2e9); font-variant-numeric: tabular-nums; margin-right: 6px; } .dock .ctx b { font-size: 19px; color: var(--text); letter-spacing: -.02em; }
-[data-card=player] .dock { width: min(760px, calc(100% - 56px)); overflow: hidden; flex-wrap: wrap; align-content: flex-end; padding: 0 14px 0 12px; transition: height .5s cubic-bezier(.3,1.18,.4,1), border-radius .4s, background-color .3s, box-shadow .3s; }
-[data-card=player] .dock > :not(.deck) { margin-bottom: 11px; } [data-card=player] .dock .pic { margin-bottom: 10px; } [data-card=player] .dock .sep { margin-bottom: 19px; } [data-card=player] .dock > button { margin-bottom: 15px; } [data-card=player] .dock .who, [data-card=player] .dock .pic, [data-card=player] .dock .num { cursor: pointer; }
+.barred .dock { width: min(760px, calc(100% - 56px)); overflow: hidden; flex-wrap: wrap; align-content: flex-end; padding: 0 14px 0 12px; transition: height .5s cubic-bezier(.3,1.18,.4,1), border-radius .4s, background-color .3s, box-shadow .3s; }
+.barred .dock > :not(.deck) { margin-bottom: 11px; } .barred .dock .pic { margin-bottom: 10px; } .barred .dock .sep { margin-bottom: 19px; } .barred .dock > button { margin-bottom: 15px; } .barred .dock .who, .barred .dock .pic, .barred .dock .num { cursor: pointer; }
 .dock .deck { position: absolute; left: 24px; right: 24px; bottom: 82px; opacity: 0; pointer-events: none; visibility: hidden; transition: opacity .2s, visibility 0s .2s; display: grid; gap: 16px; }
 .dock.up .deck { opacity: 1; pointer-events: auto; visibility: visible; transition: opacity .3s .16s; } .dock.up { height: 440px; border-radius: 30px; } .dock.lg.up { background: linear-gradient(color-mix(in oklab, var(--t1) 9%, transparent), color-mix(in oklab, var(--t2) 7%, transparent)), var(--panel); -webkit-backdrop-filter: blur(30px) saturate(190%) !important; backdrop-filter: blur(30px) saturate(190%) !important; } .dock.up:has(.diag) { height: 508px; }
 .deck .curve { height: 78px; } .deck .flow { min-height: 136px; } .deck p { margin: 0; } .deck dl, .deck dd { margin: 0; } .deck .facts dt, .deck .facts i, .deck .now i, .deck th { color: light-dark(#44444c, #c9c9d2); } .deck table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; } .deck th { font-weight: 450; font-size: 12px; text-align: left; padding: 3px 0; } .deck td { padding: 4px 0; } .deck :is(td, th):nth-child(n+3) { text-align: right; } .deck .btn.small { width: auto; height: auto; border-radius: 99px; padding: 5px 12px; background: light-dark(rgba(255,255,255,.75), rgba(255,255,255,.14)); display: block; }
@@ -78,3 +78,9 @@ body:has(.k-split) #view-models { overflow: hidden; }
   #models.k-split { grid-template-columns: 238px minmax(0, 1fr); gap: 12px; } .li .caps { display: none; } .li .st { font-size: 0; gap: 0; } .pane { padding: 20px 18px 110px; } .pane header h3 { font-size: 20px; } .pane .btn { white-space: nowrap; } .vers2 button { grid-template-columns: 1fr auto auto; } .vers2 .bul { display: none; }
 }
 .min em { font-style: normal; }
+
+/* The card hands over to the bar: it sinks back as it leaves, and the bar unrolls from the ring. */
+@supports (animation-timeline: view()) { @media (prefers-reduced-motion: no-preference) {
+  html:not(.still) .hero { animation: sink linear both; animation-timeline: view(); animation-range: exit 25% exit 100%; }
+  @keyframes sink { to { opacity: 0; transform: scale(.93) translateY(24px); } }
+} }

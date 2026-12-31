@@ -90,14 +90,14 @@
         const old = [...document.querySelectorAll(".amb")]; $(".backdrop").append(amb);
         if (window.LMMotion) LMMotion.swap(amb, old); else old.forEach((o) => o.remove());
       }
-      if (!m || CARD?.hides?.()) { if (!dock.classList.contains("hidden") && !dock.leaving) { dock.leaving = true; window.LMMotion ? LMMotion.leave(dock, () => { dock.leaving = false; dock.classList.add("hidden"); }) : dock.classList.add("hidden"); } dock.model = null; return; }
+      if (!m || CARD?.hides?.()) { if (!dock.classList.contains("hidden") && !dock.leaving) { dock.leaving = true; window.LMMotion ? LMMotion[document.documentElement.dataset.card === "desk" ? "roll" : "leave"](dock, () => { if (!dock.leaving) return; dock.leaving = false; dock.classList.add("hidden"); }) : dock.classList.add("hidden"); } dock.model = null; return; }
       const i = m.instance, was = dock.model;
       if (was !== m.id) {
         dock.model = m.id; if (CARD) dock.style.setProperty("--h", CARD.hue(m));
         dock.innerHTML = `<div class="pic">${CARD ? CARD.pic(m) : art(m)}</div><div class="who"><b>${esc(m.display_name)}</b><span></span></div>
           <div class="num"><b data-tps="${esc(m.id)}"></b><br>tok/s</div><i class="sep"></i>${act(m, "monitor", m.id, "", icon("pulse"), "监控")}${act(m, "open", m.id, "", icon("tune"), "调参")}${act(m, "unload", m.id, "", icon("eject"), "卸载")}`;
-        const wasHidden = dock.classList.contains("hidden"); dock.classList.remove("hidden");
-        if (wasHidden) window.LMMotion?.appear(dock);
+        const wasHidden = dock.classList.contains("hidden") || !!dock.leaving; if (dock.leaving) { dock.leaving = false; dock.getAnimations().forEach((x) => x.cancel()); } dock.classList.remove("hidden");
+        if (wasHidden) { CARD?.after?.(); window.LMMotion?.[document.documentElement.dataset.card === "desk" ? "unroll" : "appear"](dock); }
       }
       $(".who span", dock).innerHTML = `${dot(i)}${mood(i)}，${CARD ? CARD.note(m) : `内存 ${gb(i.est_memory_bytes)}`}`;
       $(".num", dock).classList.toggle("none", !i.last_gen_tps);

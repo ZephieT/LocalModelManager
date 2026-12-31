@@ -7,6 +7,7 @@ window.modelBoards = ({ icon, act, dot, PLAY }, { hue, num, kind, can, runnable,
   const KIND = document.documentElement.dataset.card;
   if (!["desk", "split", "player"].includes(KIND)) return null;
   const box = $("#models"), ui = { open: null, sort: "name", sel: null, cmp: new Set(), comparing: false, deck: false };
+  const BAR = KIND === "desk" || KIND === "player"; // the glass bar opens into the live panel
   const again = () => renderModels();
   const k = (n) => Math.round(n / 1024) + "k", up = (m) => m.instance && m.instance.state !== "failed";
   const when = (m) => m.last == null ? "" : m.last === 0 ? "今天" : m.last === 1 ? "昨天" : `${m.last} 天前`;
@@ -124,7 +125,7 @@ window.modelBoards = ({ icon, act, dot, PLAY }, { hue, num, kind, can, runnable,
       ${few ? "" : table(list, `全部 ${list.length} 个`)}`;
   }
   let away = false, eye = null;
-  function watch() { eye?.disconnect(); const h = $(".hero", box); if (!h) { away = true; return; } eye = new IntersectionObserver(([e]) => { const a = !e.isIntersecting; if (a !== away) { away = a; again(); } }, { root: $("#view-models"), rootMargin: "-70px 0px 0px" }); eye.observe(h); }
+  function watch() { eye?.disconnect(); const h = $(".hero", box); if (!h) { away = true; return; } eye = new IntersectionObserver(([e]) => { const a = !e.isIntersecting; if (a !== away) { away = a; if (!a && ui.deck) deck(false); again(); } }, { root: $("#view-models"), rootMargin: "-70px 0px 0px" }); eye.observe(h); }
 
   // ---- split
   function side(m) {
@@ -163,7 +164,7 @@ window.modelBoards = ({ icon, act, dot, PLAY }, { hue, num, kind, can, runnable,
 
   // ---- player: the bar opens into a panel of the same glass
   function deck(open) {
-    const dock = $(".dock"); if (!dock || KIND !== "player") return;
+    const dock = $(".dock"); if (!dock || !BAR) return;
     ui.deck = open; dock.classList.toggle("up", open); dock.style.backdropFilter = "";
     $(".chev", dock)?.setAttribute("aria-expanded", open); fillDeck();
     setTimeout(() => window.refractAgain?.(), 560);
@@ -188,10 +189,11 @@ window.modelBoards = ({ icon, act, dot, PLAY }, { hue, num, kind, can, runnable,
     }
     if (a("[data-sort]")) { ui.sort = a("[data-sort]").dataset.sort; return again(); }
     if (a("[data-pick]")) { const id = a("[data-pick]").dataset.pick; if (ui.comparing) ui.cmp.has(id) ? ui.cmp.delete(id) : ui.cmp.size < 4 && ui.cmp.add(id); else ui.sel = id; return again(); }
-    if (KIND === "player" && (a(".dock .chev") || (a(".dock .who, .dock .pic, .dock .num")))) return deck(!ui.deck);
+    if (BAR && (a(".dock .chev") || (a(".dock .who, .dock .pic, .dock .num")))) return deck(!ui.deck);
     if (ui.deck && !a(".dock") && !a(".drawer")) deck(false);
     const r = a("#models .it[data-id]"); if (r && !a("button:not(.n), a, .open")) { ui.open = ui.open === r.dataset.id ? null : r.dataset.id; again(); }
   });
+  addEventListener("hashchange", () => { if (ui.deck) deck(false); setTimeout(again); });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && ui.deck) deck(false);
     if (KIND === "split" && /^Arrow(Up|Down)$/.test(e.key) && e.target.closest?.(".li")) { const all = [...box.querySelectorAll(".li")], n = all[all.indexOf(e.target.closest(".li")) + (e.key === "ArrowDown" ? 1 : -1)]; if (n) { e.preventDefault(); const id = n.dataset.pick; if (!ui.comparing) { ui.sel = id; again(); } box.querySelector(`.li[data-pick="${CSS.escape(id)}"]`)?.focus(); } }
@@ -206,7 +208,8 @@ window.modelBoards = ({ icon, act, dot, PLAY }, { hue, num, kind, can, runnable,
       if (KIND === "desk" && $(".hero", box) !== watch.of) { watch.of = $(".hero", box); watch(); }
       paintAll();
     },
-    hides: () => KIND === "desk" ? !away : KIND === "split" && !ui.comparing && !!models.find((m) => m.id === ui.sel && up(m) && !m.embedding && !m.external),
-    after: () => { if (KIND !== "player") return; const dock = $(".dock"); if (!$(".chev", dock)) { $(".sep", dock).insertAdjacentHTML("beforebegin", `<div class="ctx"><b></b><br>上下文</div>`); dock.insertAdjacentHTML("beforeend", `<button class="btn chev" title="展开" aria-label="展开运行情况" aria-expanded="${ui.deck}"><svg class="ic" viewBox="0 0 24 24"><path d="M6 14.5l6-6 6 6"/></svg></button>`); } const m = models.find((x) => x.id === dock.model); $(".ctx b", dock).textContent = m.instance.state === "ready" ? Math.round(used(m) / m.ctx * 100) + "%" : "–"; fillDeck(); },
+    // The bar stands in for the big card: on this page once the card has scrolled away, and on every other page.
+    hides: () => $("#view-models").classList.contains("hidden") ? false : KIND === "desk" ? !away : KIND === "split" && !ui.comparing && !!models.find((m) => m.id === ui.sel && up(m) && !m.embedding && !m.external),
+    after: () => { if (!BAR) return; const dock = $(".dock"); if (!$(".chev", dock)) { $(".sep", dock).insertAdjacentHTML("beforebegin", `<div class="ctx"><b></b><br>上下文</div>`); dock.insertAdjacentHTML("beforeend", `<button class="btn chev" title="展开" aria-label="展开运行情况" aria-expanded="${ui.deck}"><svg class="ic" viewBox="0 0 24 24"><path d="M6 14.5l6-6 6 6"/></svg></button>`); } const m = models.find((x) => x.id === dock.model); $(".ctx b", dock).textContent = m.instance.state === "ready" ? Math.round(used(m) / m.ctx * 100) + "%" : "–"; fillDeck(); },
   };
 };

@@ -2,8 +2,8 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>模型页三种做法</title>
-<meta name="claude:search" content="Clickable comparison of three layouts for the models page of a desktop app that manages local AI models: a live card with recent models and a table, a list with a detail pane and side-by-side comparison, and a glass bar that opens into a live view. Switch layout, number of models, light and dark, less transparency and less motion. All data is made up. UI prototype, design options, app mock-up.">
+<title>工作台加玻璃条</title>
+<meta name="claude:search" content="Clickable prototype of the chosen models page for a desktop app that manages local AI models: a live card that gathers into a floating glass bar when it scrolls away, recent models, and a table. Switch number of models, light and dark, less transparency and less motion, or compare with earlier designs. All data is made up. UI prototype, app mock-up.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fff,#0f0f11);--ink:light-dark(#16161a,#f3f3f6);--soft:light-dark(#5c5c66,#a9a9b4);--fill:light-dark(#ececf1,#26262c);--on:light-dark(#16161a,#f3f3f6);--onink:light-dark(#fff,#16161a)}
@@ -23,8 +23,8 @@ iframe{border:0;transform-origin:0 0;position:absolute;left:0;top:0;background:v
 </head>
 <body>
 <header>
-  <div class="g" id="v" role="group" aria-label="做法"><button data-v="desk">工作台</button><button data-v="split">列表加详情</button><button data-v="player">运行条展开</button></div>
-  <label class="g old">对照 <select id="old"><option value="">选一个</option><option value="cells">内存格</option><option value="type">大字牌</option><option value="family">系列卡</option><option value="now">现在的样子</option></select></label>
+  <div class="g" id="v" role="group" aria-label="做法"><button data-v="desk">工作台加玻璃条</button></div>
+  <label class="g old">对照 <select id="old"><option value="">选一个</option><option value="split">列表加详情</option><option value="player">运行条展开</option><option value="cells">内存格</option><option value="type">大字牌</option><option value="family">系列卡</option><option value="now">现在的样子</option></select></label>
   <div class="g" id="s" role="group" aria-label="模型数量"><button data-s="3">3 个模型</button><button data-s="12">12 个</button><button data-s="30">30 个</button><button data-s="states">各种状态</button><button data-s="fresh">刚装好</button></div>
   <div class="g"><button id="dark" aria-pressed="false">深色</button><button id="solid" aria-pressed="false">降低透明度</button><button id="still" aria-pressed="false">减弱动效</button></div>
 </header>
@@ -32,7 +32,7 @@ iframe{border:0;transform-origin:0 0;position:absolute;left:0;top:0;background:v
 <div id="stage"><iframe id="f" title="界面原型"></iframe></div>
 <script>{
 const HINT = {
-  desk: "上面看正在跑的，中间点最近用的，下面在全部模型里比。往下滚，正在跑的会缩成底部的运行条。点一行会展开。数据都是编的。",
+  desk: "上面看正在跑的，中间点最近用的，下面在全部模型里比。往下滚，大卡会收成底部的玻璃条，点玻璃条会展开成实时面板。换到别的页面，玻璃条也在。数据都是编的。",
   split: "左边选，右边看。右边的内容跟着状态变：在跑的看速度，没跑的看放不放得下，跑不了的说原因。点「对比」可以并排比。数据都是编的。",
   player: "页面只有列表，正在跑的都在底部运行条里。点运行条，它会展开成实时面板。列名可以点来排序。数据都是编的。",
   cells: "上一轮的内存格，用来对照。数据都是编的。", type: "上一轮的大字牌，用来对照。数据都是编的。", family: "上一轮的系列卡，用来对照。数据都是编的。",

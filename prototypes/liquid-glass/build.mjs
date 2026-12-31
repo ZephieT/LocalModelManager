@@ -18,7 +18,7 @@ for (const f of ["index.html", "common.css", "b.css", "cards.css", "boards.css",
 const page = (await readFile(path.join(ui, "index.html"), "utf8")).replaceAll(/(href|src)="\/(?!\/)/g, '$1="').replace("<head>", '<head><script src="mock.js"></script>');
 for (const v of ["desk", "split", "player", "cells", "type", "family", "now"]) {
   let html = page;
-  if (v !== "now") html = html.replace("<html ", `<html data-proto="b" data-card="${v}" `).replace("style.css", "style-fixed.css").replace("</head>", `<link rel="stylesheet" href="common.css"><link rel="stylesheet" href="b.css"><link rel="stylesheet" href="cards.css"><link rel="stylesheet" href="boards.css"></head>`);
+  if (v !== "now") html = html.replace("<html ", `<html data-proto="b" data-card="${v}"${v === "desk" || v === "player" ? ' class="barred"' : ""} `).replace("style.css", "style-fixed.css").replace("</head>", `<link rel="stylesheet" href="common.css"><link rel="stylesheet" href="b.css"><link rel="stylesheet" href="cards.css"><link rel="stylesheet" href="boards.css"></head>`);
   html = html.replace("</body>", `${v === "now" ? "" : '<script src="boards.js"></script><script src="cards.js"></script>'}<script src="common.js"></script>${v === "now" ? "" : '<script src="motion.js"></script>'}</body>`);
   await writeFile(path.join(out, v + ".html"), html);
 }
