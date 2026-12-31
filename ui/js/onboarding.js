@@ -167,9 +167,9 @@ function refreshOnboarding() {
 
 function onbEngineStep() {
   return `<div data-part="engines"></div>
-    <div class="row"><button type="button" class="btn small" data-onb="add-engine">添加引擎</button>
-      <button type="button" class="btn small" data-onb="rescan">重新检测</button></div>
-    <div data-part="programs"></div>`;
+    <div data-part="programs"></div>
+    <div class="row onb-tools"><button type="button" class="btn small" data-onb="add-engine">添加引擎</button>
+      <button type="button" class="btn small" data-onb="rescan">重新检测</button></div>`;
 }
 
 function drawOnbEngines() {
@@ -327,6 +327,8 @@ async function onbTry(id) {
     <div data-try="chat" hidden><p class="small muted">${esc(ONB_PROMPT)}</p><div class="onb-answer"></div></div>`;
   const note = $("[role=status]", panel);
   const chat = $('[data-try="chat"]', panel);
+  // The answer grows below the list of models, often out of sight.
+  const show = () => panel.scrollIntoView?.({ block: "nearest" });
   const controller = new AbortController();
   const trial = (guide.trial = { id, panel, controller, running: true, loading: true, answered: false });
   onbPart("trial").replaceChildren(panel);
@@ -343,10 +345,11 @@ async function onbTry(id) {
     const efforts = (await api(`/lmm/models/${encodeURIComponent(id)}`).catch(() => null))?.efforts || [];
     const { speed } = await runTestChat(id, {
       prompt: ONB_PROMPT, effort: efforts.includes("off") ? "off" : null, signal: controller.signal, output: $(".onb-answer", panel),
-      onAnswer: () => { note.textContent = "正在回答…"; chat.hidden = false; },
+      onAnswer: () => { note.textContent = "正在回答…"; chat.hidden = false; show(); },
     });
     trial.answered = true;
     note.textContent = `${name} 可以用了。${speed}`;
+    show();
   } catch (e) {
     if (controller.signal.aborted || e.message === "已取消加载") note.textContent = "已取消。可以换一个模型再试。";
     else {
