@@ -3184,7 +3184,9 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
         .collect();
     let paged = i.monitor.paged_out();
     let spilled = i.monitor.vram_spilled();
-    let recent_records: Vec<crate::monitor::RequestRecord> = recent.iter().map(|e| e.record.clone()).collect();
+    // An earlier load may have had another context size, and its prompt cache is gone.
+    let this_load = recent.iter().filter(|e| e.record.started_ms >= i.started_at * 1000);
+    let recent_records: Vec<crate::monitor::RequestRecord> = this_load.map(|e| e.record.clone()).collect();
     let diagnostics = crate::monitor::diagnose(spilled, &live, &recent_records, context_size);
     let mut out = json!({
         "model_id": id,
@@ -4365,5 +4367,45 @@ mod tests {
         // Idle unloading goes by these, and Claude Code counts before every message.
         assert_eq!(inst.last_used.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(inst.requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_leave_out_requests_from_before_this_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let inst = crate::manager::tests::test_external_instance("stub", "llamacpp", "http://127.0.0.1:1/v1", vec!["openai".into()]);
+        let mut inst = Arc::into_inner(inst).unwrap();
+        inst.started_at = crate::manager::now();
+        let loaded = inst.started_at * 1000;
+        mgr.instances.write().await.insert("stub".into(), Arc::new(inst));
+        let used = |started_ms: u64| crate::requests::Entry {
+            id: 0,
+            kind: Default::default(),
+            run_id: None,
+            model_id: "stub".into(),
+            engine_id: "llamacpp".into(),
+            caller: Default::default(),
+            result: "done",
+            record: monitor::RequestRecord {
+                started_ms,
+                status: 200,
+                prompt_tokens: Some(40_000),
+                cached_tokens: Some(0),
+                ..Default::default()
+            },
+        };
+        let codes = || async {
+            let req =
+                axum::http::Request::get("/lmm/models/stub/monitor").header(header::HOST, "127.0.0.1:11500").body(Body::empty()).unwrap();
+            let (_, v) = body(local_call(&router(mgr.clone()), req).await).await;
+            let codes: Vec<String> = v["diagnostics"].as_array().unwrap().iter().map(|d| d["code"].as_str().unwrap().to_owned()).collect();
+            (v["recent"].as_array().unwrap().len(), codes)
+        };
+        // Loaded with 32768 tokens now. An earlier load had room for this conversation.
+        mgr.requests.add(used(loaded - 60_000));
+        assert_eq!(codes().await, (1, vec![]));
+        // The first request after a load always finds an empty cache.
+        mgr.requests.add(used(loaded + 1));
+        assert_eq!(codes().await, (2, vec!["context_near_full".to_string()]));
     }
 }
