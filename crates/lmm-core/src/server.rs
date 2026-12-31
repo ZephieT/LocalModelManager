@@ -978,7 +978,29 @@ async fn forward(
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
     };
-    forward_json(mgr, remote, headers, v, suffix, sampling).await
+    let resp = forward_json(mgr, remote, headers, v, suffix, sampling).await;
+    if suffix.starts_with("/messages") {
+        return anthropic_error(resp).await;
+    }
+    resp
+}
+
+/// Anthropic clients expect `{"type":"error","error":{…}}`, which the gateway's own refusals
+/// and OpenAI-style engines don't send.
+async fn anthropic_error(resp: Response) -> Response {
+    if resp.status().is_success() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap_or_default();
+    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+    let error = match parsed.as_ref().map(|v| &v["error"]).filter(|e| e.is_object()) {
+        Some(error) => error.clone(),
+        None => json!({"type": "api_error", "message": monitor::error_text(parsed.as_ref(), &bytes)}),
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    Response::from_parts(parts, Body::from(json!({"type": "error", "error": error}).to_string()))
 }
 
 async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Value, suffix: &'static str, sampling: bool) -> Response {
@@ -1174,11 +1196,17 @@ async fn relay_anthropic_via_openai(
     let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     tracker.set_status(status.as_u16());
     if !status.is_success() {
+        // Another manager says when to come back, for one while it updates.
+        let retry = up.headers().get(header::RETRY_AFTER).cloned();
         let bytes = tokio::time::timeout(FIRST_RESPONSE, up.bytes()).await.ok().and_then(Result::ok).unwrap_or_default();
         let parsed = serde_json::from_slice::<Value>(&bytes).ok();
         tracker.fail(monitor::error_text(parsed.as_ref(), &bytes));
         tracker.finish();
-        return if remote { remote_rejection(status, parsed.as_ref()) } else { (status, bytes).into_response() };
+        let mut resp = if remote { remote_rejection(status, parsed.as_ref()) } else { (status, bytes).into_response() };
+        if let Some(v) = retry {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
     }
     if !stream {
         let bytes = match tokio::time::timeout(FIRST_RESPONSE, up.bytes()).await {
@@ -1200,6 +1228,17 @@ async fn relay_anthropic_via_openai(
             return err(StatusCode::BAD_GATEWAY, "engine returned invalid JSON");
         };
         tracker.observe(&parsed);
+        // LM Studio reports some errors with status 200.
+        if engine_error(&parsed) {
+            let message = monitor::error_text(Some(&parsed), &bytes);
+            tracker.fail(message.clone());
+            tracker.finish();
+            return if remote {
+                err(StatusCode::SERVICE_UNAVAILABLE, "inference request failed")
+            } else {
+                err(StatusCode::BAD_GATEWAY, message)
+            };
+        }
         tracker.finish();
         let out = crate::anthropic::from_openai_json(&parsed, requested_model);
         return (StatusCode::OK, Json(out)).into_response();
@@ -4258,5 +4297,46 @@ mod tests {
         // Azure's first chunk has no choices either, but no usage: not ours to hide.
         let filters = "data: {\"choices\":[],\"prompt_filter_results\":[]}\n\n";
         assert_eq!(hide(filters, 4096), filters);
+    }
+
+    #[tokio::test]
+    async fn bridged_messages_report_engine_errors_the_anthropic_way() {
+        fn engine(v: Value) -> Response {
+            match v["messages"][0]["content"].as_str().unwrap() {
+                // LM Studio answers 200 with an error for some requests.
+                "ok" => Json(json!({"error": "Unexpected endpoint"})).into_response(),
+                "late" => event_stream(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"error\":{\"message\":\"boom\"}}\n\n".into(),
+                ),
+                "busy" => (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "7")], Json(json!({"error":{"message":"updating"}})))
+                    .into_response(),
+                _ => (StatusCode::BAD_REQUEST, "plain text").into_response(),
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let inst = stub_model(&mgr, "external:lmstudio", &["openai"], "/v1/chat/completions", engine).await;
+        let ask = |text: &str, stream: bool| json!({"model": "stub", "max_tokens": 8, "stream": stream, "messages": [{"role": "user", "content": text}]});
+        let (status, text) = local_post(&mgr, "/v1/messages", ask("ok", false)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((v["type"].as_str(), v["error"]["message"].as_str()), (Some("error"), Some("Unexpected endpoint")));
+        assert_eq!(inst.monitor.view().last.unwrap().result(), "failed");
+        let (status, text) = local_post(&mgr, "/v1/messages", ask("late", true)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("event: error") && text.contains("boom") && !text.contains("message_stop"), "{text}");
+        let (status, text) = local_post(&mgr, "/v1/messages", ask("other", true)).await;
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (status, v["type"].as_str(), v["error"]["message"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("error"), Some("plain text"))
+        );
+        let req = axum::http::Request::post("/v1/messages").body(Body::from(ask("busy", true).to_string())).unwrap();
+        let resp = local_call(&router(mgr.clone()), req).await;
+        assert_eq!((resp.status(), resp.headers()[header::RETRY_AFTER].to_str().unwrap()), (StatusCode::SERVICE_UNAVAILABLE, "7"));
+        // The gateway's own refusals have the same form.
+        let (status, text) = local_post(&mgr, "/v1/messages", json!({"model": "missing", "messages": []})).await;
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((status, v["type"].as_str()), (StatusCode::NOT_FOUND, Some("error")), "{text}");
     }
 }

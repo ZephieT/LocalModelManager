@@ -163,6 +163,8 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 | POST | `/v1/messages` | 引擎描述文件的 `api` 里有 `anthropic` 时原生转发（llama-server 和 splash 都有）；仅支持 OpenAI 的引擎（如 `mlx-lm`、KoboldCpp 或外部 Ollama / LM Studio）由网关自动桥接到 `/v1/chat/completions`（含流式 SSE、思考块、图片和工具调用）。`thinking` 和 `output_config.effort` 先换成模板参数，见下文 |
 | POST | `/v1/messages/count_tokens` | 目标模型已就绪且原生支持 Anthropic 时转发给引擎（引擎不支持该接口时自动降级为网关估算）；模型未加载或引擎无原生 Anthropic 接口时直接由网关本地估算，不会为此唤醒或切换模型 |
 
+这两个接口的错误是 Anthropic 的形式 `{"type":"error","error":{"type":"…","message":"…"}}`，`error` 里的内容和其他接口一样。桥接的流式回答中途出错或被引擎提前断开时，最后发一个 `error` 事件，不发 `message_stop`。
+
 模型对应的引擎既没有 `anthropic` 也没有 `openai` 时，接口在加载前返回 400，不会为此卸载别的模型。共享设备请求未授权的模型仍返回 404。
 
 此外，`/v1/responses`（Codex CLI、Open WebUI 等）也会按同一套 `lmm.reasoning` 规则把 `reasoning.effort` 映射成 `chat_template_kwargs` 与引擎可接受的档位，并放行 `prompt_cache_key`、`prompt_cache_retention`、`safety_identifier`、`verbosity` 和 `cache_control` 等现代客户端请求字段；对内置 `llama.cpp` / `splash` 的 OpenAI 流式聊天请求，客户端未显式指定 `stream_options` 时网关会自动补齐 `include_usage: true` 以精确统计 token 与缓存命中，引擎因此多发的用量块（`choices` 为空）只留给监控，不会发给没有要求它的客户端。
