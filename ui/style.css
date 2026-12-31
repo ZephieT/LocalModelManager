@@ -123,8 +123,8 @@ textarea.glass-input { width: 100%; resize: vertical; }
 .cards .client summary:hover, .params-summary summary:hover, .command summary:hover { color: var(--text); }
 .cards .client .switch-row { padding: 4px 0; }
 .cards .client pre { max-height: 240px; overflow: auto; }
-.client-actions:not(:empty), #db-form { margin-top: 10px; }
-#db-form input { flex: 1; }
+.client-actions:not(:empty), .db-form { margin-top: 10px; }
+.db-form input { flex: 1; }
 .db-candidate { display: block; max-width: 100%; text-align: left; margin: 6px 0; white-space: normal; overflow-wrap: anywhere; }
 .oc-models > div > span:first-child { min-width: 0; }
 .oc-models { max-height: 175px; overflow-y: auto; }
@@ -492,3 +492,64 @@ button.usage-name:hover { text-decoration: underline; }
 /* Desktop app card (system view): layout only */
 .desktop-options { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .desktop-options p { margin: 0 0 6px; }
+
+/* Accessibility: keyboard focus, system display preferences, small windows. Layout and existing variables only. */
+/* The accent alone is too faint on the colored backdrop, more so in the dark. */
+:is(a, button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])):focus-visible,
+.filebtn:focus-within { outline: 2px solid color-mix(in srgb, var(--accent) 50%, var(--text)); outline-offset: 2px; }
+/* These fill a box that cuts off what is outside. */
+#d-body:focus-visible, .logs:focus-visible, .mon-table:focus-visible, .fail-log:focus-visible, pre.code:focus-visible, #ask-text:focus-visible { outline-offset: -2px; }
+/* Room for the outline at the edges of the scrolling areas; the content stays where it was. */
+.view { margin-top: -3px; padding-top: 5px; }
+#d-body { margin-left: -5px; padding-left: 5px; padding-bottom: 5px; }
+/* Positioned, so that text for screen readers scrolls with its area instead of stretching the box around it. */
+.view, #d-body, .wz-body, .mon-table { position: relative; scroll-padding: 8px; }
+.wz-body { margin: -3px -3px 0; padding: 5px 5px 4px; }
+.skip-link { position: fixed; top: 8px; left: 8px; z-index: 60; padding: 8px 16px; border-radius: 12px; color: var(--text); background: var(--panel); border: 1px solid var(--edge); }
+.skip-link:not(:focus) { transform: translateY(-200%); }
+body.native .skip-link { top: 36px; }
+.tip { position: fixed; z-index: 70; max-width: min(360px, calc(100vw - 16px)); padding: 6px 10px; border-radius: 10px; font-size: 12px; white-space: pre-line; overflow-wrap: anywhere;
+  pointer-events: none; color: var(--text); background: var(--panel); border: 1px solid var(--edge); box-shadow: var(--shadow); }
+#title:focus, #drawer-panel:focus, #wz-now:focus, .device-dialog h3:focus { outline: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  /* Slow, but turning: it is what says that something is still going on. */
+  .spinner { animation-duration: 2s !important; animation-iteration-count: infinite !important; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  body { --glass: var(--panel); --glass-strong: color-mix(in srgb, var(--accent) 16%, var(--panel)); --blur: none; }
+  body.native { background: var(--panel); }
+  .backdrop { display: none; }
+}
+@media (prefers-contrast: more) {
+  body { --muted: var(--text); --edge: var(--text); --glass: var(--panel); --glass-strong: color-mix(in srgb, var(--accent) 24%, var(--panel)); --blur: none; }
+  body.native { background: var(--panel); }
+  .backdrop { display: none; }
+  .btn:disabled, .preset.dim { opacity: .75; }
+}
+@media (forced-colors: active) {
+  nav a.on, .tabs button.on, .seg button.on { forced-color-adjust: none; color: HighlightText; background: Highlight; }
+  .bar { border: 1px solid; }
+  .bar > div { forced-color-adjust: none; background: Highlight; }
+  .dot { border: 1px solid; }
+  .dot.ready, .day-bars i, .legend i { forced-color-adjust: none; background: CanvasText; }
+  .tag, .pill, .notice { border: 1px solid; }
+}
+
+/* A small window, or a large one at 200%: the page scrolls as a whole and the side bar moves to the top. */
+@media (max-width: 640px) {
+  body { overflow: auto; }
+  .app { height: auto; min-height: 100%; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  nav { flex-flow: row wrap; }
+  main, .view { overflow: visible; }
+  .topbar, .actions, .tabs, .wz-foot { flex-wrap: wrap; }
+  .tabs { border-radius: 20px; }
+  .mon-grid, .cards, .grid { grid-template-columns: minmax(0, 1fr); }
+  #search { min-width: 0; flex: 1 1 140px; }
+}
+@media (max-height: 620px) {
+  .sidebar { overflow-y: auto; }
+  .modal-box, .drawer-panel { overflow: auto; }
+  .modal-box .wz-body, .drawer-panel #d-body { flex: none; overflow: visible; }
+}
