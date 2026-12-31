@@ -457,7 +457,8 @@ button.usage-name:hover { text-decoration: underline; }
 .hint { cursor: help; }
 
 /* Engine update check: the result sits on its own line under the engine */
-.engine-row .engine-update { flex-basis: 100%; gap: 10px; overflow-wrap: anywhere; }
+.engine-row .engine-update { flex-basis: 100%; gap: 4px 10px; padding-left: 20px; overflow-wrap: anywhere; }
+.engine-row .engine-info { row-gap: 2px; }
 #engine-updates { margin: 12px 0; gap: 10px; }
 
 /* Model library: name and size, what it is and when it was used, fit and actions. Layout only. */
