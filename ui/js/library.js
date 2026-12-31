@@ -26,7 +26,7 @@ function renderLibrary() {
       </div>
       <div class="glass card hidden" id="library-list" role="list"></div>
       <div class="hidden" id="library-empty"></div>
-      <p class="small muted hidden" id="library-note">是否装得下，按你保存的参数和只运行这一个模型来估算，数字偏保守。标着「不确定」的模型也有可能正常运行。</p>`;
+      <p class="small hidden" id="library-note">是否装得下，按你保存的参数和只运行这一个模型来估算，数字偏保守。标着「不确定」的模型也有可能正常运行。</p>`;
     $("#library-filter").addEventListener("click", (e) => {
       const key = e.target.closest("[data-filter]")?.dataset.filter;
       if (!key) return;
