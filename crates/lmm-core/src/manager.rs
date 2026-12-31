@@ -646,7 +646,7 @@ impl Manager {
         }
         // Clients know the ids they have used, and the usage history follows a renamed file.
         published.extend(self.requests.models().await.unwrap_or_default());
-        let syncing = ["opencode-sync.json", "open-webui-sync.json"].iter().any(|f| self.config_dir.join(f).exists());
+        let syncing = crate::clients::RECORDS.iter().any(|f| self.config_dir.join(f).exists());
         let before = self.catalog.read().await.clone();
         if syncing {
             published.extend(before.iter().chain(catalog.iter()).filter(|e| !e.is_draft).map(|e| e.id.clone()));
@@ -2353,6 +2353,25 @@ pub(crate) mod tests {
         mgr.requests.add(Entry::new(Kind::Request, None, "big-renamed", "llamacpp", Default::default()));
         let rows = crate::requests::recent(&mgr, "big-renamed", 10).await;
         assert_eq!(rows.iter().map(|r| r.model_id.as_str()).collect::<Vec<_>>(), ["big-renamed", "big"]);
+    }
+
+    #[tokio::test]
+    async fn every_client_sync_keeps_model_ids_stable() {
+        for record in crate::clients::RECORDS {
+            let dir = tempfile::tempdir().unwrap();
+            let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+            let gguf = Some(crate::detect::gguf::GgufInfo { name: Some("Big".into()), ..Default::default() });
+            mgr.catalog.write().await[0].gguf.clone_from(&gguf);
+            // The client has the id in its own config, though nothing was ever asked of the model.
+            std::fs::write(dir.path().join(record), r#"{"path":"/tmp/client","url":"http://127.0.0.1:11500/v1"}"#).unwrap();
+            let mut next = mgr.catalog.read().await.clone();
+            next[0].id = "big-renamed".into();
+            next[0].path = Some(dir.path().join("big-renamed.gguf"));
+            let settled = mgr.settle_ids(&mut next).await;
+            *mgr.catalog.write().await = next;
+            mgr.commit_ids(settled).await;
+            assert_eq!(mgr.resolve_id("big").await, "big-renamed", "{record}");
+        }
     }
 
     #[tokio::test]
