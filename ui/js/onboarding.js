@@ -10,7 +10,7 @@ const ONB_CLIENTS = [["open-webui", "Open WebUI"], ["opencode", "OpenCode"], ["c
 const ONB_PROMPT = "请用一句话介绍你自己。";
 const ONB_MAX_MODELS = 5;
 
-// The open guide, or null: { step, opener, seen, folders, fits, trial }.
+// The open guide, or null: { step, seen, folders, fits, trial }.
 let onb = null;
 // It opens by itself at most once per page, so "later" means later.
 let onbOffered = false;
@@ -61,38 +61,32 @@ function syncOnboarding() {
   const broken = status.config_issues?.length > 0;
   if (onb) return broken ? closeOnboarding() : refreshOnboarding();
   if (onbOffered || broken || status.ui?.onboarding !== "pending") return;
-  if (["#wizard", "#ask", "#drawer"].some((s) => !$(s).classList.contains("hidden"))) return;
+  if (dialogs.length) return;
   openOnboarding();
 }
 
 function openOnboarding() {
   if (onb || !status) return;
-  if (status.config_issues?.length) return toast("配置文件需要修复，请先处理「本机状态」里的提示。");
+  if (status.config_issues?.length) return toastError("配置文件需要修复，请先处理「本机状态」里的提示。");
   onbOffered = true;
   let step = 1;
   const reached = status.ui?.onboarding === "pending" ? Number(cachedPref(ONB_STEP_KEY)) : 0;
-  onb = { step, opener: document.activeElement, seen: "", folders: null, fits: {}, trial: null };
+  onb = { step, seen: "", folders: null, fits: {}, trial: null };
   if (reached >= 1 && reached <= ONB_STEPS.length) {
     step = reached;
     while (step < ONB_STEPS.length && onbStepDone(step)) step += 1;
   }
-  $("#onboarding").classList.remove("hidden");
-  $(".app").toggleAttribute("inert", true);
+  openDialog($("#onboarding"), { close: closeOnboarding, home: () => $("#onb-step") });
   showOnbStep(step);
 }
 
 // Only closes: a pending guide comes back with the next page.
 function closeOnboarding() {
   if (!onb) return;
-  const { opener, trial } = onb;
-  trial?.controller.abort();
+  onb.trial?.controller.abort();
   onb = null;
-  $("#onboarding").classList.add("hidden");
-  onbBox.removeAttribute("inert");
+  closeDialog($("#onboarding"));
   onbBox.innerHTML = "";
-  $(".app").removeAttribute("inert");
-  const back = opener?.isConnected && opener !== document.body ? opener : $("nav a.on");
-  back?.focus();
 }
 
 async function finishOnboarding(message) {
@@ -102,7 +96,7 @@ async function finishOnboarding(message) {
   if (status.ui?.onboarding === "done") return;
   try {
     status = await api("/lmm/settings", { method: "PUT", body: { ui: { onboarding: "done" } } });
-  } catch { toast("没能保存引导的状态，下次打开时它还会出现。请检查配置目录的写入权限。", 6000); }
+  } catch { toastError("没能保存引导的状态，下次打开时它还会出现。请检查配置目录的写入权限。", 6000); }
 }
 
 function showOnbStep(step) {
@@ -127,19 +121,11 @@ function showOnbStep(step) {
   $("#onb-step").focus();
 }
 
-// Redraws one part of a step only when it changed. A button that had the focus keeps it,
-// or hands it to the footer when it is gone.
+// Redraws one part of a step only when it changed. When the button that had the focus is gone,
+// the footer gets it.
 function onbDraw(name, html) {
   const el = onbPart(name);
-  if (!el || el.snapshot === html) return;
-  const active = document.activeElement;
-  const held = el.contains(active) ? { ...active.dataset } : null;
-  el.innerHTML = html;
-  // Kept apart from innerHTML, which the browser may write differently.
-  el.snapshot = html;
-  if (!held) return;
-  const same = [...el.querySelectorAll("button:not(:disabled)")].find((b) => b.dataset.onb === held.onb && b.dataset.id === held.id && b.dataset.engPath === held.engPath);
-  (same || $(".wz-foot .btn:last-child", onbBox)).focus();
+  if (el) setHtml(el, html, () => $(".wz-foot .btn:last-child", onbBox));
 }
 
 // Brings the open step in line with the newest status and model list. Forms are never redrawn.
@@ -185,14 +171,14 @@ function drawOnbEngines() {
     : `<p>推理引擎是真正运行模型的程序${missing.length ? `，比如 ${esc(missing.map((e) => e.name).join("、"))}` : ""}。管理器负责启动和停止它，但不自带引擎，也不会替你下载。</p>
       <p>这台电脑上还没有找到。如果已经装好，点「设置路径」指定程序的位置；刚装好的话，点「重新检测」。</p>
       ${missing.map((e) => row(e, e.manifest_source && e.manifest_source !== "builtin"
-        ? `<button type="button" class="btn small" data-eng-edit="${esc(e.id)}">修改</button>`
-        : `<button type="button" class="btn small" data-eng-path="${esc(e.id)}">设置路径</button>`)).join("")}`);
+        ? `<button type="button" class="btn small" data-eng-edit="${esc(e.id)}" aria-label="修改 ${esc(e.name)}">修改</button>`
+        : `<button type="button" class="btn small" data-eng-path="${esc(e.id)}" aria-expanded="false" aria-label="设置路径 ${esc(e.name)}">设置路径</button>`)).join("")}`);
   const programs = found.length ? [] : status.discovered || [];
   const services = programs.filter((p) => p.base_url).map((p) => p.name);
   onbDraw("programs", `${programs.map((p, i) => (p.base_url ? "" : `<div class="glass-inset engine-row onb-row">
       <div class="onb-main"><b>${esc(p.name)}</b> <span class="small muted">可以添加为引擎</span>
         <div class="small muted mono ellipsis" title="${esc(p.path)}">${esc(p.path)}</div></div>
-      <button type="button" class="btn small" data-onb="add-program" data-id="${i}">添加</button></div>`)).join("")}
+      <button type="button" class="btn small" data-onb="add-program" data-id="${i}" aria-label="添加 ${esc(p.name)}">添加</button></div>`)).join("")}
     ${services.length ? `<p class="small muted">还发现了 ${esc(services.join("、"))}。它们自己管理模型，以后可以在「推理引擎」页接入。</p>` : ""}`);
 }
 
@@ -201,11 +187,11 @@ function drawOnbEngines() {
 function onbModelStep() {
   return `<div data-part="places"><p class="muted">正在读取…</p></div>
     <form class="row onb-form">
-      <input class="glass-input" name="path" placeholder="输入完整路径，例如 ~/模型" aria-label="模型目录路径" autocomplete="off" required>
+      <input class="glass-input" name="path" placeholder="输入完整路径，例如 ~/模型" aria-label="模型目录路径" aria-describedby="onb-folder-note" autocomplete="off" required>
       ${window.__TAURI__?.core ? '<button type="button" class="btn small" data-onb="pick">选择文件夹…</button>' : ""}
       <button type="submit" class="btn small">添加并扫描</button>
       <button type="button" class="btn small" data-onb="rescan">重新检测</button></form>
-    <p class="small muted" data-part="folder-note" role="status">扫描 GGUF 文件和 MLX 模型文件夹，模型保留在原位置。</p>`;
+    <p class="small muted" data-part="folder-note" id="onb-folder-note" role="status">扫描 GGUF 文件和 MLX 模型文件夹，模型保留在原位置。</p>`;
 }
 
 function onbFolderNote(message, failed = false) {
@@ -259,6 +245,7 @@ async function onbAddFolder() {
     input.readOnly = false;
     if (!failed) input.value = "";
     onbFolderNote(message, failed);
+    input.setAttribute("aria-invalid", String(!!failed));
     if (failed) input.focus();
   }
   if (location.hash === "#folders") refreshFolders();
@@ -441,30 +428,3 @@ onbBox.addEventListener("click", (e) => {
   if (button && onb) ONB_ACTIONS[button.dataset.onb](button);
 });
 document.addEventListener("click", (e) => { if (e.target.closest("[data-onboarding-open]")) openOnboarding(); });
-
-// The add-engine wizard and the confirmations open on top of the guide. Meanwhile the guide
-// can't be reached with the keyboard, and the focus comes back to it afterwards.
-const onbLayers = [$("#wizard"), $("#ask")];
-const onbCovered = () => onbLayers.some((el) => !el.classList.contains("hidden"));
-let onbFocus = null;
-const onbLayerWatch = new MutationObserver(() => {
-  if (!onb || onbCovered() === onbBox.hasAttribute("inert")) return;
-  if (onbCovered()) {
-    onbFocus = document.activeElement;
-    onbBox.toggleAttribute("inert", true);
-    const wizard = $("#wizard-box");
-    wizard.tabIndex = -1;
-    // Cancel is the last button of a confirmation: a stray Enter changes nothing.
-    ($("#ask").classList.contains("hidden") ? wizard : $("#ask-buttons").lastElementChild)?.focus();
-  } else {
-    onbBox.removeAttribute("inert");
-    (onbBox.contains(onbFocus) && !onbFocus.disabled ? onbFocus : $("#onb-step")).focus();
-  }
-});
-onbLayers.forEach((el) => onbLayerWatch.observe(el, { attributes: true, attributeFilter: ["class"] }));
-
-// In the capture phase, so it sees whether something was open on top before that closes on the
-// same key. Escape while an input method is composing only cancels the composition.
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && onb && !onbCovered() && !e.isComposing && e.keyCode !== 229) closeOnboarding();
-}, true);

@@ -97,18 +97,18 @@ test("a fresh install walks through every step once", async () => {
       // 4: clients. Nothing is written before the confirmation.
       assert.equal(step(page), 4);
       const code = page.$('#onboarding-box [data-client="opencode"]');
-      await page.waitFor(() => code.querySelector("#oc-save"), { message: "OpenCode found" });
+      await page.waitFor(() => code.querySelector(".oc-save"), { message: "OpenCode found" });
       await page.waitFor(() => /没有检测到 Open WebUI、Cindy。/.test(part(page, "no-clients")), { message: "missing clients in one line" });
       assert.ok(!page.visible('#onboarding-box [data-client="cindy"]') && page.visible('#onboarding-box [data-client="opencode"]'));
       assert.equal(part(page, "address"), lmm.base + "/v1");
-      page.click(code.querySelector("#oc-save"));
+      page.click(code.querySelector(".oc-save"));
       await page.waitFor(() => askButton(page, "写入配置"));
       await page.waitFor(() => page.$("#onboarding-box").hasAttribute("inert"), { message: "guide waits behind the question" });
       page.key("Escape");
       assert.ok(open(page), "Escape only answered the question");
       await page.waitFor(() => !page.$("#onboarding-box").hasAttribute("inert"));
       assert.equal(await readFile(openCode, "utf8"), "{}");
-      page.click(code.querySelector("#oc-save"));
+      page.click(code.querySelector(".oc-save"));
       await page.waitFor(() => askButton(page, "写入配置"));
       page.click(askButton(page, "写入配置"));
       await page.waitFor(() => code.querySelector(".pill").textContent === "已连接", { message: "connected" });

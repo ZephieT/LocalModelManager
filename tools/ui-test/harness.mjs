@@ -200,8 +200,9 @@ export async function openPage(base, { hash = "", storage = {}, shell = null, st
       el.dispatchEvent(new window.Event("input", { bubbles: true }));
       el.dispatchEvent(new window.Event("change", { bubbles: true }));
     },
-    key(key) {
-      window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true }));
+    // `on` is the element the key goes to. Returns false when the page handled the key itself.
+    key(key, { on = window.document, ...init } = {}) {
+      return on.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }));
     },
     async go(hash) {
       window.location.hash = hash;
@@ -234,6 +235,13 @@ export async function openPage(base, { hash = "", storage = {}, shell = null, st
     },
   };
   return page;
+}
+
+// The text of an element as it is seen, without what only screen readers get.
+export function seen(el) {
+  const copy = el.cloneNode(true);
+  copy.querySelectorAll(".sr-only").forEach((extra) => extra.remove());
+  return copy.textContent.trim();
 }
 
 // Fails with the page's errors, if any.

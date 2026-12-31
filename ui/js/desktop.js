@@ -56,7 +56,7 @@ document.addEventListener("change", async (e) => {
     toast(box.checked ? "以后登录时会自动启动" : "已关闭登录时自动启动");
     box.disabled = false;
   } catch (code) {
-    toast(AUTOSTART_TEXT[code] || AUTOSTART_TEXT.failed, 6000);
+    toastError(AUTOSTART_TEXT[code] || AUTOSTART_TEXT.failed, 6000);
     await renderDesktopCard();
   }
 });
@@ -73,7 +73,7 @@ document.addEventListener("change", async (e) => {
     // and not with the first failure.
     if (on) await desktopCommand("desktop_try_notification").catch(() => {});
     toast(on ? "已开启，刚发了一条试试。没看到的话，请到系统的通知设置里允许本应用。" : "已关闭这类通知", on ? 6000 : undefined);
-  } catch (err) { toast(err.message, 6000); }
+  } catch (err) { toastError(err.message, 6000); }
   delete box.dataset.saving;
   syncDesktopCard();
 });
