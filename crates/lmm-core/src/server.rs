@@ -1206,7 +1206,7 @@ async fn relay_anthropic_via_openai(
     let model_name = requested_model.to_string();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     tokio::spawn(async move {
-        let mut bridge = crate::anthropic::StreamBridge::new(model_name);
+        let mut bridge = crate::anthropic::StreamBridge::new(model_name, remote);
         let mut bytes_stream = up.bytes_stream();
         loop {
             let part = tokio::select! {
@@ -1235,7 +1235,7 @@ async fn relay_anthropic_via_openai(
                 }
             }
         }
-        let tail = bridge.end();
+        let tail = bridge.end(&mut tracker);
         if !tail.is_empty() {
             let _ = tx.send(Ok(Bytes::from(tail))).await;
         }

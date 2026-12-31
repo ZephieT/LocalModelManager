@@ -274,6 +274,8 @@ enum BlockKind {
 pub(crate) struct StreamBridge {
     id: String,
     model: String,
+    /// A shared device: engine errors may hold paths, so it only gets fixed text.
+    remote: bool,
     started: bool,
     finished: bool,
     buf: Vec<u8>,
@@ -287,10 +289,11 @@ pub(crate) struct StreamBridge {
 }
 
 impl StreamBridge {
-    pub(crate) fn new(requested_model: String) -> Self {
+    pub(crate) fn new(requested_model: String, remote: bool) -> Self {
         Self {
             id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             model: requested_model,
+            remote,
             started: false,
             finished: false,
             buf: Vec::new(),
@@ -358,22 +361,35 @@ impl StreamBridge {
         let mut out = String::new();
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line);
-            let Some(data) = line.trim().strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                self.finish_into(&mut out);
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            tracker.observe(&v);
-            self.process_chunk(&v, &mut out);
+            self.line(&line, tracker, &mut out);
         }
         out.into_bytes()
+    }
+
+    fn line(&mut self, line: &[u8], tracker: &mut crate::monitor::Tracker, out: &mut String) {
+        let line = String::from_utf8_lossy(line);
+        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else { return };
+        if data == "[DONE]" {
+            self.finish_into(out);
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return };
+        tracker.observe(&v);
+        if self.finished {
+            return;
+        }
+        if crate::server::engine_error(&v) {
+            let message = if self.remote { "inference request failed".into() } else { crate::monitor::error_text(Some(&v), b"") };
+            self.fail_into(&message, out);
+            return;
+        }
+        self.process_chunk(&v, out);
+    }
+
+    /// Ends the answer with Anthropic's error event, so the client doesn't take what it has for a whole answer.
+    fn fail_into(&mut self, message: &str, out: &mut String) {
+        self.finished = true;
+        Self::emit(out, "error", &json!({"type": "error", "error": {"type": "api_error", "message": message}}));
     }
 
     fn process_chunk(&mut self, v: &Value, out: &mut String) {
@@ -455,11 +471,18 @@ impl StreamBridge {
         Self::emit(out, "message_stop", &json!({"type": "message_stop"}));
     }
 
-    /// Flushes closing events when the upstream stream ends without `[DONE]`.
-    pub(crate) fn end(&mut self) -> Vec<u8> {
+    /// The engine closed the connection. Some leave out `[DONE]` or the last line break,
+    /// but without a finish reason the answer was cut off.
+    pub(crate) fn end(&mut self, tracker: &mut crate::monitor::Tracker) -> Vec<u8> {
         let mut out = String::new();
-        if self.started && !self.finished {
+        let rest = std::mem::take(&mut self.buf);
+        self.line(&rest, tracker, &mut out);
+        if self.stop_reason.is_some() {
             self.finish_into(&mut out);
+        } else if !self.finished {
+            const EARLY: &str = "engine ended the answer early";
+            tracker.fail(EARLY);
+            self.fail_into(EARLY, &mut out);
         }
         out.into_bytes()
     }
@@ -536,7 +559,7 @@ mod tests {
 
         let mon = Arc::new(crate::monitor::Monitor::default());
         let mut tracker = mon.begin("anthropic", "/v1/messages", true);
-        let mut bridge = StreamBridge::new("local-m".into());
+        let mut bridge = StreamBridge::new("local-m".into(), false);
         let sse = concat!(
             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
@@ -556,5 +579,119 @@ mod tests {
         tracker.finish();
         let rec = mon.view().last.unwrap();
         assert_eq!((rec.prompt_tokens, rec.completion_tokens), (Some(50), Some(10)));
+    }
+
+    fn bridge(parts: &[&[u8]]) -> Vec<Value> {
+        let mon = Arc::new(crate::monitor::Monitor::default());
+        let mut tracker = mon.begin("anthropic", "/v1/messages", true);
+        let mut bridge = StreamBridge::new("local-m".into(), true);
+        let mut out = Vec::new();
+        for part in parts {
+            out.extend(bridge.feed(part, &mut tracker));
+        }
+        out.extend(bridge.end(&mut tracker));
+        events(&out)
+    }
+
+    /// The events, after checking what every Anthropic client relies on: one open block at
+    /// a time, indexes without gaps, `event:` and `type` agree, nothing after the end.
+    fn events(raw: &[u8]) -> Vec<Value> {
+        let text = std::str::from_utf8(raw).unwrap();
+        let mut out: Vec<Value> = Vec::new();
+        let (mut open, mut next) = (None, 0);
+        for block in text.split_terminator("\n\n") {
+            let (name, data) = block.split_once('\n').unwrap();
+            let v: Value = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(name.strip_prefix("event: "), v["type"].as_str());
+            assert!(!out.last().is_some_and(|l| matches!(l["type"].as_str(), Some("message_stop" | "error"))), "after the end: {v}");
+            match v["type"].as_str().unwrap() {
+                "message_start" => assert!(out.is_empty()),
+                "content_block_start" => {
+                    assert_eq!((open, v["index"].as_u64()), (None, Some(next)));
+                    open = Some(next);
+                    next += 1;
+                }
+                "content_block_delta" => assert_eq!(v["index"].as_u64(), open),
+                "content_block_stop" => assert_eq!(v["index"].as_u64(), open.take()),
+                "message_delta" | "message_stop" => assert_eq!(open, None),
+                "error" => {}
+                other => panic!("unexpected {other}"),
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    fn sse(chunks: &[Value]) -> Vec<u8> {
+        chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>().into_bytes()
+    }
+
+    fn tool(call: Value) -> Value {
+        json!({"choices": [{"delta": {"tool_calls": [call]}}]})
+    }
+
+    fn stop(reason: &str) -> Value {
+        json!({"choices": [{"delta": {}, "finish_reason": reason}]})
+    }
+
+    /// (id, name, arguments) of each tool_use block.
+    fn tools(events: &[Value]) -> Vec<(String, String, String)> {
+        let mut out: Vec<(String, String, String)> = Vec::new();
+        for e in events {
+            if e["content_block"]["type"] == "tool_use" {
+                let field = |k: &str| e["content_block"][k].as_str().unwrap().to_string();
+                out.push((field("id"), field("name"), String::new()));
+            }
+            if let Some(part) = e["delta"]["partial_json"].as_str() {
+                out.last_mut().unwrap().2.push_str(part);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_stream_cut_anywhere_gives_the_same_events() {
+        let whole = sse(&[
+            json!({"choices": [{"delta": {"reasoning_content": "想一想"}}]}),
+            json!({"choices": [{"delta": {"content": "你好，"}}]}),
+            json!({"choices": [{"delta": {"content": "世界🌏"}}]}),
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "读", "arguments": "{\"p\":\"文"}})),
+            tool(json!({"index": 0, "function": {"arguments": "件\"}"}})),
+            tool(json!({"index": 1, "id": "call_b", "function": {"name": "ls", "arguments": "{}"}})),
+            stop("tool_calls"),
+            json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 7}}),
+        ]);
+        let mut whole = whole;
+        whole.extend_from_slice(b"data: [DONE]\n\n");
+        let strip = |mut events: Vec<Value>| {
+            events[0]["message"]["id"] = Value::Null;
+            events
+        };
+        let want = strip(bridge(&[&whole]));
+        assert_eq!(tools(&want), [("call_a".into(), "读".into(), "{\"p\":\"文件\"}".into()), ("call_b".into(), "ls".into(), "{}".into())]);
+        let bytes: Vec<&[u8]> = whole.chunks(1).collect();
+        assert_eq!(strip(bridge(&bytes)), want);
+        // CRLF line ends, comments and event names are part of SSE too.
+        let crlf = String::from_utf8(whole.clone()).unwrap().replace('\n', "\r\n");
+        assert_eq!(strip(bridge(&[b": ping\r\n\r\nevent: x\r\n", crlf.as_bytes()])), want);
+    }
+
+    #[test]
+    fn a_failed_or_cut_off_stream_does_not_end_like_a_whole_answer() {
+        let text = json!({"choices": [{"delta": {"content": "half"}}]});
+        // The engine reports an error after it began to answer.
+        let failed = bridge(&[&sse(&[text.clone(), json!({"error": {"message": "/private/path: out of memory"}})]), b"data: [DONE]\n\n"]);
+        assert_eq!(failed.last().unwrap()["type"], "error", "{failed:?}");
+        assert!(!failed.iter().any(|e| e["type"] == "message_stop" || e.to_string().contains("/private")), "{failed:?}");
+        // The connection closes without a finish_reason or [DONE], or before anything came.
+        for cut in [bridge(&[&sse(std::slice::from_ref(&text))]), bridge(&[]), bridge(&[b"{\"detail\":\"not a stream\"}"])] {
+            assert_eq!(cut.last().map(|e| e["type"].clone()), Some(json!("error")), "{cut:?}");
+        }
+        // Some servers never send [DONE], or leave out the last line break.
+        let whole = bridge(&[&sse(&[text.clone(), stop("length")])]);
+        assert_eq!(whole[whole.len() - 2]["delta"]["stop_reason"], "max_tokens");
+        let raw = [sse(&[text]), format!("data: {}", stop("stop")).into_bytes()].concat();
+        let whole = bridge(&[&raw]);
+        assert_eq!(whole[whole.len() - 2]["delta"]["stop_reason"], "end_turn");
     }
 }
