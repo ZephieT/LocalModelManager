@@ -112,8 +112,7 @@ fn entry_file(app: &AppHandle) -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(file))
 }
 
-/// Whether the entry's text starts `program`. The text is a plist or a desktop file, which
-/// write some characters differently; such a path only means the entry is written again.
+/// Whether the entry's text starts `program`, which is written as the entry's format writes it.
 #[cfg(not(windows))]
 fn starts(entry: &str, program: &str) -> bool {
     entry.match_indices(program).any(|(at, _)| {
@@ -121,6 +120,13 @@ fn starts(entry: &str, program: &str) -> bool {
         let after = entry[at + program.len()..].chars().next();
         before.is_some_and(|c| matches!(c, '>' | '=' | '"')) && after.is_none_or(|c| matches!(c, '<' | '"') || c.is_whitespace())
     })
+}
+
+/// A path as the plist writes it. Compared unescaped, an entry for a folder like "A & B" would
+/// look wrong at every start, be written again, and macOS would tell the user each time.
+#[cfg(any(target_os = "macos", test))]
+fn in_plist(path: &str) -> String {
+    path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// Points an existing login entry at this program: the app was moved or installed elsewhere.
@@ -134,8 +140,13 @@ pub fn repair_autostart(app: &AppHandle) {
     };
     // macOS tells the user about every changed entry, so an entry that is right stays as it is.
     #[cfg(not(windows))]
-    if entry_file(app).and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|text| starts(&text, &program.to_string_lossy())) {
-        return;
+    {
+        let path = program.to_string_lossy();
+        #[cfg(target_os = "macos")]
+        let path = in_plist(&path);
+        if entry_file(app).and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|text| starts(&text, &path)) {
+            return;
+        }
     }
     match register(app) {
         Ok(()) => tracing::info!("the login entry starts {}", program.display()),
@@ -180,6 +191,8 @@ mod tests {
         assert!(starts(plist, "/Applications/X.app/Contents/MacOS/x"));
         assert!(!starts(plist, "/Users/me/Applications/X.app/Contents/MacOS/x"));
         assert!(!starts(plist, "/Applications/X.app/Contents/MacOS"));
+        let odd = "<array><string>/Users/me/甲 &amp; 乙/X.app/Contents/MacOS/x</string></array>";
+        assert!(starts(odd, &in_plist("/Users/me/甲 & 乙/X.app/Contents/MacOS/x")));
         assert!(starts("Exec=/opt/lmm --hidden\n", "/opt/lmm"));
         assert!(starts("Exec=\"/opt/my apps/lmm\" --hidden\n", "/opt/my apps/lmm"));
         assert!(!starts("Exec=/opt/lmm-old --hidden\n", "/opt/lmm"));
