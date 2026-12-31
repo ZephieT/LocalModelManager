@@ -8,6 +8,7 @@ function route() {
   const v = (location.hash || "#models").slice(1);
   const view = TITLES[v] ? v : "models";
   const moved = shownView !== null && shownView !== view;
+  if (moved) openRun(false);
   shownView = view;
   document.title = `${TITLES[view]} - 本地模型管理器`;
   document.querySelectorAll(".view").forEach((el) => el.classList.toggle("hidden", el.id !== "view-" + view));
@@ -17,7 +18,7 @@ function route() {
     else a.removeAttribute("aria-current");
   });
   $("#title").textContent = TITLES[view];
-  $("#search").classList.toggle("hidden", view !== "models" && view !== "library");
+  $("#search-box").classList.toggle("hidden", view !== "models" && view !== "library");
   $("#add-engine").classList.toggle("hidden", view !== "engines");
   if (view === "connect") renderConnect();
   else $("#sharing")?.replaceChildren();
@@ -26,6 +27,10 @@ function route() {
   if (view === "folders") refreshFolders();
   if (view === "usage") renderUsage();
   if (view === "system") renderSystem();
+  if (view === "models") syncFacts();
+  if (board.ready) drawRun();
+  if (moved) Motion.show($("#view-" + view));
+  Motion.edges();
   // The heading says where one is now, and the view's controls come right after it.
   if (moved && !dialogs.length) $("#title").focus();
 }
@@ -150,25 +155,25 @@ async function refreshModels() {
   }
 }
 
+// Draws the models page (workbench.js) and the run bar. Before the first figures are there it waits.
 function renderModels() {
+  if (!board.ready) return;
   const q = $("#search").value.trim().toLowerCase();
   const list = models
     .filter((m) => !m.is_draft)
-    .filter((m) => !q || (m.id + " " + (m.display_name || "") + " " + (m.repo || "")).toLowerCase().includes(q))
-    .sort((a, b) => (b.instance ? 1 : 0) - (a.instance ? 1 : 0) || a.id.localeCompare(b.id));
+    .filter((m) => !q || (m.id + " " + (m.display_name || "") + " " + (m.repo || "")).toLowerCase().includes(q));
   const empty = $("#models-empty");
   empty.classList.toggle("hidden", list.length > 0);
+  $("#models").classList.toggle("hidden", !list.length);
   if (!list.length) renderEmpty(empty, q);
-  // "Load" becomes "Unload" and so on: then another button of the same card gets the focus, never one that stops the model.
-  const owner = (b) => b.dataset.id || b.dataset.pin;
-  setHtml($("#models"), list.map(modelCard).join(""), (old) => [...document.querySelectorAll("#models button:not(.danger)")].find((b) => owner(b) === owner(old)));
+  drawBoard(list, q);
 }
 
 // Tells how many models a search or filter left, once the typing stops.
 function sayMatches() {
   clearTimeout(sayMatches.timer);
   sayMatches.timer = setTimeout(() => {
-    const n = [...document.querySelectorAll("#models > *, #library-list > *")].filter((el) => !el.closest(".hidden")).length;
+    const n = new Set([...document.querySelectorAll("#models .model, #library-list > *")].filter((el) => !el.closest(".hidden")).map((el) => el.dataset.model || el)).size;
     say(n ? `找到 ${n} 个模型` : "没有匹配的模型");
   }, 700);
 }
@@ -185,7 +190,7 @@ function renderEmpty(panel, query) {
   const message = drafts
     ? `已找到 ${drafts} 个草稿模型。添加同系列的主模型后，才能使用它们加速推理。`
     : "选择存放 GGUF 文件或 MLX 权重的文件夹。管理器会扫描子目录，保留文件的原始位置。";
-  const html = `<div class="glass welcome">
+  const html = `<div class="card welcome">
     <img src="/logo.png" width="64" height="64" alt="">
     <h2>${header}</h2>
     <p>${message}</p>
@@ -220,66 +225,20 @@ function loadHint(message) {
   if (match) return `参数 ${match[1] || match[2]} 的值无效，请在调参页检查。`;
 }
 
-function modelCard(m) {
-  const name = esc(m.display_name || m.id);
-  const button = (act, label, look) => `<button type="button" class="btn ${look}" data-act="${act}" data-id="${esc(m.id)}" aria-label="${label} ${name}">${label}</button>`;
-  const inst = m.instance;
-  const st = inst ? inst.state : null;
-  // A [[custom_models]] entry: show GGUF when it points at a local file, otherwise that it is user-defined.
-  const fmt = m.format === "remote" ? (m.gguf ? "GGUF" : "自定义") : (m.format || "").toUpperCase();
-  const specs = [...new Set([fmt, m.quant, m.size_bytes && gb(m.size_bytes)].filter(Boolean))];
-  const source = [m.repo || m.source, m.gguf?.size_label, ...(m.engines || [])].filter(Boolean).join("\n");
-  const stateHtml = inst
-    ? `<span class="state"><span class="dot ${esc(st)}"></span>${esc(STATE[st] || st)}${inst.managed ? "" : "（外部）"}</span>`
-    : `<span class="state"><span class="dot"></span>未加载</span>`;
-  const canRun = (m.engines || []).some(id => !status || status.engines.some(e => e.installed && e.id === id));
-  let btn = "";
-  if (inst?.managed && st !== "failed") {
-    btn = button("unload", "卸载", "danger");
-  } else if (!inst || st === "failed") {
-    btn = canRun
-      ? button("load", inst ? "重试" : "加载", "primary")
-      : '<a class="btn primary" href="#engines">设置引擎</a>';
-    if (st === "failed") btn = button("unload", "清除", "ghost") + btn;
-  }
-  const live = inst && (inst.port || inst.beside || inst.active || inst.last_gen_tps != null)
-    ? `<div class="model-activity">
-        ${inst.beside && st !== "failed" ? '<span title="需要不到 1.5 GiB 的嵌入模型单独占一个位置，内存放得下时和聊天模型一起驻留">和聊天模型同时驻留</span>' : ""}
-        ${inst.port ? `<span>端口 ${esc(inst.port)}</span>` : ""}
-        ${inst.active ? `<span>${inst.active} 个请求进行中</span>` : ""}
-        ${inst.last_gen_tps != null ? `<span>上次 ${fmtTps(inst.last_gen_tps)} tok/s</span>` : ""}
-      </div>`
-    : "";
-  const err = (st === "failed" ? failText(m.id, inst.detail) : "")
-    + (inst && st !== "failed" ? (inst.warnings || []).map((w) => `<div class="small warn-line">${esc(warnText(w))}</div>`).join("") : "");
-  return `<div class="glass model" role="listitem">
-    <h3 title="${esc(source)}">${name}</h3>
-    <div class="model-specs">
-      ${specs.map((value) => `<span>${esc(value)}</span>`).join("")}
-      ${m.draft_candidates?.length ? "<span>草稿可用</span>" : ""}
-      ${m.mmproj ? "<span>视觉</span>" : ""}
-      ${m.embedding ? '<span title="把文字转成向量，给知识库检索用，不能聊天">嵌入</span>' : ""}
-    </div>
-    ${!inst && !canRun ? `<div class="small muted">未找到兼容引擎，请先设置程序路径。</div>` : ""}
-    ${err}${live}${residencyLine(m)}
-    <div class="row model-actions">${stateHtml}<span class="spacer"></span>
-      ${inst ? button("monitor", "监控", "ghost") : ""}${m.external ? "" : button("open", "调参", "ghost")}${btn}</div>
-  </div>`;
-}
-
-$("#models").addEventListener("click", async (e) => {
-  const b = e.target.closest("button[data-act]");
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("#models button[data-act], #runbar button[data-act]");
   if (!b) return;
-  const id = b.dataset.id;
-  if (b.dataset.act === "open") return openDrawer(id, "params");
-  if (b.dataset.act === "monitor") return openDrawer(id, "monitor");
+  const { act, id } = b.dataset;
+  if (act === "open") return openDrawer(id, "params");
+  if (act === "monitor") return openDrawer(id, "monitor");
+  if (act === "rescan") return $("#rescan").click();
   b.disabled = true;
   try {
-    if (b.dataset.act === "load") await loadModel(id);
+    if (act === "load") await loadModel(id);
     else if (await unloadModel(id)) toast("已卸载");
   } catch (err) { toastError(err.message, 6000); }
   await tick();
-  // The card is only drawn anew when it changed.
+  // The button is only drawn anew when it changed.
   b.disabled = false;
 });
 

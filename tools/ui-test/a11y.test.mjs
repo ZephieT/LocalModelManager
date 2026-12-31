@@ -18,7 +18,7 @@ after(() => lmm?.cleanup());
 
 const post = (path, body = {}, method = "POST") =>
   fetch(lmm.base + path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-const state = (page, id) => page.card(id)?.querySelector(".state")?.textContent.trim();
+const state = (page, id) => page.state(id);
 const active = (page) => page.document.activeElement;
 const act = (page, id, name) => page.card(id)?.querySelector(`[data-act="${name}"]`);
 const said = (page) => page.$$("#said p, #said-now p").map((p) => p.textContent);
@@ -277,7 +277,7 @@ test("Escape closes one layer at a time: question, drawer", async () => {
     assert.ok(!panel.hasAttribute("inert"));
     assert.equal(active(page).id, "save");
     // The list behind was drawn anew meanwhile: the same button of the same model gets the focus.
-    page.$("#models").lastHtml = "";
+    page.$("#models").innerHTML = page.$("#models").lastHtml = "";
     page.window.renderModels();
     assert.ok(!opener.isConnected);
     page.key("Escape");
@@ -426,14 +426,14 @@ test("a load is spoken once and the focus stays on the model's card", async () =
     assert.equal(said(page).filter((t) => t === `${name} 加载完成`).length, 1);
     assert.equal(page.$("#toast").getAttribute("aria-hidden"), "true", "the toast isn't read a second time");
 
-    // A refresh that changes nothing leaves the cards alone; one that does keeps the focus.
+    // A refresh changes what is different and leaves the rest alone, the focus too.
     const card = page.card(A);
     await page.window.tick();
     assert.equal(page.card(A), card);
     act(page, A, "monitor").focus();
     await (await post("/v1/chat/completions", { model: A, stream: true, messages: [{ role: "user", content: "hi" }], max_tokens: 4 })).text();
     await page.window.tick();
-    assert.notEqual(page.card(A), card);
+    assert.equal(page.card(A), card);
     assert.equal(active(page), act(page, A, "monitor"));
   });
   await unloadAll();

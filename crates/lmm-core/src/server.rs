@@ -198,9 +198,12 @@ pub fn router(mgr: Shared) -> Router {
 /// The page's scripts, in the order `ui/index.html` loads them.
 const UI_SCRIPTS: &[(&str, &str)] = &[
     ("core.js", include_str!("../../../ui/js/core.js")),
+    ("motion.js", include_str!("../../../ui/js/motion.js")),
     ("events.js", include_str!("../../../ui/js/events.js")),
     ("models.js", include_str!("../../../ui/js/models.js")),
     ("residency.js", include_str!("../../../ui/js/residency.js")),
+    ("workbench.js", include_str!("../../../ui/js/workbench.js")),
+    ("runbar.js", include_str!("../../../ui/js/runbar.js")),
     ("folders.js", include_str!("../../../ui/js/folders.js")),
     ("library.js", include_str!("../../../ui/js/library.js")),
     ("drawer.js", include_str!("../../../ui/js/drawer.js")),

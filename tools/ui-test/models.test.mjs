@@ -13,7 +13,7 @@ before(async () => {
 });
 after(() => lmm?.cleanup());
 
-const state = (page, id) => page.card(id)?.querySelector(".state")?.textContent.trim();
+const state = (page, id) => page.state(id);
 
 async function unloadAll() {
   const { models } = await (await fetch(lmm.base + "/lmm/models")).json();
@@ -32,7 +32,7 @@ test("load from the card, then unload", async () => {
     const card = page.card(A);
     assert.ok(card.querySelector('[data-act="unload"]'), "unload button");
     assert.ok(card.querySelector('[data-act="monitor"]'), "monitor button");
-    assert.match(card.querySelector(".model-activity").textContent, /端口 \d+/);
+    assert.match(card.querySelector(".what").textContent, /端口 \d+/);
     // Loaded models sort first.
     assert.equal(page.$$("#models .model")[0], card);
 

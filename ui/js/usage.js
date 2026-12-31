@@ -35,25 +35,25 @@ function renderUsage() {
   const box = $("#usage");
   if (!$("#usage-stats")) {
     box.innerHTML = `
-      <div class="row"><div class="seg glass-inset" id="usage-range" role="radiogroup" aria-label="时间范围">
+      <div class="row"><div class="seg inset" id="usage-range" role="radiogroup" aria-label="时间范围">
         ${USAGE_RANGES.map(([key, label]) => `<button type="button" role="radio" data-range="${key}">${label}</button>`).join("")}</div></div>
       <div class="mon-grid" id="usage-stats"></div>
-      <div class="glass card hidden" id="usage-empty"></div>
-      <div class="glass card hidden" id="usage-days"><h3>每天的 token</h3><div id="usage-chart"></div></div>
+      <div class="card hidden" id="usage-empty"></div>
+      <div class="card hidden" id="usage-days"><h3>每天的 token</h3><div id="usage-chart"></div></div>
       <div class="usage-tables hidden" id="usage-tables">
-        <div class="glass card"><h3>按模型</h3><div class="mon-table" id="usage-models" role="region" aria-label="按模型统计" tabindex="0"></div></div>
-        <div class="glass card"><h3>按设备</h3><div class="mon-table" id="usage-devices" role="region" aria-label="按设备统计" tabindex="0"></div></div>
+        <div class="card"><h3>按模型</h3><div class="mon-table" id="usage-models" role="region" aria-label="按模型统计" tabindex="0"></div></div>
+        <div class="card"><h3>按设备</h3><div class="mon-table" id="usage-devices" role="region" aria-label="按设备统计" tabindex="0"></div></div>
       </div>
-      <div class="glass card hidden" id="usage-list">
+      <div class="card hidden" id="usage-list">
         <div class="row"><h3>请求明细</h3><span class="spacer"></span>
-          <select class="glass-input" id="usage-result" aria-label="按结果筛选">
+          <select class="field" id="usage-result" aria-label="按结果筛选">
             <option value="">全部结果</option><option value="done">完成</option><option value="failed">出错</option><option value="stopped">已停止</option></select></div>
         <div class="mon-table" id="usage-rows" role="region" aria-label="请求明细" tabindex="0"></div>
         <button type="button" class="btn small hidden" id="usage-more">更多</button>
       </div>
-      <div class="glass card" id="usage-settings">
+      <div class="card" id="usage-settings">
         <div class="row"><h3>请求记录</h3><span class="spacer"></span>
-          <label class="row">记录保留 <select class="glass-input" id="usage-keep"></select></label>
+          <label class="row">记录保留 <select class="field" id="usage-keep"></select></label>
           <button type="button" class="btn small danger" id="usage-clear">清空记录</button></div>
         <p class="small muted">只记录设备、模型、token 数、速度和状态码，不保存对话内容，记录只存在这台电脑上。<span id="usage-kept"></span></p>
         <p class="small warn-line hidden" id="usage-unsaved">记录文件打不开，这次的记录只保留到退出。</p>

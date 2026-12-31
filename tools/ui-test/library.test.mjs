@@ -127,6 +127,8 @@ test("off screen the library isn't read", async () => {
   const page = await openPage(lmm.base, { hash: "#models" });
   try {
     await page.waitFor(() => page.card(A), { message: "models page" });
+    // The models page reads it too, for what fits.
+    await page.go("#usage");
     const fetched = [];
     const plain = page.window.fetch;
     page.window.fetch = (input, init) => { fetched.push(String(input)); return plain(input, init); };

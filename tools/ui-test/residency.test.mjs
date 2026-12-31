@@ -18,7 +18,7 @@ const send = async (path, body, method = "POST") => {
   return r.json();
 };
 const models = async () => (await (await fetch(lmm.base + "/lmm/models")).json()).models;
-const state = (page, id) => page.card(id)?.querySelector(".state")?.textContent.trim();
+const state = (page, id) => page.state(id);
 const line = (page, id) => page.card(id)?.querySelector(".model-residency > span")?.textContent.trim() ?? null;
 const pin = (page, id) => page.card(id).querySelector("[data-pin]");
 

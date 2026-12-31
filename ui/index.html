@@ -11,7 +11,7 @@
 </script>
 </head>
 <body>
-<div class="backdrop" aria-hidden="true"><i></i><i></i><i></i></div>
+<div class="backdrop" aria-hidden="true"><div class="wash hued"></div></div>
 <div class="dragstrip" data-tauri-drag-region></div>
 <div class="app">
   <a class="skip-link" id="skip" href="#title">跳到主要内容</a>
@@ -26,13 +26,13 @@
       <a href="#usage" data-view="usage">用量</a>
       <a href="#system" data-view="system">本机状态</a>
     </nav>
-    <div class="mem glass-inset" role="group" aria-label="系统内存" tabindex="0">
+    <div class="mem inset" role="group" aria-label="系统内存" tabindex="0">
       <div class="mem-label"><span>系统内存</span><span id="mem-percent"></span></div>
       <div class="bar" id="mem-meter" role="meter" aria-label="已用内存" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="mem-bar"></div></div>
       <div id="mem-text">正在读取…</div>
     </div>
     <div class="theme-row">
-      <div class="seg glass-inset" id="theme" role="radiogroup" aria-label="外观">
+      <div class="seg inset" id="theme" role="radiogroup" aria-label="外观">
         <button type="button" role="radio" data-theme="light">明</button>
         <button type="button" role="radio" data-theme="dark">暗</button>
         <button type="button" role="radio" data-theme="system">跟随系统</button>
@@ -44,16 +44,16 @@
     <header class="topbar" data-tauri-drag-region>
       <h1 id="title" tabindex="-1" data-tauri-drag-region>模型</h1>
       <div class="actions">
-        <input id="search" class="glass-input" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off">
-        <button id="add-engine" class="btn primary hidden">添加引擎</button>
-        <button id="rescan" class="btn">重新检测</button>
+        <div class="search glass" id="search-box"><input id="search" class="field" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off"></div>
+        <button id="add-engine" class="btn primary glass hidden">添加引擎</button>
+        <button id="rescan" class="btn icon glass" title="重新检测" aria-label="重新检测"></button>
       </div>
     </header>
 
     <section id="view-models" class="view">
       <h2 class="sr-only">模型列表</h2>
-      <div id="sys-warn" class="glass card warnbox hidden"></div>
-      <div id="models" class="grid" role="list"></div>
+      <div id="sys-warn" class="card warnbox hidden"></div>
+      <div id="models"></div>
       <div id="models-empty" class="hidden"></div>
     </section>
 
@@ -64,17 +64,17 @@
 
     <section id="view-folders" class="view hidden">
       <h2 class="sr-only">管理目录</h2>
-      <div class="glass card folder-card">
+      <div class="card folder-card">
         <h3>添加模型目录</h3>
         <form id="folder-form">
-          <input class="glass-input" id="folder-path" placeholder="输入完整路径，例如 ~/模型" aria-label="模型目录路径" aria-describedby="folder-feedback" autocomplete="off" required>
+          <input class="field" id="folder-path" placeholder="输入完整路径，例如 ~/模型" aria-label="模型目录路径" aria-describedby="folder-feedback" autocomplete="off" required>
           <button class="btn hidden" type="button" id="folder-pick">选择文件夹…</button>
           <button class="btn primary" type="submit">添加并扫描</button>
         </form>
         <p id="folder-feedback" role="status">扫描 GGUF 文件和 MLX 模型文件夹，模型保留在原位置。</p>
       </div>
       <div id="folder-list"></div>
-      <details class="glass card folder-card" id="auto-folders">
+      <details class="card folder-card" id="auto-folders">
         <summary>自动检测的位置</summary>
         <div id="folder-defaults"></div>
       </details>
@@ -104,7 +104,7 @@
 
     <section id="view-system" class="view hidden">
       <h2 class="sr-only">版本和设置</h2>
-      <div class="glass card row">
+      <div class="card row">
         <b>管理器版本</b><span id="app-version">正在读取…</span>
         <button type="button" class="btn small" id="check-update">检查更新</button>
         <span class="small muted" id="update-result" role="status"></span>
@@ -115,29 +115,34 @@
       </div>
       <div class="cards" id="system"></div>
     </section>
+
+    <section id="runbar" class="runbar glass hued hidden" aria-label="正在运行的模型"></section>
   </main>
 </div>
 
 <div id="drawer" class="drawer hidden">
-  <div class="drawer-panel glass" id="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="d-title" tabindex="-1">
+  <div class="drawer-panel glass sheet" id="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="d-title" tabindex="-1">
     <header><h2 id="d-title"></h2><button type="button" class="btn ghost" id="d-close">关闭</button></header>
     <div class="tabs" role="tablist" aria-label="模型详情"><button type="button" role="tab" id="tab-monitor" aria-controls="d-body" data-tab="monitor">监控</button><button type="button" role="tab" id="tab-test" aria-controls="d-body" data-tab="test">测试对话</button><button type="button" role="tab" id="tab-params" aria-controls="d-body" data-tab="params">调参</button><button type="button" role="tab" id="tab-tune" aria-controls="d-body" data-tab="tune">自动调参</button><button type="button" role="tab" id="tab-logs" aria-controls="d-body" data-tab="logs">日志</button></div>
     <div id="d-body" role="tabpanel" tabindex="0"></div>
   </div>
 </div>
-<div id="onboarding" class="modal hidden"><div class="glass modal-box" id="onboarding-box" role="dialog" aria-modal="true" aria-labelledby="onb-title onb-step" tabindex="-1"></div></div>
-<div id="wizard" class="modal hidden"><div class="glass modal-box" id="wizard-box" role="dialog" aria-modal="true" aria-labelledby="wz-title" tabindex="-1"></div></div>
-<div id="toast" class="toast hidden" aria-hidden="true"></div>
+<div id="onboarding" class="modal hidden"><div class="glass sheet modal-box" id="onboarding-box" role="dialog" aria-modal="true" aria-labelledby="onb-title onb-step" tabindex="-1"></div></div>
+<div id="wizard" class="modal hidden"><div class="glass sheet modal-box" id="wizard-box" role="dialog" aria-modal="true" aria-labelledby="wz-title" tabindex="-1"></div></div>
+<div id="toast" class="toast glass hidden" aria-hidden="true"></div>
 <div id="tip" class="tip hidden" aria-hidden="true"></div>
 <!-- What screen readers are told (say() in core.js). On the page from the start, or the first message is lost. -->
 <div id="said" class="sr-only" role="status" aria-atomic="false"></div>
 <div id="said-now" class="sr-only" role="alert" aria-atomic="false"></div>
-<div id="ask" class="ask hidden"><div class="glass card ask-box" role="alertdialog" aria-modal="true" aria-labelledby="ask-text"><p id="ask-text"></p><div id="ask-buttons" class="row"></div></div></div>
+<div id="ask" class="ask hidden"><div class="glass sheet ask-box" role="alertdialog" aria-modal="true" aria-labelledby="ask-text"><p id="ask-text"></p><div id="ask-buttons" class="row"></div></div></div>
 <!-- Classic scripts in this order; they share one global scope. The daemon serves the same list (server.rs UI_SCRIPTS). -->
 <script src="/js/core.js"></script>
+<script src="/js/motion.js"></script>
 <script src="/js/events.js"></script>
 <script src="/js/models.js"></script>
 <script src="/js/residency.js"></script>
+<script src="/js/workbench.js"></script>
+<script src="/js/runbar.js"></script>
 <script src="/js/folders.js"></script>
 <script src="/js/library.js"></script>
 <script src="/js/drawer.js"></script>

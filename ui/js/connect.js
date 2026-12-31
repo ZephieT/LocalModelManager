@@ -10,11 +10,11 @@ function renderConnect() {
       <input type="checkbox" id="autoload" title="关闭后仅列出已加载的模型" ${status.auto_load ? "checked" : ""}>
       列出所有模型，首次请求时自动加载
     </label>
-    <div class="glass card" id="sharing"></div>
-    <div class="glass card client" id="open-webui"><h3>Open WebUI</h3><p class="muted">正在检查配置…</p></div>
-    <div class="glass card client" id="opencode"><h3>OpenCode</h3><p class="muted">正在检查配置…</p></div>
-    <div class="glass card client" id="cindy"><h3>Cindy</h3><p class="muted">正在检查配置…</p></div>
-    <div class="glass card endpoints"><h3>本机接口地址</h3>
+    <div class="card" id="sharing"></div>
+    <div class="card client" id="open-webui"><h3>Open WebUI</h3><p class="muted">正在检查配置…</p></div>
+    <div class="card client" id="opencode"><h3>OpenCode</h3><p class="muted">正在检查配置…</p></div>
+    <div class="card client" id="cindy"><h3>Cindy</h3><p class="muted">正在检查配置…</p></div>
+    <div class="card endpoints"><h3>本机接口地址</h3>
       <dl class="kv">
         <dt>OpenAI</dt><dd><code>${esc(g.openai_base_url)}</code></dd>
         <dt title="需引擎支持 /v1/messages">Anthropic<span class="sr-only">（需引擎支持 /v1/messages）</span></dt><dd><code>${esc(g.openai_base_url.replace(/\/v1$/, ""))}</code></dd>
@@ -170,7 +170,7 @@ function editDevice(models, device) {
   dialog.className = "device-dialog";
   drawDialog(dialog, `<form>
     <h3>${device ? "管理设备" : "添加设备"}</h3>
-    <label>设备名称 <input class="glass-input" name="label" maxlength="48" required autofocus value="${esc(device?.name || "")}"></label>
+    <label>设备名称 <input class="field" name="label" maxlength="48" required autofocus value="${esc(device?.name || "")}"></label>
     <h4 id="device-models">允许使用的模型</h4>
     <div role="group" aria-labelledby="device-models">${models.map(id => `<label class="switch-row"><input type="checkbox" name="model" value="${esc(id)}" ${device?.models.includes(id) ? "checked" : ""}>${esc(id)}</label>`).join("")}</div>
     ${device ? "" : '<p class="small muted">对方也运行 Local Model Manager 时用配对码，不用复制长密钥。其他客户端请用设备密钥。</p>'}
@@ -313,7 +313,7 @@ function renderSharing(panel, state, choosing = false) {
       ${enabled ? networkSwitch("tailscale", "允许通过 Tailscale 访问",
         "出门在外也能用。只有能在 Tailscale 里连到这台电脑的设备可以用，仍然需要密钥，传输由 Tailscale 加密。请不要用 <code>tailscale serve</code> 或 Funnel 转发本机端口，那样会把管理页面也暴露出去。")
         + networkSwitch("ipv6", "允许通过 IPv6 局域网访问", "只接受同一网段的设备，只开放 fd 开头的私有 IPv6 地址，公网 IPv6 地址不会开放。这类地址可能会变，能用局域网或 Tailscale 地址时优先用它们。") : ""}
-      ${addresses.length > 1 ? `<label>查看地址 <select id="lan-address" class="glass-input">${sharedAddresses(state).map(a =>
+      ${addresses.length > 1 ? `<label>查看地址 <select id="lan-address" class="field">${sharedAddresses(state).map(a =>
         `<option value="${esc(a.url)}" ${a.url === address ? "selected" : ""}>${a.network ? a.network + " · " : ""}${esc(a.url)}</option>`).join("")}</select></label>` : ""}
       ${enabled ? `<dl class="kv">
         ${active ? rows.map(([name, suffix]) => `<dt>${name}</dt><dd class="row">
@@ -507,7 +507,7 @@ function databaseControls(data, isCindy = false) {
     </div>
     ${native ? "" : `<details><summary>${label}</summary>
       <form class="row db-form">
-        <input class="glass-input" required aria-label="数据库绝对路径" placeholder="${placeholder}">
+        <input class="field" required aria-label="数据库绝对路径" placeholder="${placeholder}">
         <button class="btn small">使用此路径</button>
       </form></details>`}`;
 }

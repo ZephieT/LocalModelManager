@@ -14,7 +14,7 @@ test("the model list, memory bar and version load without errors", async () => {
   try {
     assert.equal(page.text("#title"), "模型");
     const card = await page.waitFor(() => page.card("tiny-test-q4_k_m"));
-    assert.match(card.textContent, /未加载/);
+    assert.equal(page.state("tiny-test-q4_k_m"), "未加载");
     assert.ok(card.querySelector('[data-act="load"]'), "load button");
     assert.ok(card.querySelector('[data-act="open"]'), "tune button");
     await page.waitFor(() => /^已用 [\d.]+ \/ [\d.]+ GiB$/.test(page.text("#mem-text")), { message: "memory reading" });
@@ -34,7 +34,7 @@ test("each view opens with its title and controls", async () => {
 
     await page.go("#folders");
     assert.equal(page.text("#title"), "模型目录");
-    assert.ok(page.$("#search").classList.contains("hidden"), "search only on the models view");
+    assert.ok(page.$("#search-box").classList.contains("hidden"), "search only on the models view");
     await page.waitFor(() => page.text("#folder-list").includes(lmm.modelDir), { message: "configured folder" });
     assert.match(page.text("#folder-list"), /1 个模型/);
 
@@ -58,7 +58,7 @@ test("each view opens with its title and controls", async () => {
 
     await page.go("#models");
     assert.equal(page.text("#title"), "模型");
-    assert.ok(!page.$("#search").classList.contains("hidden"));
+    assert.ok(!page.$("#search-box").classList.contains("hidden"));
     assert.ok(page.$('nav a[data-view="models"]').classList.contains("on"));
     assertNoErrors(assert, page);
   } finally {

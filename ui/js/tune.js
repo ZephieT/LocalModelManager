@@ -23,11 +23,11 @@ function renderTune() {
     </div>
     <h4 aria-level="3">调参目标</h4>
     <div class="row">
-      <select class="glass-input" id="goal" aria-label="调参目标">${Object.entries(GOALS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+      <select class="field" id="goal" aria-label="调参目标">${Object.entries(GOALS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
       <span class="tune-count"><label for="trials">最多尝试</label>
-        <input class="glass-input" type="number" id="trials" value="10" min="2" max="40" style="width:80px"><span>组</span></span>
+        <input class="field" type="number" id="trials" value="10" min="2" max="40" style="width:80px"><span>组</span></span>
       <span class="tune-count"><label for="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。">每组最多测</label>
-      <input class="glass-input" type="number" id="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。" value="3" min="1" max="5" style="width:70px"><span>次</span></span>
+      <input class="field" type="number" id="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。" value="3" min="1" max="5" style="width:70px"><span>次</span></span>
       <button class="btn primary" id="tune" title="反复加载模型并测速，手动采用结果">开始调参</button>
     </div>
     <p class="muted" id="tune-hint">调参前请卸载模型</p>
@@ -121,7 +121,7 @@ async function followJob(id, model, run) {
   tuneButtons();
   const mine = model === current;
   if (mine) {
-    $("#job").innerHTML = `<div class="glass-inset panel" id="tune-progress">
+    $("#job").innerHTML = `<div class="inset panel" id="tune-progress">
         <div class="row between tune-now"><span id="tune-step">开始…</span><button class="btn small" id="tune-cancel">取消</button></div>
         <div class="bar" id="tune-meter" role="progressbar" aria-label="调参进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="margin-top:10px"><div id="tune-bar"></div></div>
       </div><div id="tune-trials"></div>`;

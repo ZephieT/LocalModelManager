@@ -235,7 +235,7 @@ function memNote(proc, d) {
 }
 
 function statTile(label, value, unit, sub, spark = "") {
-  return `<div class="stat glass-inset"><div class="stat-label">${label}</div>
+  return `<div class="stat inset"><div class="stat-label">${label}</div>
     <div class="stat-value">${value}<small>${unit}</small></div><div class="stat-sub">${sub}</div>${spark}</div>`;
 }
 
@@ -275,7 +275,7 @@ function monitorEmpty(e) {
   const notLoaded = /not loaded/.test(e.message);
   // Called every 2 seconds: the button and the table keep their elements while nothing changes.
   if (!$("#mon-idle", box)) {
-    box.innerHTML = `<div id="mon-idle"></div><div class="glass-inset panel hidden" id="mon-past"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>`;
+    box.innerHTML = `<div id="mon-idle"></div><div class="inset panel hidden" id="mon-past"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>`;
     $("#mon-idle").addEventListener("click", async (ev) => {
       if (ev.target.id !== "mon-load") return;
       ev.target.disabled = true;
@@ -284,7 +284,7 @@ function monitorEmpty(e) {
     });
     mon.pastAt = 0;
   }
-  setHtml($("#mon-idle"), `<div class="mon-empty glass-inset">
+  setHtml($("#mon-idle"), `<div class="mon-empty inset">
     <b>${notLoaded ? "模型未加载" : "无法读取运行状态"}</b>
     ${notLoaded ? "" : `<p class="muted">${esc(e.message)}</p>`}
     ${notLoaded && detail && !detail.external ? `<button class="btn primary" id="mon-load">加载</button>` : ""}</div>`);
@@ -329,15 +329,15 @@ function drawMonitor(d) {
   if (!box.querySelector(".mon-grid")) {
     box.innerHTML = `
       <div class="mon-head" id="mon-head"></div>
-      <div class="glass-inset panel diag-panel hidden" id="mon-diag"></div>
+      <div class="inset panel diag-panel hidden" id="mon-diag"></div>
       <div class="mon-grid" id="mon-stats"></div>
       <div class="mon-charts">
-        <div class="glass-inset panel"><div class="panel-title" role="heading" aria-level="3">生成速度 <span class="muted small">tok/s</span></div><div id="mon-speed"></div></div>
-        <div class="glass-inset panel"><div class="panel-title"><span role="heading" aria-level="3">资源占用</span> <span class="legend" id="mon-legend"></span></div><div id="mon-res"></div></div>
+        <div class="inset panel"><div class="panel-title" role="heading" aria-level="3">生成速度 <span class="muted small">tok/s</span></div><div id="mon-speed"></div></div>
+        <div class="inset panel"><div class="panel-title"><span role="heading" aria-level="3">资源占用</span> <span class="legend" id="mon-legend"></span></div><div id="mon-res"></div></div>
       </div>
-      <div class="glass-inset panel" id="mon-ctx"></div>
-      <div class="glass-inset panel"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div id="mon-recent" class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>
-      <details class="glass-inset panel" id="mon-logwrap"><summary class="panel-title">实时日志</summary><div class="logs mon-logs" id="mon-log" role="region" aria-label="实时日志" tabindex="0"></div></details>`;
+      <div class="inset panel" id="mon-ctx"></div>
+      <div class="inset panel"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div id="mon-recent" class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>
+      <details class="inset panel" id="mon-logwrap"><summary class="panel-title">实时日志</summary><div class="logs mon-logs" id="mon-log" role="region" aria-label="实时日志" tabindex="0"></div></details>`;
     $("#mon-logwrap").addEventListener("toggle", (event) => {
       const log = $("#mon-log", event.currentTarget);
       if (event.currentTarget.open) log.scrollTop = log.scrollHeight;

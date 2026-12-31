@@ -225,9 +225,14 @@ export async function openPage(base, { hash = "", storage = {}, shell = null, st
         await sleep(50);
       }
     },
-    // Card of a model in the list, by id.
+    // Where the models page shows a model first, by id: the large card, a card or a row.
     card(id) {
       return page.$$("#models .model").find((c) => c.querySelector(`[data-id="${id}"]`)) || null;
+    },
+    // What a model is doing, in the page's words.
+    state(id) {
+      const card = page.card(id);
+      return card && (card.querySelector(".state")?.textContent.trim() ?? "未加载");
     },
     close() {
       process.off("unhandledRejection", onRejection);

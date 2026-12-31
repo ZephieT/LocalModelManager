@@ -88,7 +88,7 @@ function renderProgram(program, servers) {
   const configured = url && servers.find(s => s.base_url.replace(/\/$/, "") === url);
   const state = configured?.service_status || program.service_status;
   const card = document.createElement("div");
-  card.className = "glass card engine-row";
+  card.className = "card engine-row";
   const port = url && new URL(url).port;
   let hint = "可添加为本机引擎";
   if (url) {
@@ -143,7 +143,7 @@ function renderConnection(s) {
     ? `${s.lmm_catalog ? `<button class="btn small" data-remote-edit="${esc(s.name)}" data-url="${esc(s.base_url)}" aria-label="重新连接 ${esc(s.name)}">重新连接</button>` : ""}
        <button class="btn small danger" data-remote-del="${esc(s.name)}" aria-label="删除 ${esc(s.name)}">删除</button>`
     : `<span class="small muted">${s.source === "auto" ? "自动检测" : "配置文件"}</span>`;
-  return `<div class="glass card engine-row">
+  return `<div class="card engine-row">
       <span class="dot ${online ? "ready" : "failed"}"></span>
       <div style="flex:1;min-width:0"><b>${esc(s.name)}</b> <span class="muted small mono">${esc(s.base_url)}</span>${s.has_key ? ' <span class="tag">有密钥</span>' : ""}
         <div class="small muted ellipsis">${esc(summary)}</div>
@@ -215,7 +215,7 @@ async function renderEngines() {
     const apis = (e.api || []).map((a) => API_NAMES[a] || a);
     const info = [e.id, e.path, e.version, apis.join("、")].filter(Boolean).join("\n");
     const state = e.installed ? formats.join("、") : e.supported_here ? "未找到程序" : "本机不支持";
-    return `<div class="glass card engine-row">
+    return `<div class="card engine-row">
       <span class="dot ${e.installed ? "ready" : e.supported_here ? "" : "failed"}"></span>
       <div class="row engine-info" title="${esc(info)}">
         <b tabindex="0" title="${esc(info)}">${esc(e.name)}</b>
@@ -277,7 +277,7 @@ async function showProgramPath(button) {
   const form = document.createElement("form");
   form.className = "program-path";
   form.innerHTML = `<div class="row">
-    <input class="glass-input mono" aria-label="程序路径" aria-describedby="path-error path-note" placeholder="输入 ${esc(program)} 的完整路径" value="${esc(info.program_path || "")}">
+    <input class="field mono" aria-label="程序路径" aria-describedby="path-error path-note" placeholder="输入 ${esc(program)} 的完整路径" value="${esc(info.program_path || "")}">
     ${window.__TAURI__?.core ? '<button class="btn small" type="button">选择程序…</button>' : ""}
     <button class="btn small primary" type="submit">保存路径</button></div>
     <p class="small muted" id="path-note">仅选择可信的 ${esc(program)} 程序。保存时会运行程序检测版本。留空可恢复默认查找方式。</p>
@@ -433,7 +433,7 @@ function wzStep1() {
   if (!wz.presets.length) return `<p class="muted">正在读取…</p>`;
   return `<div class="preset-grid">${wz.presets.map((p) => {
     const hint = [p.description, p.install_hint].filter(Boolean).join("\n");
-    return `<button class="preset glass-inset ${p.supported_here ? "" : "dim"}" data-preset="${esc(p.id)}" title="${esc(hint)}">
+    return `<button class="preset inset ${p.supported_here ? "" : "dim"}" data-preset="${esc(p.id)}" title="${esc(hint)}">
       <b>${esc(p.kind === "remote" ? "外部服务" : p.name)}</b>
       ${p.supported_here ? "" : '<span class="bad">本机不支持</span>'}
     </button>`;
@@ -454,20 +454,20 @@ function wzStep2() {
     ${wz.builtin ? '<div class="notice warn small">保存为自定义引擎后，其模型将无法在家庭局域网共享。只需更换程序时，请用「设置路径」。</div>' : ""}
     ${wz.inUse ? `<div class="notice warn small">引擎运行中，改动将在下次加载时生效。</div>` : ""}
     <div class="wz-form">
-      <label>名称<input class="glass-input" data-f="name" value="${esc(m.name)}" ${dis}></label>
-      <label title="仅限小写字母、数字和横线">ID<input class="glass-input mono" data-f="id" value="${esc(m.id)}" ${dis} ${wz.builtin ? "readonly title='修改自带引擎时 ID 不变'" : "title='仅限小写字母、数字和横线'"}></label>
-      <label class="wide">程序<span class="row nowrap"><input class="glass-input mono" style="flex:1" data-f="program" aria-label="程序" value="${esc(wz.program)}" placeholder="${wz.found ? esc(wz.found) : "自动查找 " + esc(m.executable)}">
+      <label>名称<input class="field" data-f="name" value="${esc(m.name)}" ${dis}></label>
+      <label title="仅限小写字母、数字和横线">ID<input class="field mono" data-f="id" value="${esc(m.id)}" ${dis} ${wz.builtin ? "readonly title='修改自带引擎时 ID 不变'" : "title='仅限小写字母、数字和横线'"}></label>
+      <label class="wide">程序<span class="row nowrap"><input class="field mono" style="flex:1" data-f="program" aria-label="程序" value="${esc(wz.program)}" placeholder="${wz.found ? esc(wz.found) : "自动查找 " + esc(m.executable)}">
         ${window.__TAURI__?.core ? `<button class="btn small" type="button" data-wz="pick" aria-label="选择… 引擎程序">选择…</button>` : ""}</span></label>
-      <label class="wide" title="未指定路径时按名称查找">程序名<input class="glass-input mono" data-f="executable" title="未指定路径时按名称查找" value="${esc(m.executable)}" ${dis}></label>
+      <label class="wide" title="未指定路径时按名称查找">程序名<input class="field mono" data-f="executable" title="未指定路径时按名称查找" value="${esc(m.executable)}" ${dis}></label>
       <div class="wide"><div class="lbl" id="wz-formats">模型格式</div><div class="row" role="group" aria-labelledby="wz-formats">${fmts.map((f) => `<label class="chk"><input type="checkbox" data-fmt="${f}" ${m.formats.includes(f) ? "checked" : ""} ${dis}>${FORMAT_NAMES[f]}</label>`).join("")}</div></div>
-      <label class="wide">启动参数<input class="glass-input mono" data-f="args" aria-label="启动参数" value="${esc(joinArgs(m.args))}" ${dis}>
+      <label class="wide">启动参数<input class="field mono" data-f="args" aria-label="启动参数" value="${esc(joinArgs(m.args))}" ${dis}>
         <span class="row chips">${PLACEHOLDERS.map(([p, d]) => `<button type="button" class="chip" data-ph="${esc(p)}" title="${esc(d)}" aria-label="插入 ${esc(p)}" ${dis}>${esc(p)}</button>`).join("")}</span></label>
-      <label title="程序就绪时应返回 HTTP 200">健康检查路径<input class="glass-input mono" data-f="health_path" title="程序就绪时应返回 HTTP 200" value="${esc(m.health_path)}" ${dis}></label>
+      <label title="程序就绪时应返回 HTTP 200">健康检查路径<input class="field mono" data-f="health_path" title="程序就绪时应返回 HTTP 200" value="${esc(m.health_path)}" ${dis}></label>
       <div><div class="lbl" id="wz-apis">接口</div><div class="row" role="group" aria-labelledby="wz-apis">${apis.map((a) => `<label class="chk"><input type="checkbox" data-api="${a}" ${m.api.includes(a) ? "checked" : ""} ${dis}>${API_NAMES[a]}</label>`).join("")}</div></div>
     </div>
     ${wzNotices()}
     <details class="wz-adv" ${wz.tomlDirty ? "open" : ""}><summary title="格式见 docs/ENGINES.md">引擎描述文件（TOML）</summary>
-      <textarea class="glass-input mono" id="wz-toml" aria-label="引擎描述文件（TOML）" aria-describedby="wz-toml-msg" rows="14" spellcheck="false">${esc(wz.toml)}</textarea>
+      <textarea class="field mono" id="wz-toml" aria-label="引擎描述文件（TOML）" aria-describedby="wz-toml-msg" rows="14" spellcheck="false">${esc(wz.toml)}</textarea>
       <div class="row"><button class="btn small" data-wz="check-toml">检查</button><span id="wz-toml-msg" class="small muted" role="status"></span></div></details>
     <footer class="wz-foot">${wz.editId || wz.builtin ? "" : `<button class="btn" data-wz="back">上一步</button>`}<span style="flex:1"></span>
       <button class="btn primary" data-wz="next" ${wz.composeError ? "disabled" : ""}>下一步</button></footer>
@@ -483,10 +483,10 @@ function wzStep3() {
   const list = wzModels();
   const t = wz.test;
   let result = "";
-  if (t?.status === "running") result = `<div class="wz-progress glass-inset"><div class="spinner"></div><div>${(t.progress || []).slice(-6).map((l) => `<div class="small mono">${esc(logText(l))}</div>`).join("")}</div></div>`;
+  if (t?.status === "running") result = `<div class="wz-progress inset"><div class="spinner"></div><div>${(t.progress || []).slice(-6).map((l) => `<div class="small mono">${esc(logText(l))}</div>`).join("")}</div></div>`;
   else if (t?.status === "done") {
     const r = t.result || {};
-    result = `<div class="wz-result ok glass-inset"><b>${r.model_id ? "试启动成功，进程已停止" : "程序检查通过"}</b>
+    result = `<div class="wz-result ok inset"><b>${r.model_id ? "试启动成功，进程已停止" : "程序检查通过"}</b>
       <dl class="kv small">
         <dt>程序</dt><dd class="mono">${esc(r.program)}</dd>
         ${r.version ? `<dt>版本</dt><dd>${esc(r.version)}</dd>` : ""}
@@ -497,10 +497,10 @@ function wzStep3() {
       </dl></div>`;
   } else if (t?.status === "failed") {
     const [first, ...rest] = logText(t.error).split("\n\n");
-    result = `<div class="wz-result bad-box glass-inset"><b>${esc(engineErrorText(first))}</b><div class="small muted mono">${esc(first)}</div>
+    result = `<div class="wz-result bad-box inset"><b>${esc(engineErrorText(first))}</b><div class="small muted mono">${esc(first)}</div>
       ${rest.length ? `<pre class="fail-log" tabindex="0" role="group" aria-label="引擎输出">${esc(rest.join("\n\n"))}</pre>` : ""}</div>`;
   }
-  return `<div class="row"><select class="glass-input" id="wz-model" aria-label="试启动用的模型" style="flex:1;min-width:220px">
+  return `<div class="row"><select class="field" id="wz-model" aria-label="试启动用的模型" style="flex:1;min-width:220px">
       <option value="">只检查程序，不加载模型</option>
       ${list.map((m) => `<option value="${esc(m.id)}" ${m.id === wz.model ? "selected" : ""}>${esc(m.display_name || m.id)}（${gb(m.size_bytes)}）</option>`).join("")}
     </select><button class="btn primary" data-wz="test" ${t?.status === "running" ? "disabled" : ""}>${t ? "再试一次" : "开始试启动"}</button></div>
@@ -515,11 +515,11 @@ function wzStep4() {
   const m = wz.manifest;
   if (wz.saved) {
     const e = wz.saved;
-    return `<div class="wz-result ok glass-inset"><b>已保存</b>
+    return `<div class="wz-result ok inset"><b>已保存</b>
       ${e?.installed ? `<p class="mono" title="${esc(e.version)}">${esc(e.path)}</p>` : '<p class="warn-line">未找到程序，请指定路径。</p>'}</div>
       <footer class="wz-foot"><span style="flex:1"></span><button class="btn primary" data-wz="close">完成</button></footer>`;
   }
-  return `<div class="glass-inset wz-summary"><dl class="kv small">
+  return `<div class="inset wz-summary"><dl class="kv small">
       <dt>名称</dt><dd>${esc(m.name)} <span class="muted mono">${esc(m.id)}</span></dd>
       <dt>程序</dt><dd class="mono">${esc(wz.program || wz.found || m.executable)}</dd>
       <dt>格式</dt><dd>${esc(m.formats.map((f) => FORMAT_NAMES[f] || f).join("、") || "无")}</dd>
@@ -537,7 +537,7 @@ const wzRemoteReady = (r) => !!r.name.trim() && !!r.base_url.trim() && (r.mode !
 
 function wzRemoteModes() {
   const r = wz.remote;
-  return `<div class="wide"><div class="seg glass-inset wz-modes" role="radiogroup" aria-label="连接方式">
+  return `<div class="wide"><div class="seg inset wz-modes" role="radiogroup" aria-label="连接方式">
       ${[["key", "用密钥连接"], ["code", "用配对码连接"]].map(([mode, label]) => `<button type="button" role="radio" data-mode="${mode}"
         class="${r.mode === mode ? "on" : ""}" aria-checked="${r.mode === mode}" ${r.pairing ? "disabled" : ""}>${label}</button>`).join("")}</div></div>`;
 }
@@ -548,9 +548,9 @@ function wzPairForm() {
   return `<div class="wz-form">
       ${wzRemoteModes()}
       <p class="wide small muted">对方也要运行 Local Model Manager。请在那台电脑的「连接客户端」里开启家庭局域网共享，点「添加设备 → 生成配对码」，再把窗口里的地址和配对码填到这里。</p>
-      <label title="模型名将附加 @名称">名称<input class="glass-input" data-r="name" title="模型名将附加 @名称" value="${esc(r.name)}" placeholder="例如 书房电脑" ${off}></label>
-      <label class="wide">对方地址<input class="glass-input mono" data-r="base_url" value="${esc(r.base_url)}" ${wrong("base_url")} placeholder="例如 192.168.1.5 或 Tailscale 地址" autocapitalize="off" spellcheck="false" ${off}></label>
-      <label class="wide">配对码<input class="glass-input mono" data-r="code" value="${esc(r.code)}" ${wrong("code")} placeholder="8 位数字" inputmode="numeric" autocomplete="off" ${off}></label>
+      <label title="模型名将附加 @名称">名称<input class="field" data-r="name" title="模型名将附加 @名称" value="${esc(r.name)}" placeholder="例如 书房电脑" ${off}></label>
+      <label class="wide">对方地址<input class="field mono" data-r="base_url" value="${esc(r.base_url)}" ${wrong("base_url")} placeholder="例如 192.168.1.5 或 Tailscale 地址" autocapitalize="off" spellcheck="false" ${off}></label>
+      <label class="wide">配对码<input class="field mono" data-r="code" value="${esc(r.code)}" ${wrong("code")} placeholder="8 位数字" inputmode="numeric" autocomplete="off" ${off}></label>
     </div>
     ${r.pairError ? `<p class="bad small" role="alert" id="pair-error">${esc(r.pairError)}</p>` : ""}
     <footer class="wz-foot"><button class="btn" data-wz="back" ${off}>上一步</button><span style="flex:1"></span>
@@ -563,10 +563,10 @@ function wzRemoteForm() {
   return `<div class="wz-form">
       ${wzRemoteModes()}
       <p class="wide small muted">连接另一台 Local Model Manager 时，请填写家庭局域网中的 OpenAI 地址和访问密钥，或改选「用配对码连接」。</p>
-      <label title="模型名将附加 @名称">名称<input class="glass-input" data-r="name" title="模型名将附加 @名称" value="${esc(r.name)}" placeholder="例如 Ollama"></label>
-      <label class="wide">地址<input class="glass-input mono" data-r="base_url" aria-label="地址" value="${esc(r.base_url)}" placeholder="输入服务地址，例如 http://localhost:8080/v1">
+      <label title="模型名将附加 @名称">名称<input class="field" data-r="name" title="模型名将附加 @名称" value="${esc(r.name)}" placeholder="例如 Ollama"></label>
+      <label class="wide">地址<input class="field mono" data-r="base_url" aria-label="地址" value="${esc(r.base_url)}" placeholder="输入服务地址，例如 http://localhost:8080/v1">
         <span class="row chips">${(wz.preset.examples || []).map((x) => `<button type="button" class="chip" data-example="${esc(x.base_url)}" data-ename="${esc(x.name)}">${esc(x.name)}</button>`).join("")}</span></label>
-      <label class="wide">API 密钥<input class="glass-input mono" type="password" data-r="api_key" value="${esc(r.api_key)}" placeholder="可选" autocomplete="off"></label>
+      <label class="wide">API 密钥<input class="field mono" type="password" data-r="api_key" value="${esc(r.api_key)}" placeholder="可选" autocomplete="off"></label>
     </div>
     <footer class="wz-foot"><button class="btn" data-wz="back">上一步</button><span style="flex:1"></span>
       <button class="btn primary" data-wz="next" ${r.name.trim() && r.base_url.trim() ? "" : "disabled"}>测试连接</button></footer>`;
@@ -574,22 +574,22 @@ function wzRemoteForm() {
 
 function wzRemoteTest() {
   const r = wz.remote, res = r.result;
-  let box = `<div class="wz-progress glass-inset"><div class="spinner"></div><div class="small">正在连接 ${esc(r.base_url)}…</div></div>`;
-  if (res?.ok) box = `<div class="wz-result ok glass-inset"><b>已连接，共 ${res.models.length} 个模型</b>
+  let box = `<div class="wz-progress inset"><div class="spinner"></div><div class="small">正在连接 ${esc(r.base_url)}…</div></div>`;
+  if (res?.ok) box = `<div class="wz-result ok inset"><b>已连接，共 ${res.models.length} 个模型</b>
       ${res.lmm_catalog ? "<p>已识别 Local Model Manager。保存后自动同步共享模型、推理档位和上下文。可在「连接客户端」开启本机客户端的自动同步。</p>" : ""}
       <div class="small mono">${res.models.slice(0, 30).map(esc).join("<br>")}${res.models.length > 30 ? "<br>…" : ""}</div>
       <p class="small muted"><span class="mono">${esc(res.base_url)}</span></p></div>`;
-  else if (res?.error) box = `<div class="wz-result bad-box glass-inset"><b>${esc(engineErrorText(res.error))}</b><div class="small muted mono">${esc(res.error)}</div></div>`;
+  else if (res?.error) box = `<div class="wz-result bad-box inset"><b>${esc(engineErrorText(res.error))}</b><div class="small muted mono">${esc(res.error)}</div></div>`;
   return `${box}<footer class="wz-foot"><button class="btn" data-wz="back">上一步</button><button class="btn" data-wz="retest">再试一次</button><span style="flex:1"></span>
     <button class="btn primary" data-wz="next" ${res?.ok ? "" : "disabled"}>下一步</button></footer>`;
 }
 
 function wzRemoteSave() {
   const r = wz.remote;
-  if (wz.saved) return `<div class="wz-result ok glass-inset"><b>已接入 ${esc(r.name)}</b>
+  if (wz.saved) return `<div class="wz-result ok inset"><b>已接入 ${esc(r.name)}</b>
       ${r.mode === "code" ? `<p>${r.result?.models?.length ? `对方共享了 ${r.result.models.length} 个模型。模型列表、推理档位和上下文会自动同步。` : "模型列表还没有读到，稍后会自动同步。"}</p>` : ""}</div>
     <footer class="wz-foot"><span style="flex:1"></span><button class="btn primary" data-wz="close">完成</button></footer>`;
-  return `<div class="glass-inset wz-summary"><dl class="kv small"><dt>名称</dt><dd>${esc(r.name)}</dd><dt>地址</dt><dd class="mono">${esc(r.result?.base_url || r.base_url)}</dd>
+  return `<div class="inset wz-summary"><dl class="kv small"><dt>名称</dt><dd>${esc(r.name)}</dd><dt>地址</dt><dd class="mono">${esc(r.result?.base_url || r.base_url)}</dd>
       <dt>密钥</dt><dd>${r.api_key ? "保存至本机配置目录" : "无"}</dd><dt>模型</dt><dd>${r.result?.models?.length ?? 0} 个</dd></dl></div>
     ${wz.saveError ? `<p class="bad small">${esc(engineErrorText(wz.saveError))} <span class="muted">${esc(wz.saveError)}</span></p>` : ""}
     <footer class="wz-foot"><button class="btn" data-wz="back">上一步</button><span style="flex:1"></span><button class="btn primary" data-wz="save">保存</button></footer>`;
