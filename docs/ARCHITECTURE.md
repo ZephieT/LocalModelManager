@@ -167,7 +167,7 @@ llama.cpp 默认把模型文件映射进内存，这部分是真占着内存的�
 直接问系统模型文件（含分片和草稿）有多少页在内存里，比进程常驻内存多就用它：Apple Silicon 上 GPU 直接读映射的文件，
 这些页有时不算进进程的常驻内存，刚加载时会显示得很小。侧栏内存条的悬停提示保留了模型占用、估算值、映射部分和预算。
 
-Windows 上，`monitor/vram.rs` 每轮采样在一次 PDH 查询里同时读取 `\GPU Process Memory(*)\Dedicated Usage` 和 `\GPU Process Memory(*)\Shared Usage`，先按 PID 合并多张显卡的计数，再按内存采样使用的进程树汇总；连续两轮出现 1 GiB 以上共享显存且专用显存达到 1 GiB 时触发 `vram_spilled` 告警与诊断。计数器缺失时保留空值，图表在缺口处断开。
+Windows 上，`monitor/vram.rs` 每轮采样在一次 PDH 查询里同时读取 `\GPU Process Memory(*)\Dedicated Usage` 和 `\GPU Process Memory(*)\Shared Usage`，先按 PID 合并多张显卡的计数，再按内存采样使用的进程树汇总；连续两轮出现 1 GiB 以上共享显存且专用显存达到 1 GiB 时触发 `vram_spilled` 告警与诊断，共享显存回落到 768 MiB 以下才解除。专用显存的剩余量还放得下这部分时不算溢出：那是引擎有意和显卡共用的内存，比如留在 CPU 上的层。计数器缺失时保留空值，图表在缺口处断开。
 Windows 加载预览由 `detect/gpu.rs` 通过 DXGI 读取本地显存预算并记录适配器 LUID，再结合 PDH `\GPU Adapter Memory(*)\Dedicated Usage` 扣除其他程序已占用的专用显存（同时扣回本次切换将卸载的托管模型显存），优先在权重放得下时给出缩减上下文建议 `suggested_ctx`，放不下时给出按层卸载建议 `suggested_layers`。在 Windows 独显上，当模型权重装得下专用显存且未手动指定部分 GPU 层数时，`engine::fit_with_weights` 也会同步受专用显存预算约束，避免自动上下文直接溢入共享显存。Apple 芯片的 Mac 沿用统一内存的统计方式。
 
 请求进入网关时，`monitor::analyze_prompt` 会把系统提示、工具定义、对话历史和图片数拆成 `PromptAnatomy`（不保留任何正文内容，结构化计数随 `requests.db` 迁移写入），供实时监控展示输入构成并在 `/lmm/models/{id}/monitor` 中输出 `diagnostics`（`vram_spilled`、`heavy_tools`、`cache_miss`、`context_near_full`）。

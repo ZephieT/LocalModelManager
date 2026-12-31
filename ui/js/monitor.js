@@ -94,15 +94,15 @@ function promptTooltip(r) {
 function diagText(diag) {
   switch (diag.code) {
     case "vram_spilled":
-      return `有 ${gb(diag.shared_bytes)} 溢出到 Windows 共享显存（专用显存 ${gb(diag.dedicated_bytes)}），速度可能大幅下降。建议调小上下文、开启 KV 量化（q8_0 或 q4_0），或精简客户端工具数量。`;
+      return `有 ${gb(diag.shared_bytes)} 溢出到 Windows 共享显存（专用显存 ${gb(diag.dedicated_bytes)}），速度可能大幅下降。建议调小上下文、量化 KV 缓存（q8_0 或 q4_0）或减少 GPU 层数，然后重新加载。`;
     case "heavy_tools": {
       const pct = diag.prompt_tokens > 0 && diag.tools_tokens
         ? Math.min(100, Math.round((diag.tools_tokens / diag.prompt_tokens) * 100))
         : 0;
-      return `本次请求携带 ${fmtNum(diag.tool_count)} 个工具定义（约 ${fmtNum(diag.tools_tokens)} token${pct ? `，占输入约 ${pct}%` : ""}）。大量工具定义会拖慢读提示并占满显存，可关闭不用的 MCP 或插件，或换用轻量运行时（如 Pi）。`;
+      return `本次请求携带 ${fmtNum(diag.tool_count)} 个工具定义（约 ${fmtNum(diag.tools_tokens)} token${pct ? `，占输入约 ${pct}%` : ""}）。工具定义会占用上下文，没命中缓存时读提示也更慢。可以在客户端里关闭不用的 MCP 或插件。`;
     }
     case "cache_miss":
-      return `连续长输入（${fmtNum(diag.prompt_tokens)} token）几乎未命中提示缓存（仅命中 ${fmtNum(diag.cached_tokens)}）。可检查客户端是否每轮改动系统提示或工具顺序，并确认调参页未关闭提示缓存。`;
+      return `连续长输入（${fmtNum(diag.prompt_tokens)} token）几乎未命中提示缓存（仅命中 ${fmtNum(diag.cached_tokens)}）。可检查客户端是否每轮改动系统提示或工具顺序，并确认加载参数里没有关闭提示缓存。`;
     case "context_near_full":
       return `当前上下文已使用约 ${diag.context_pct}%（${fmtNum(diag.prompt_tokens)} token），继续对话可能触发截断或降速，建议新建会话或由客户端压缩历史。`;
     default:

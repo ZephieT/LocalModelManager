@@ -22,6 +22,8 @@ const MAX_BODY: usize = 8 << 20;
 /// Sustained shared GPU memory threshold (Windows WDDM spillover warning).
 const SPILL_MIN_SHARED: u64 = 1 << 30;
 const SPILL_MIN_DEDICATED: u64 = 1 << 30;
+/// The warning ends below this (768 MiB).
+const SPILL_END_SHARED: u64 = 3 << 28;
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -38,7 +40,7 @@ pub struct PromptAnatomy {
     pub tool_count: u32,
     /// Estimated tokens from user, assistant and tool conversation turns.
     pub history_tokens: u64,
-    /// Number of conversation messages (excluding system / developer).
+    /// Number of messages, system and developer ones included.
     pub message_count: u32,
     /// Number of images attached to the request.
     pub image_count: u32,
@@ -187,6 +189,8 @@ pub struct Monitor {
     /// Bytes of the mapped model files in memory now, and the most there have been.
     files_resident: AtomicU64,
     files_peak: AtomicU64,
+    /// See `set_vram_free`.
+    vram_free: AtomicU64,
     /// Where finished requests are recorded, and what is known about the model.
     source: Option<Source>,
 }
@@ -427,24 +431,33 @@ impl Monitor {
         self.inner.lock().unwrap().samples.back().and_then(|s| s.vram_bytes)
     }
 
+    /// Dedicated GPU memory nobody uses, 0 when unknown (from the sampler).
+    pub fn set_vram_free(&self, bytes: u64) {
+        self.vram_free.store(bytes, Ordering::Relaxed);
+    }
+
     /// Windows WDDM shared GPU memory spillover: returns `(shared_bytes, dedicated_bytes)`
-    /// when the engine holds >= 1 GiB in shared GPU memory across two consecutive recent samples.
+    /// once the engine holds 1 GiB in shared GPU memory in two samples in a row, until it
+    /// falls clearly below that, so a value around the limit doesn't blink on and off.
     pub fn vram_spilled(&self) -> Option<(u64, u64)> {
         let time = now_ms();
         let inner = self.inner.lock().unwrap();
-        let mut samples = inner.samples.iter().rev();
-        let last = samples.next()?;
-        let prev = samples.next()?;
+        let last = inner.samples.back()?;
         if time.saturating_sub(last.t) > 6000 {
             return None;
         }
-        let ok = |s: &ResourceSample| match (s.shared_vram_bytes, s.vram_bytes) {
-            (Some(shared), Some(ded)) if shared >= SPILL_MIN_SHARED && ded >= SPILL_MIN_DEDICATED => Some((shared, ded)),
-            _ => None,
-        };
-        let (shared, ded) = ok(last)?;
-        ok(prev)?;
-        Some((shared, ded))
+        // What would still fit in dedicated memory didn't spill: it is host memory the
+        // engine shares with the GPU on purpose, as with layers kept on the CPU.
+        if last.shared_vram_bytes.unwrap_or(0) <= self.vram_free.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (mut spilled, mut streak) = (false, 0);
+        for s in &inner.samples {
+            let (shared, dedicated) = (s.shared_vram_bytes.unwrap_or(0), s.vram_bytes.unwrap_or(0));
+            streak = if shared >= SPILL_MIN_SHARED && dedicated >= SPILL_MIN_DEDICATED { streak + 1 } else { 0 };
+            spilled = streak >= 2 || spilled && shared >= SPILL_END_SHARED && dedicated >= SPILL_MIN_DEDICATED;
+        }
+        spilled.then(|| (last.shared_vram_bytes.unwrap_or(0), last.vram_bytes.unwrap_or(0)))
     }
 
     /// Newest sample's mapped-file part (see `ResourceSample::mapped_bytes`).
@@ -617,13 +630,18 @@ pub fn estimate_prompt_tokens(v: &Value) -> u64 {
 }
 
 /// Produces concise, evidence-based diagnostics for a loaded model from live VRAM spillover,
-/// prompt anatomy, cache hit rates, and context utilization.
+/// prompt anatomy, cache hit rates, and context utilization. `recent` may hold requests
+/// from before `loaded_ms`: they ran with another context and an empty cache since, so
+/// they say nothing about this load.
 pub fn diagnose(
     vram_spilled: Option<(u64, u64)>,
     live: &[LiveView],
-    recent: &[RequestRecord],
+    recent: &[Entry],
+    loaded_ms: u64,
     context_size: Option<u64>,
 ) -> Vec<Diagnostic> {
+    // An embedding request holds many separate texts, not one prompt.
+    let recent: Vec<&Entry> = recent.iter().filter(|e| e.record.started_ms >= loaded_ms && !e.record.path.contains("/embed")).collect();
     let mut out = Vec::new();
     const GIB: f64 = (1u64 << 30) as f64;
     if let Some((shared, dedicated)) = vram_spilled {
@@ -651,7 +669,7 @@ pub fn diagnose(
         Some((a, l.prompt_total.or(l.prompt_estimate).unwrap_or_else(|| a.total())))
     });
     let latest_anatomy = active_anatomy.or_else(|| {
-        let r = recent.first()?;
+        let r = &recent.first()?.record;
         let a = r.anatomy.as_ref()?;
         Some((a, r.prompt_tokens.unwrap_or_else(|| a.total())))
     });
@@ -677,8 +695,11 @@ pub fn diagnose(
     }
 
     // Detect repeated large prompts with near-zero prompt cache hits.
-    let mut done_reqs = recent.iter().filter(|r| r.result() == "done" && r.prompt_tokens.is_some());
-    if let (Some(latest), Some(prev)) = (done_reqs.next(), done_reqs.next()) {
+    let mut done_reqs = recent.iter().filter(|e| e.record.result() == "done" && e.record.prompt_tokens.is_some());
+    let latest = done_reqs.next();
+    // Another device or client has prompts of its own.
+    let prev = latest.and_then(|l| done_reqs.find(|e| e.caller == l.caller && e.record.api == l.record.api && e.kind == l.kind));
+    if let (Some(latest), Some(prev)) = (latest.map(|e| &e.record), prev.map(|e| &e.record)) {
         let p = latest.prompt_tokens.unwrap_or(0);
         let prev_p = prev.prompt_tokens.unwrap_or(0);
         let gap_ms = latest.started_ms.saturating_sub(prev.started_ms);
@@ -709,7 +730,7 @@ pub fn diagnose(
             .iter()
             .rev()
             .find_map(|l| l.prompt_total.or(l.prompt_estimate).map(|p| p.saturating_add(l.tokens)))
-            .or_else(|| recent.first().map(|r| r.prompt_tokens.unwrap_or(0).saturating_add(r.completion_tokens.unwrap_or(0))))
+            .or_else(|| recent.first().map(|e| e.record.prompt_tokens.unwrap_or(0).saturating_add(e.record.completion_tokens.unwrap_or(0))))
             .unwrap_or(0);
         let pct = used.saturating_mul(100) / ctx;
         if pct >= 85 {
@@ -1051,7 +1072,9 @@ pub async fn sampler(mgr: Arc<crate::Manager>) {
         let gpu = tokio::task::spawn_blocking(vram::by_pid).await.unwrap_or_default();
         #[cfg(not(windows))]
         let gpu = HashMap::new();
+        let vram_free = mgr.hardware.gpu.as_ref().map_or(0, |g| vram::free(&gpu, g.budget_bytes()));
         for (pid, mon, files) in targets {
+            mon.set_vram_free(vram_free);
             let mut usage = tree_usage(&sys, pid, t, &gpu);
             // A mapped model file's pages may be in memory without showing in the process's
             // resident size (on Apple Silicon the GPU reads them directly), so ask the
@@ -1528,6 +1551,11 @@ mod tests {
         assert!(openai.history_tokens > 0);
         assert_eq!(openai.image_count, 1);
 
+        // The Responses API keeps a tool's result in `output`.
+        let call = json!({"type": "function_call", "call_id": "1", "name": "read", "arguments": "{}"});
+        let result = json!({"type": "function_call_output", "call_id": "1", "output": "line of a long file ".repeat(100)});
+        assert!(analyze_prompt(&json!({"input": [call, result]})).history_tokens > 400);
+
         let anthropic = analyze_prompt(&json!({
             "system": [{"type": "text", "text": "System prompt here"}],
             "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64"}}, {"type": "text", "text": "你好"}]}],
@@ -1592,6 +1620,22 @@ mod tests {
         });
         let spilled = mon.vram_spilled();
         assert_eq!(spilled, Some((3 << 30, 22 << 30)));
+        // Host memory shared with the GPU isn't a spill while the card has room for it.
+        mon.set_vram_free(3 << 30);
+        assert_eq!(mon.vram_spilled(), None);
+        mon.set_vram_free(500 << 20);
+        // It stays while the amount hovers around the limit, and ends well below it.
+        let mut later = *mon.inner.lock().unwrap().samples.back().unwrap();
+        later.shared_vram_bytes = Some(900 << 20);
+        mon.push_sample(later);
+        assert_eq!(mon.vram_spilled(), Some((900 << 20, 22 << 30)));
+        later.shared_vram_bytes = Some(700 << 20);
+        mon.push_sample(later);
+        assert_eq!(mon.vram_spilled(), None);
+        later.shared_vram_bytes = Some(900 << 20);
+        mon.push_sample(later);
+        mon.push_sample(later);
+        assert_eq!(mon.vram_spilled(), None);
 
         let heavy = RequestRecord {
             started_ms: now,
@@ -1617,9 +1661,21 @@ mod tests {
             completion_tokens: Some(100),
             ..Default::default()
         };
-        let diags = diagnose(spilled, &[], &[heavy, prev], Some(100_000));
-        let codes: Vec<&str> = diags.iter().map(|d| d.code).collect();
-        assert_eq!(codes, vec!["vram_spilled", "heavy_tools", "cache_miss", "context_near_full"]);
+        let row = |r: &RequestRecord| Entry::new(Kind::Request, None, "m", "llamacpp", r.clone());
+        let codes = |rows: &[Entry], loaded| diagnose(None, &[], rows, loaded, Some(100_000)).iter().map(|d| d.code).collect::<Vec<_>>();
+        let diags = diagnose(spilled, &[], &[row(&heavy), row(&prev)], 0, Some(100_000));
+        assert_eq!(diags.iter().map(|d| d.code).collect::<Vec<_>>(), ["vram_spilled", "heavy_tools", "cache_miss", "context_near_full"]);
+        // The first request after a load can't hit the cache, and older ones had another context.
+        assert_eq!(codes(&[row(&heavy), row(&prev)], now - 1000), ["heavy_tools", "context_near_full"]);
+        assert!(codes(&[row(&heavy), row(&prev)], now + 1000).is_empty());
+        // Neither can the first long prompt of another device.
+        let mut other = row(&prev);
+        other.caller = Caller { origin: "lan", device_id: Some("tablet".into()), ..Caller::local() };
+        assert_eq!(codes(&[row(&heavy), other.clone()], 0), ["heavy_tools", "context_near_full"]);
+        assert!(codes(&[row(&heavy), other, row(&prev)], 0).contains(&"cache_miss"));
+        // A batch of texts to embed doesn't fill the context.
+        let embed = RequestRecord { path: "/v1/embeddings".into(), anatomy: None, ..heavy.clone() };
+        assert!(codes(&[row(&embed)], 0).is_empty());
 
         // Healthy request with high cache hit and small tools produces no diagnostics.
         let healthy = RequestRecord {
@@ -1638,6 +1694,6 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(diagnose(None, &[], &[healthy], Some(327_680)).is_empty());
+        assert!(diagnose(None, &[], &[row(&healthy)], 0, Some(327_680)).is_empty());
     }
 }
