@@ -71,13 +71,34 @@ async function readTestReply(response, output) {
   if (!finished) throw new Error("回复提前中断，请检查引擎日志。");
 }
 
+// Sends one test message and streams the answer into `output`. onAnswer(load) runs when the
+// model is ready and starts to answer. Resolves to the wait before that and the speed, as text.
+async function runTestChat(id, { prompt, effort = null, signal, output, onAnswer }) {
+  const path = `/lmm/models/${encodeURIComponent(id)}`;
+  const response = await fetch(path + "/test", {
+    method: "POST", headers: { "Content-Type": "application/json" }, signal,
+    body: JSON.stringify({ prompt, effort }),
+  });
+  if (!response.ok) {
+    const { error } = await response.json().catch(() => ({}));
+    throw new Error(error?.code === "updating" ? "应用正要重启安装更新，请稍后再试。" : accessError(response.status));
+  }
+  const load = fmtMs(Number(response.headers.get("x-lmm-load-ms")));
+  onAnswer(load);
+  await readTestReply(response, output);
+  const testId = response.headers.get("x-lmm-test-id");
+  const monitor = await api(path + "/monitor").catch(() => null);
+  const record = monitor?.recent.find(r => r.test_id === testId);
+  if (!output.textContent) output.textContent = "未收到正文，模型可能在输出上限内仍在思考。";
+  return { load, speed: `首字 ${fmtMs(record?.ttft_ms)}，生成速度 ${record?.approx_tokens ? "约 " : ""}${fmtTps(record?.gen_tps)} tok/s` };
+}
+
 function renderTestChat() {
   if (detail.embedding) {
     $("#d-body").innerHTML = '<p class="muted">嵌入模型把文字转成向量，给知识库检索用，不能聊天。请在客户端的嵌入设置里选它。</p>';
     return;
   }
   const id = current;
-  const path = `/lmm/models/${encodeURIComponent(id)}`;
   const efforts = detail.efforts || [];
   $("#d-body").innerHTML = `
     <p class="small muted">${esc(id)}。${detail.external ? "测试消息会发送到该外部服务。" : "使用当前实例或按已保存的设置加载，可能会切换模型。"}最多生成 128 个 token。</p>
@@ -98,23 +119,11 @@ function renderTestChat() {
     output.hidden = true;
     status.textContent = "正在等待模型就绪和回复…";
     try {
-      const response = await fetch(path + "/test", {
-        method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
-        body: JSON.stringify({ prompt: prompt.value.trim(), effort: level.value || null }),
+      const { load, speed } = await runTestChat(id, {
+        prompt: prompt.value.trim(), effort: level.value || null, signal: controller.signal, output,
+        onAnswer: load => { status.textContent = `等待就绪 ${load}，正在生成…`; output.hidden = false; },
       });
-      if (!response.ok) {
-        const { error } = await response.json().catch(() => ({}));
-        throw new Error(error?.code === "updating" ? "应用正要重启安装更新，请稍后再试。" : accessError(response.status));
-      }
-      const load = fmtMs(Number(response.headers.get("x-lmm-load-ms")));
-      status.textContent = `等待就绪 ${load}，正在生成…`;
-      output.hidden = false;
-      await readTestReply(response, output);
-      const testId = response.headers.get("x-lmm-test-id");
-      const monitor = await api(path + "/monitor").catch(() => null);
-      const record = monitor?.recent.find(r => r.test_id === testId);
-      if (!output.textContent) output.textContent = "未收到正文，模型可能在输出上限内仍在思考。";
-      status.textContent = `等待就绪 ${load}，首字 ${fmtMs(record?.ttft_ms)}，生成速度 ${record?.approx_tokens ? "约 " : ""}${fmtTps(record?.gen_tps)} tok/s`;
+      status.textContent = `等待就绪 ${load}，${speed}`;
     } catch (e) {
       status.textContent = controller.signal.aborted ? "已停止测试。" : e.message;
       controller.abort();

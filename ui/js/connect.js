@@ -215,6 +215,11 @@ function editDevice(models, device) {
   dialog.showModal();
 }
 
+async function copyAddress(text) {
+  try { await navigator.clipboard.writeText(text); toast("地址已复制"); }
+  catch { toast("无法使用剪贴板，请手动复制地址。"); }
+}
+
 async function refreshSharing() {
   const panel = $("#sharing");
   if (!panel || panel.busy || panel.saving || document.hidden || $("#view-connect").classList.contains("hidden")) return;
@@ -417,10 +422,7 @@ function renderSharing(panel, state, choosing = false) {
     panel.querySelectorAll("[data-suffix]").forEach(el => { el.textContent = e.target.value + el.dataset.suffix; });
   };
   panel.querySelectorAll(".copy-url").forEach(button => {
-    button.onclick = async () => {
-      try { await navigator.clipboard.writeText(button.previousElementSibling.textContent); toast("地址已复制"); }
-      catch { toast("无法使用剪贴板，请手动复制地址。"); }
-    };
+    button.onclick = () => copyAddress(button.previousElementSibling.textContent);
   });
   const reveal = async () => (await api("/lmm/sharing/key/reveal", { body: {} })).key;
   find("#show-key").onclick = async event => {
@@ -580,14 +582,17 @@ function openCodeDetails(provider, entries) {
     ${provider?.env ? '<p class="warn-line">请将 <code>LMM_API_KEY</code> 设为管理器密钥。</p>' : ""}`;
 }
 
+// Draws one client's card with its actions. Which client is the card's id, or data-client
+// where another view shows the same card (the first-run guide).
 async function renderClient(card, body = null, recheck = true) {
-  const isCode = card.id === "opencode";
-  const isCindy = card.id === "cindy";
+  const client = card.dataset.client || card.id;
+  const isCode = client === "opencode";
+  const isCindy = client === "cindy";
   const isDb = !isCode;
   const name = isCode ? "OpenCode" : isCindy ? "Cindy" : "Open WebUI";
   let data;
   try {
-    data = await api("/lmm/clients/" + card.id, body ? { method: "PUT", body } : {});
+    data = await api("/lmm/clients/" + client, body ? { method: "PUT", body } : {});
   } catch {
     if (body) {
       toast(body.takeover ? "未能接管，请重新核对配置和模型列表，并检查备份目录权限。" : `未能更新 ${name}，请检查配置和文件权限。`, 5500);
