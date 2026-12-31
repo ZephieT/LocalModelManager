@@ -226,7 +226,7 @@ pub(crate) fn from_openai_json(v: &Value, requested_model: &str) -> Value {
     let msg = &choice["message"];
     let mut content: Vec<Value> = Vec::new();
     if let Some(thinking) = msg["reasoning_content"].as_str().or(msg["reasoning"].as_str()).filter(|s| !s.is_empty()) {
-        content.push(json!({"type": "thinking", "thinking": thinking}));
+        content.push(json!({"type": "thinking", "thinking": thinking, "signature": ""}));
     }
     if let Some(text) = msg["content"].as_str().filter(|s| !s.is_empty()) {
         content.push(json!({"type": "text", "text": text}));
@@ -419,7 +419,7 @@ impl StreamBridge {
         let delta = &ch["delta"];
         if let Some(thinking) = delta["reasoning_content"].as_str().or(delta["reasoning"].as_str()).filter(|s| !s.is_empty()) {
             self.ensure_started(out);
-            self.open(out, BlockKind::Thinking, json!({"type": "thinking", "thinking": ""}));
+            self.open(out, BlockKind::Thinking, json!({"type": "thinking", "thinking": "", "signature": ""}));
             Self::emit(
                 out,
                 "content_block_delta",
@@ -781,5 +781,13 @@ mod tests {
             tools(&bridge(&[&sse(&[tool(json!({"index": 0, "function": {"name": "ls", "arguments": "{}"}})), stop("stop")])]))[0].0.clone()
         };
         assert_ne!(stream(), stream());
+    }
+
+    #[test]
+    fn thinking_blocks_have_the_signature_field_clients_expect() {
+        let reply = json!({"choices": [{"message": {"reasoning_content": "hm", "content": "ok"}, "finish_reason": "stop"}]});
+        assert_eq!(from_openai_json(&reply, "m")["content"][0], json!({"type": "thinking", "thinking": "hm", "signature": ""}));
+        let events = bridge(&[&sse(&[json!({"choices": [{"delta": {"reasoning_content": "hm"}}]}), stop("stop")])]);
+        assert_eq!(events[1]["content_block"], json!({"type": "thinking", "thinking": "", "signature": ""}));
     }
 }
