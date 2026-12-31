@@ -95,9 +95,8 @@ pub struct Models {
 /// aren't this app's to stop.
 pub fn menu(models: Option<&Models>) -> Vec<Entry> {
     let show = item("显示窗口", Action::Show);
-    let quit = item("卸载全部模型并退出", Action::Quit);
     let Some(models) = models else {
-        return vec![show, quit];
+        return vec![show, item("退出", Action::Quit)];
     };
     let mut entries = vec![show, Entry::Separator];
     for (id, state) in &models.loaded {
@@ -121,7 +120,7 @@ pub fn menu(models: Option<&Models>) -> Vec<Entry> {
     if models.loaded.iter().any(|(_, state)| *state != State::Stopping) {
         entries.push(item("卸载全部模型", Action::UnloadAll));
     }
-    entries.push(quit);
+    entries.push(item("卸载全部模型并退出", Action::Quit));
     entries
 }
 
@@ -210,7 +209,7 @@ mod tests {
 
     #[test]
     fn another_process_runs_the_gateway() {
-        assert_eq!(lines(&menu(None)), ["显示窗口 [show]", "卸载全部模型并退出 [quit]"]);
+        assert_eq!(lines(&menu(None)), ["显示窗口 [show]", "退出 [quit]"]);
     }
 
     #[test]
