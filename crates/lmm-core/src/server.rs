@@ -3034,7 +3034,9 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
     let v = i.monitor.view();
     // Includes requests from before this load.
     let recent = crate::requests::recent(&mgr, &id, q.recent.unwrap_or(30).min(60)).await;
-    let model_ctx = mgr.entry(&id).await.and_then(|e| e.gguf.and_then(|g| g.context_length));
+    let gguf = mgr.entry(&id).await.and_then(|e| e.gguf);
+    let embedding = gguf.as_ref().is_some_and(|g| g.is_embedding());
+    let model_ctx = gguf.and_then(|g| g.context_length);
     let engine_ctx = engine_context(&mgr, &i).await;
     let context_size = engine_ctx.or(i.context).or(model_ctx);
     let last_tokens = v.last.as_ref().map(|r| r.prompt_tokens.unwrap_or(0) + r.completion_tokens.unwrap_or(0)).filter(|n| *n > 0);
@@ -3062,8 +3064,9 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
         .collect();
     let paged = i.monitor.paged_out();
     let spilled = i.monitor.vram_spilled();
-    let recent_records: Vec<crate::monitor::RequestRecord> = recent.iter().map(|e| e.record.clone()).collect();
-    let diagnostics = crate::monitor::diagnose(spilled, &live, &recent_records, context_size);
+    // An embedding model has no conversation to look at.
+    let chats: &[crate::monitor::LiveView] = if embedding { &[] } else { &live };
+    let diagnostics = crate::monitor::diagnose(spilled, chats, &recent, i.started_at * 1000, context_size);
     let mut out = json!({
         "model_id": id,
         "engine": i.engine_id,

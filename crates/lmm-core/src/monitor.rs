@@ -40,7 +40,7 @@ pub struct PromptAnatomy {
     pub tool_count: u32,
     /// Estimated tokens from user, assistant and tool conversation turns.
     pub history_tokens: u64,
-    /// Number of conversation messages (excluding system / developer).
+    /// Number of messages, system and developer ones included.
     pub message_count: u32,
     /// Number of images attached to the request.
     pub image_count: u32,
@@ -625,13 +625,18 @@ pub fn estimate_prompt_tokens(v: &Value) -> u64 {
 }
 
 /// Produces concise, evidence-based diagnostics for a loaded model from live VRAM spillover,
-/// prompt anatomy, cache hit rates, and context utilization.
+/// prompt anatomy, cache hit rates, and context utilization. `recent` may hold requests
+/// from before `loaded_ms`: they ran with another context and an empty cache since, so
+/// they say nothing about this load.
 pub fn diagnose(
     vram_spilled: Option<(u64, u64)>,
     live: &[LiveView],
-    recent: &[RequestRecord],
+    recent: &[Entry],
+    loaded_ms: u64,
     context_size: Option<u64>,
 ) -> Vec<Diagnostic> {
+    // An embedding request holds many separate texts, not one prompt.
+    let recent: Vec<&Entry> = recent.iter().filter(|e| e.record.started_ms >= loaded_ms && !e.record.path.contains("/embed")).collect();
     let mut out = Vec::new();
     const GIB: f64 = (1u64 << 30) as f64;
     if let Some((shared, dedicated)) = vram_spilled {
@@ -659,7 +664,7 @@ pub fn diagnose(
         Some((a, l.prompt_total.or(l.prompt_estimate).unwrap_or_else(|| a.total())))
     });
     let latest_anatomy = active_anatomy.or_else(|| {
-        let r = recent.first()?;
+        let r = &recent.first()?.record;
         let a = r.anatomy.as_ref()?;
         Some((a, r.prompt_tokens.unwrap_or_else(|| a.total())))
     });
@@ -685,8 +690,11 @@ pub fn diagnose(
     }
 
     // Detect repeated large prompts with near-zero prompt cache hits.
-    let mut done_reqs = recent.iter().filter(|r| r.result() == "done" && r.prompt_tokens.is_some());
-    if let (Some(latest), Some(prev)) = (done_reqs.next(), done_reqs.next()) {
+    let mut done_reqs = recent.iter().filter(|e| e.record.result() == "done" && e.record.prompt_tokens.is_some());
+    let latest = done_reqs.next();
+    // Another device or client has prompts of its own.
+    let prev = latest.and_then(|l| done_reqs.find(|e| e.caller == l.caller && e.record.api == l.record.api && e.kind == l.kind));
+    if let (Some(latest), Some(prev)) = (latest.map(|e| &e.record), prev.map(|e| &e.record)) {
         let p = latest.prompt_tokens.unwrap_or(0);
         let prev_p = prev.prompt_tokens.unwrap_or(0);
         let gap_ms = latest.started_ms.saturating_sub(prev.started_ms);
@@ -717,7 +725,7 @@ pub fn diagnose(
             .iter()
             .rev()
             .find_map(|l| l.prompt_total.or(l.prompt_estimate).map(|p| p.saturating_add(l.tokens)))
-            .or_else(|| recent.first().map(|r| r.prompt_tokens.unwrap_or(0).saturating_add(r.completion_tokens.unwrap_or(0))))
+            .or_else(|| recent.first().map(|e| e.record.prompt_tokens.unwrap_or(0).saturating_add(e.record.completion_tokens.unwrap_or(0))))
             .unwrap_or(0);
         let pct = used.saturating_mul(100) / ctx;
         if pct >= 85 {
@@ -1625,9 +1633,21 @@ mod tests {
             completion_tokens: Some(100),
             ..Default::default()
         };
-        let diags = diagnose(spilled, &[], &[heavy, prev], Some(100_000));
-        let codes: Vec<&str> = diags.iter().map(|d| d.code).collect();
-        assert_eq!(codes, vec!["vram_spilled", "heavy_tools", "cache_miss", "context_near_full"]);
+        let row = |r: &RequestRecord| Entry::new(Kind::Request, None, "m", "llamacpp", r.clone());
+        let codes = |rows: &[Entry], loaded| diagnose(None, &[], rows, loaded, Some(100_000)).iter().map(|d| d.code).collect::<Vec<_>>();
+        let diags = diagnose(spilled, &[], &[row(&heavy), row(&prev)], 0, Some(100_000));
+        assert_eq!(diags.iter().map(|d| d.code).collect::<Vec<_>>(), ["vram_spilled", "heavy_tools", "cache_miss", "context_near_full"]);
+        // The first request after a load can't hit the cache, and older ones had another context.
+        assert_eq!(codes(&[row(&heavy), row(&prev)], now - 1000), ["heavy_tools", "context_near_full"]);
+        assert!(codes(&[row(&heavy), row(&prev)], now + 1000).is_empty());
+        // Neither can the first long prompt of another device.
+        let mut other = row(&prev);
+        other.caller = Caller { origin: "lan", device_id: Some("tablet".into()), ..Caller::local() };
+        assert_eq!(codes(&[row(&heavy), other.clone()], 0), ["heavy_tools", "context_near_full"]);
+        assert!(codes(&[row(&heavy), other, row(&prev)], 0).contains(&"cache_miss"));
+        // A batch of texts to embed doesn't fill the context.
+        let embed = RequestRecord { path: "/v1/embeddings".into(), anatomy: None, ..heavy.clone() };
+        assert!(codes(&[row(&embed)], 0).is_empty());
 
         // Healthy request with high cache hit and small tools produces no diagnostics.
         let healthy = RequestRecord {
@@ -1646,6 +1666,6 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(diagnose(None, &[], &[healthy], Some(327_680)).is_empty());
+        assert!(diagnose(None, &[], &[row(&healthy)], 0, Some(327_680)).is_empty());
     }
 }
