@@ -206,6 +206,7 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("engines.js", include_str!("../../../ui/js/engines.js")),
     ("system.js", include_str!("../../../ui/js/system.js")),
     ("update.js", include_str!("../../../ui/js/update.js")),
+    ("onboarding.js", include_str!("../../../ui/js/onboarding.js")),
     ("main.js", include_str!("../../../ui/js/main.js")),
 ];
 

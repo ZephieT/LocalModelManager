@@ -57,11 +57,12 @@
 | `engines.js` | 「推理引擎」、外部服务和添加引擎向导 |
 | `update.js` | 「本机状态」的第一张卡片：检查更新，在桌面程序里下载、重启安装 |
 | `system.js` | 「本机状态」：系统信息、多模型开关、配置修复 |
+| `onboarding.js` | 首次使用引导：引擎、模型、试一下、连接客户端四步。只调用前面文件里的函数和已有接口，`tick` 每次刷新后调 `syncOnboarding` |
 | `main.js` | 启动、按事件刷新和兜底轮询 `tick`，最后加载 |
 
 只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
 
-`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`embedding`（小嵌入模型的卡片、预览和说明）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`update`（更新卡片的每一步，桌面外壳的命令是假的）、`combined`（测速和调参碰上自动卸载、内存不足和退出）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`embedding`（小嵌入模型的卡片、预览和说明）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`update`（更新卡片的每一步，桌面外壳的命令是假的）、`combined`（测速和调参碰上自动卸载、内存不足和退出）、`onboarding`（引导只在新安装时出现、每一步、跳过、稍后再说、接着上次、重新打开；`startModeld({ fresh: true })` 让 modeld 自己生成配置）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
 
 ## 客户端请求回放
 
@@ -279,7 +280,9 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 
 `tools/smoke/upgrade.sh` 用真的旧版 modeld（默认自动构建 v1.1.1）走一遍“旧版写配置 → 当前版本读写 → 旧版再启动 → 模拟更新版本的文件”。`crates/lmm-core/tests/fixtures/config-1.1/` 是 1.1.1 写出的配置目录（路径和密钥换成了占位符），单元测试检查当前版本能读并原样保存。
 
-界面偏好（主题、局域网迁移提示是否已显示）保存在 settings.json 的 `ui` 里，不再只放在网页的 localStorage：WebView 的存储跟着安装身份（bundle id）走，换 id 或重装会丢（1.2 换 id 时由 `identity.rs` 把旧存储复制过来）。页面仍把主题缓存在 localStorage，首屏不闪；状态返回后以管理器保存的为准，旧页面只在 localStorage 里的主题会保存一次。
+界面偏好（主题、局域网迁移提示是否已显示、首次使用引导）保存在 settings.json 的 `ui` 里，不再只放在网页的 localStorage：WebView 的存储跟着安装身份（bundle id）走，换 id 或重装会丢（1.2 换 id 时由 `identity.rs` 把旧存储复制过来）。页面仍把主题缓存在 localStorage，首屏不闪；状态返回后以管理器保存的为准，旧页面只在 localStorage 里的主题会保存一次。
+
+首次使用引导的状态是 `ui.onboarding`。`load_config` 生成 config.toml 时，如果配置目录里也没有 settings.json 等任何一个程序写的文件，就先把它存成 `pending`；用户走完或跳过引导后变成 `done`。没有这个字段的是引导出现之前就装好的，界面不会自动弹出。只删掉 config.toml 不算新安装。引导走到第几步只记在网页的 localStorage 里，丢了就从第一步开始。
 
 | 文件 | 内容 | 谁写 |
 | --- | --- | --- |

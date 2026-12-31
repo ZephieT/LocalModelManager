@@ -144,7 +144,8 @@ function renderEmpty(panel, query) {
     <h2>${header}</h2>
     <p>${message}</p>
     <div class="row"><a class="btn primary" href="#folders">添加模型目录</a>
-      <a class="btn" href="#engines">${installed.length ? "管理引擎" : "设置推理引擎"}</a></div>
+      <a class="btn" href="#engines">${installed.length ? "管理引擎" : "设置推理引擎"}</a>
+      <button type="button" class="btn" data-onboarding-open="">打开引导</button></div>
     <div class="welcome-engine">${installed.length
       ? `<i class="dot ready"></i>已检测到 ${esc(installed.join("、"))}`
       : discovered.length
@@ -297,8 +298,7 @@ async function loadModel(id, params, opts = {}) {
 }
 
 $("#search").addEventListener("input", renderModels);
-$("#rescan").addEventListener("click", async () => {
-  $("#rescan").disabled = true;
+async function rescanAll() {
   try {
     await api("/lmm/rescan", { body: {} });
     await tick();
@@ -308,5 +308,9 @@ $("#rescan").addEventListener("click", async () => {
     toast("检测完成");
   }
   catch (e) { toast(e.message); }
+}
+$("#rescan").addEventListener("click", async () => {
+  $("#rescan").disabled = true;
+  await rescanAll();
   $("#rescan").disabled = false;
 });
