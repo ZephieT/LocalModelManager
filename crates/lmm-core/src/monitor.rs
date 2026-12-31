@@ -530,14 +530,19 @@ fn walk_text_and_images(v: &Value, ascii: &mut u64, other: &mut u64, images: &mu
             if let Some(arr) = o.get("images").and_then(Value::as_array) {
                 *images = images.saturating_add(arr.len() as u32);
             }
+            let tool_use = o.get("type").and_then(Value::as_str) == Some("tool_use");
             for (k, x) in o {
-                // Images and other base64 payloads aren't text.
-                if matches!(k.as_str(), "text" | "content" | "prompt" | "system" | "input" | "messages" | "instructions" | "arguments") {
-                    walk_text_and_images(x, ascii, other, images);
-                } else if k == "tool_calls" {
+                // The model reads a call's arguments as JSON, whatever their names.
+                if k == "tool_calls" || (tool_use && k == "input") {
                     if let Ok(raw) = serde_json::to_string(x) {
                         count_chars(&raw, ascii, other);
                     }
+                // Images and other base64 payloads aren't text.
+                } else if matches!(
+                    k.as_str(),
+                    "text" | "content" | "prompt" | "system" | "input" | "messages" | "instructions" | "arguments" | "output"
+                ) {
+                    walk_text_and_images(x, ascii, other, images);
                 }
             }
         }
@@ -1532,6 +1537,24 @@ mod tests {
         assert_eq!(anthropic.tool_count, 1);
         assert_eq!(anthropic.image_count, 1);
         assert!(anthropic.history_tokens > 0);
+    }
+
+    /// In an agent's conversation nearly everything is tool calls and their results.
+    #[test]
+    fn tool_calls_and_results_count_toward_the_history() {
+        let long = "x".repeat(4000);
+        let bodies = [
+            json!({"input": [{"type": "function_call_output", "call_id": "c", "output": long}]}),
+            json!({"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_text", "text": long}]}]}),
+            json!({"input": [{"type": "function_call", "name": "write", "arguments": long}]}),
+            json!({"messages": [{"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "bash", "input": {"command": long}}]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": long}]}]}),
+            json!({"messages": [{"role": "assistant", "tool_calls": [{"id": "c", "function": {"name": "bash", "arguments": long}}]}]}),
+        ];
+        for body in bodies {
+            let tokens = analyze_prompt(&body).history_tokens;
+            assert!((1000..1100).contains(&tokens), "{tokens} for {}", body.to_string().replace(&long, "…"));
+        }
     }
 
     #[test]
