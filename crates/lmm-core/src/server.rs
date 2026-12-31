@@ -3425,6 +3425,7 @@ async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: 
     match mgr.arrange(&id, &params, 0, budget).await {
         Ok(crate::manager::side::Arrangement { spec, est, leaving, note, .. }) => Json(json!({
             "engine": spec.engine_id, "command_line": spec.command_line(),
+            "context": spec.context,
             "est_memory_bytes": est, "required_bytes": spec.required_bytes(), "budget_bytes": budget,
             "pressure_limited": admission.pressure_limited,
             "other_programs": admission.others, "other_programs_bytes": admission.other_bytes,

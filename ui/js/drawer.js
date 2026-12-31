@@ -372,6 +372,12 @@ function renderParams() {
         warning.className = "warn-line";
         warning.textContent = gpuHint(r.gpu);
         $("#est").append(warning);
+        const ctxInput = form.elements.p_ctx_size;
+        // The advice holds for the context shown now. An automatic one would grow into the
+        // room this frees and be over the budget again.
+        const keepContext = () => {
+          if (ctxInput && (!ctxInput.value || ctxInput.value === "auto") && r.context) ctxInput.value = r.context;
+        };
         const cacheInput = form.elements.p_cache_type;
         if (cacheInput && r.gpu.suggested_cache_type) {
           const applyCache = document.createElement("button");
@@ -382,11 +388,11 @@ function renderParams() {
             cacheInput.value = r.gpu.suggested_cache_type;
             const fa = form.elements.p_flash_attn;
             if (fa && (!fa.value || fa.value === "off")) fa.value = "on";
+            keepContext();
             preview();
           };
           warning.append(" ", applyCache);
         }
-        const ctxInput = form.elements.p_ctx_size;
         if (ctxInput && r.gpu.suggested_ctx) {
           const applyCtx = document.createElement("button");
           applyCtx.type = "button";
@@ -401,7 +407,7 @@ function renderParams() {
           apply.type = "button";
           apply.className = "btn small";
           apply.textContent = "填入建议层数";
-          apply.onclick = () => { input.value = r.gpu.suggested_layers; preview(); };
+          apply.onclick = () => { input.value = r.gpu.suggested_layers; keepContext(); preview(); };
           warning.append(" ", apply);
         }
       }
