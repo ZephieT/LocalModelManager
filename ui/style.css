@@ -491,7 +491,13 @@ button.usage-name:hover { text-decoration: underline; }
 /* First-run guide: layout only, inside the add-engine wizard's box */
 #onboarding-box:focus, #wizard-box:focus, .onb-step:focus { outline: none; }
 .onb-step { margin: 0 0 4px; font-size: 16px; }
+/* The scrollbar gets a lane beside the cards, and the text starts where the heading does. */
+.onb-body { margin: 0 -12px 0 -2px; padding-right: 12px; }
 .onb-body p { margin: 8px 0 12px; }
+.onb-tools { margin: 12px 0 4px; }
+.onb-main .tag { margin-left: 4px; }
+/* The highlight goes under the text, or it washes out the heading once the body scrolls. */
+#onboarding-box::before, #drawer-panel::before { z-index: -1; }
 .onb-row { display: flex; gap: 12px; align-items: center; padding: 10px 14px; margin: 8px 0; }
 .onb-row .btn, .onb-trial .btn { flex: none; }
 .onb-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
