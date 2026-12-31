@@ -205,6 +205,11 @@ async fn copy_url(app: AppHandle, mgr: Arc<Manager>) {
 /// watched in `notify.rs`.
 async fn load(app: AppHandle, mgr: Arc<Manager>, id: String) {
     let title = format!("没有加载 {}", tray::shorten(&id));
+    // The page's button is refused as well: the model would be stopped again in a moment.
+    if mgr.gate.is_closed() {
+        tell(&app, &title, "应用正要重启安装更新，请稍后再试。");
+        return;
+    }
     if exceeds_video_memory(&mgr, &id).await {
         tell(&app, &title, "按估算，它放不进显卡的专用显存，会很慢。可以打开窗口，按那里的建议调整后再加载。");
         return;
@@ -332,6 +337,10 @@ pub fn reason(message: &str) -> &'static str {
 
 /// Says what didn't work and offers the window. Returns at once.
 pub fn tell(app: &AppHandle, title: &str, text: &str) {
+    // A load that was waiting is refused because the app ends, which the user asked for.
+    if crate::quitting(app) {
+        return;
+    }
     let handle = app.clone();
     dialog(app, title, text, "打开窗口", "知道了").show(move |open| {
         if open {
