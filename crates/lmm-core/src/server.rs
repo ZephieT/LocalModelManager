@@ -2876,6 +2876,7 @@ struct SettingsBody {
 struct UiPatch {
     theme: Option<String>,
     lan_migrated: Option<bool>,
+    onboarding: Option<String>,
 }
 
 /// Settings the app can change; saved to settings.json beside config.toml.
@@ -2905,6 +2906,12 @@ async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) ->
         }
         if let Some(done) = ui.lan_migrated {
             s.ui.lan_migrated = done;
+        }
+        if let Some(onboarding) = ui.onboarding {
+            if !matches!(onboarding.as_str(), "pending" | "done") {
+                return err(StatusCode::BAD_REQUEST, "onboarding must be pending or done");
+            }
+            s.ui.onboarding = Some(onboarding);
         }
     }
     if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
@@ -3906,6 +3913,29 @@ mod tests {
         use tower::ServiceExt;
         req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 50000))));
         app.clone().oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_first_run_guide_is_finished_through_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("settings.json"), r#"{"ui":{"onboarding":"pending","accent":"teal"}}"#).unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let app = router(mgr.clone());
+        let put = |ui: Value| {
+            axum::http::Request::put("/lmm/settings")
+                .header("host", format!("127.0.0.1:{}", crate::config::DEFAULT_GATEWAY_PORT))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "ui": ui }).to_string()))
+                .unwrap()
+        };
+        assert_eq!(local_call(&app, put(json!({"onboarding": "later"}))).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(config::load_settings(temp.path()).unwrap().ui.onboarding.as_deref(), Some("pending"));
+        let (status, v) = body(local_call(&app, put(json!({"onboarding": "done"}))).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["ui"]["onboarding"], "done");
+        let saved = config::load_settings(temp.path()).unwrap();
+        assert_eq!(saved.ui.onboarding.as_deref(), Some("done"));
+        assert_eq!(saved.ui.extra["accent"], "teal", "fields from a newer version stay");
     }
 
     #[tokio::test]
