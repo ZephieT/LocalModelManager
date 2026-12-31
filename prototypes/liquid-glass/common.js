@@ -54,7 +54,7 @@
 
   const act = (m, name, id, cls, inner, label) => `<button class="btn ${cls}" data-act="${name}" data-id="${esc(id)}" title="${label}" aria-label="${label}">${inner}</button>`;
   const list = () => { const s = $("#search").value.trim().toLowerCase(); return models.filter((m) => !m.is_draft && (!s || (m.id + m.display_name).toLowerCase().includes(s))).sort((a, b) => !!b.instance - !!a.instance || (a.embedding - b.embedding) || a.id.localeCompare(b.id)); };
-  const mood = (i) => i.state === "loading" ? "正在加载" : i.state === "failed" ? "加载失败" : i.active ? "正在生成" : "空闲";
+  const mood = (i) => i.state === "loading" ? "正在加载" : i.state === "failed" ? "加载失败" : i.active ? "正在回答" : "空闲";
   const dot = (i) => `<i class="dot ${i.state}"></i>`;
   const boxed = (m, size) => art(m).replace('class="mark" style="', `class="mark" style="inset:0;display:grid;place-items:center;font-size:${size}px;`);
 
@@ -68,6 +68,7 @@
   }
   const fill = () => document.querySelectorAll("[data-tps]").forEach((el) => { const i = models.find((m) => m.id === el.dataset.tps)?.instance; el.textContent = i?.last_gen_tps ? fmtTps(i.last_gen_tps) : "–"; });
 
+  let washed = null;
   const CARD = window.modelCards?.({ icon, act, mood, dot, PLAY });
   const views = {
     b() {
@@ -79,20 +80,22 @@
       if (!dock) {
         dock = document.createElement("div"); dock.className = "dock lg hidden"; $("main").append(dock);
         dock.addEventListener("click", async (e) => {
-          const b = e.target.closest("button"); if (!b) return;
+          const b = e.target.closest("button[data-act]"); if (!b) return;
           if (b.dataset.act === "unload") { await unloadModel(b.dataset.id); return tick(); }
           openDrawer(b.dataset.id, b.dataset.act === "open" ? "params" : "monitor");
         });
       }
-      if (!m) { if (!dock.classList.contains("hidden") && !dock.leaving) { dock.leaving = true; window.LMMotion ? LMMotion.leave(dock, () => { dock.leaving = false; dock.classList.add("hidden"); }) : dock.classList.add("hidden"); } dock.model = null; return; }
+      if (m && washed !== m.id) {
+        washed = m.id; const amb = document.createElement("div"); amb.className = "amb"; if (CARD) amb.style.background = CARD.wash(m); else amb.style.backgroundImage = cover(m);
+        const old = [...document.querySelectorAll(".amb")]; $(".backdrop").append(amb);
+        if (window.LMMotion) LMMotion.swap(amb, old); else old.forEach((o) => o.remove());
+      }
+      if (!m || CARD?.hides?.()) { if (!dock.classList.contains("hidden") && !dock.leaving) { dock.leaving = true; window.LMMotion ? LMMotion.leave(dock, () => { dock.leaving = false; dock.classList.add("hidden"); }) : dock.classList.add("hidden"); } dock.model = null; return; }
       const i = m.instance, was = dock.model;
       if (was !== m.id) {
         dock.model = m.id; if (CARD) dock.style.setProperty("--h", CARD.hue(m));
         dock.innerHTML = `<div class="pic">${CARD ? CARD.pic(m) : art(m)}</div><div class="who"><b>${esc(m.display_name)}</b><span></span></div>
           <div class="num"><b data-tps="${esc(m.id)}"></b><br>tok/s</div><i class="sep"></i>${act(m, "monitor", m.id, "", icon("pulse"), "监控")}${act(m, "open", m.id, "", icon("tune"), "调参")}${act(m, "unload", m.id, "", icon("eject"), "卸载")}`;
-        const amb = document.createElement("div"); amb.className = "amb"; if (CARD) amb.style.background = CARD.wash(m); else amb.style.backgroundImage = cover(m);
-        const old = [...document.querySelectorAll(".amb")]; $(".backdrop").append(amb);
-        if (window.LMMotion) LMMotion.swap(amb, old); else old.forEach((o) => o.remove());
         const wasHidden = dock.classList.contains("hidden"); dock.classList.remove("hidden");
         if (wasHidden) window.LMMotion?.appear(dock);
       }
@@ -101,7 +104,7 @@
       const ring = $(".ringing", dock);
       if (i.state === "loading" && !ring) $(".pic", dock).insertAdjacentHTML("beforeend", '<svg class="ringing" viewBox="0 0 54 54"><circle cx="27" cy="27" r="25.7" pathLength="100"/></svg>');
       if (i.state !== "loading" && ring) { ring.remove(); window.LMMotion?.pulse(dock); }
-      fill(); refractAll();
+      CARD?.after?.(); fill(); refractAll();
     },
   };
   renderModels = views[V]; // the page scripts call this global after every refresh
@@ -117,10 +120,13 @@
     const map = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><defs><linearGradient id="x"><stop stop-color="#f00"/><stop offset="1" stop-color="#000"/></linearGradient><linearGradient id="y" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#00f"/><stop offset="1" stop-color="#000"/></linearGradient><filter id="s"><feGaussianBlur stdDeviation="${rim / 2.6}"/></filter></defs><rect width="100%" height="100%" fill="#000"/><rect width="100%" height="100%" rx="${r}" fill="url(#x)"/><rect width="100%" height="100%" rx="${r}" fill="url(#y)" style="mix-blend-mode:screen"/><rect x="${rim / 1.6}" y="${rim / 1.6}" width="${w - rim * 1.25}" height="${h - rim * 1.25}" rx="${Math.max(2, r - rim / 1.6)}" fill="#800080" filter="url(#s)"/></svg>`;
     let defs = $("#refraction"); if (!defs) { document.body.insertAdjacentHTML("beforeend", '<svg id="refraction" width="0" height="0" style="position:absolute" color-interpolation-filters="sRGB"></svg>'); defs = $("#refraction"); }
     defs.insertAdjacentHTML("beforeend", `<filter id="${id}" x="0" y="0" width="${w}" height="${h}" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse"><feImage href="data:image/svg+xml,${encodeURIComponent(map)}" x="0" y="0" width="${w}" height="${h}" result="m"/><feDisplacementMap in="SourceGraphic" in2="m" scale="46" xChannelSelector="R" yChannelSelector="B"/></filter>`);
-    el.style.backdropFilter = `url(#${id}) blur(${el.matches(".dock") ? 3 : 5}px) saturate(200%) brightness(var(--g-lum))`;
+    el.style.backdropFilter = `url(#${id}) blur(${el.matches(".dock") ? (document.querySelector(".k2") ? 9 : 3) : 5}px) saturate(200%) brightness(var(--g-lum))`;
   }
   function refractAll() { if (chromium) requestAnimationFrame(() => document.querySelectorAll(".solid .none, html:not(.solid) .lg:not(.drawer-panel):not(.modal-box):not(.ask-box):not(.toast):not(.sidebar)").forEach(refract)); }
   window.refractAgain = () => { seen.clear(); refractAll(); };
   addEventListener("resize", refractAll);
   setTimeout(refractAll, 600);
+  // The page bound its own drawing function to the search box before this script replaced it.
+  document.addEventListener("input", (e) => { if (e.target.id === "search") { e.stopImmediatePropagation(); renderModels(); } }, true);
+  if (models.length) renderModels(); // the first answer may have arrived before this script
 })();

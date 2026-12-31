@@ -25,11 +25,11 @@ const ALL = {
   gpt: () => row("gpt-oss-20b", "gpt-oss 20B", "gguf", "MXFP4", 12.8, 15.7, 71.8, { ...thinks, last: 3 }),
   gemma9: () => row("gemma-4-9b", "Gemma 4 9B", "gguf", "Q8_0", 9.8, 12.1, 58.3, { ...sees, last: 6 }),
   llama70: () => row("llama-3.3-70b", "Llama 3.3 70B", "gguf", "Q4_K_M", 39.6, 45.9, 11.6, { last: 21 }),
-  small: () => row("mistral-small-24b", "Mistral Small 24B", "gguf", "Q5_K_M", 15.6, 18.9, 39.5, { ...sees, last: 9 }),
+  small: () => row("mistral-small-24b", "Mistral Small 24B", "gguf", "Q5_K_M", 15.6, 18.9, 39.5, { ...sees, last: 5, slow: true }),
   phi: () => row("phi-4-14b", "Phi 4 14B", "gguf", "Q6_K", 11.2, 13.6, null),
   nemo: () => row("mistral-nemo-12b", "Mistral Nemo 12B", "gguf", "Q6_K", 9.4, 11.7, 47.1, { last: 30 }),
   qwen8: () => row("qwen4-8b", "Qwen4 8B", "mlx", "8bit", 8.6, 10.6, 112.5, { ...thinks, draft_candidates: ["d"], last: 2 }),
-  coder: () => row("qwen4-coder-30b", "Qwen4 Coder 30B", "mlx", "6bit", 24.8, 29.7, 63.9, { last: 4 }),
+  coder: () => row("qwen4-coder-30b", "Qwen4 Coder 30B", "mlx", "6bit", 24.8, 29.7, 63.9, { last: 4, tuned: 18, ctx: 131072 }),
 };
 const SETS = {
   3: () => [ALL.qwen30(), ALL.gemma27(), ALL.bge()],
@@ -53,9 +53,12 @@ const SETS = {
     row("mistral-small-24b-q8", "Mistral Small 24B", "gguf", "Q8_0", 25.1, 29.4, 25.2, { ...sees, last: 9 }),
     row("phi-4-mini", "Phi 4 mini 3.8B", "gguf", "Q8_0", 4.1, 5.6, 121.9, { last: 44 }),
     row("nomic", "nomic-embed-text v1.5", "gguf", "F16", 0.26, 0.4, null, { embedding: true })],
-  states: () => [ALL.qwen30(), ALL.bge(),
+  // A new install: everything was found on disk, nothing has run yet.
+  fresh: () => Object.values(ALL).map((f) => Object.assign(f(), { instance: null, avg: null, last: null, tuned: null, slow: false, pinned: false, shared: false })),
+  states: () => [Object.assign(ALL.qwen30(), { diag: true }), ALL.bge(),
+    row("drive", "Qwen4 VL 32B", "gguf", "Q4_K_M", 19.8, 24.0, 29.3, { ...sees, last: 18, missing: true }),
     Object.assign(ALL.coder(), { instance: instance("qwen4-coder-30b", "splash", 18102, 29.7, { state: "loading" }) }),
-    Object.assign(ALL.nemo(), { instance: instance("mistral-nemo-12b", "llamacpp", 18103, 11.7, { state: "failed", detail: "error: failed to allocate buffer, out of memory" }) }),
+    Object.assign(ALL.nemo(), { ctx: 131072, instance: instance("mistral-nemo-12b", "llamacpp", 18103, 11.7, { state: "failed", detail: "error: failed to allocate buffer, out of memory" }) }),
     ALL.gemma27(), ALL.llama70(), ALL.glm(), ALL.phi(),
     row("custom", "Yi-Coder-9B-Chat-exl2-community-merge-final-v3", "gguf", "Q5_K_S", 6.1, 7.9, null, { engines: ["exllama"] }),
     row("study", "Qwen4 72B", "remote", null, 0, 0, 24.1, { external: true, repo: "书房的电脑", instance: instance("study", "remote", null, 0, { managed: false }), ...thinks, last: 1 })],
@@ -95,9 +98,18 @@ const json = (data, code = 200) => new Response(JSON.stringify(data), { status: 
 const changed = () => push({ code: "models_changed" });
 let tokens = 386;
 function drift() { // a running model's numbers move a little on every read
-  for (const m of models) if (m.instance?.active) m.instance.last_gen_tps = +(m.base + Math.sin(Date.now() / 2300) * 3.1 + Math.random()).toFixed(1);
+  for (const m of models) if (m.instance?.active) m.instance.last_gen_tps = +(m.base * (m.diag ? .69 : 1) + Math.sin(Date.now() / 2300) * 3.1 + Math.random()).toFixed(1);
 }
-const settle = () => models.forEach((m) => (m.base = m.avg || 42));
+// What the request log, the saved settings and the tuning history would say about each model.
+const COUNTS = { 0: 212, 1: 96, 2: 41, 3: 38, 4: 33, 5: 20, 6: 17, 8: 12, 9: 14, 12: 9, 14: 8, 16: 6, 18: 5, 21: 4, 25: 3, 30: 2 };
+function enrich(m) {
+  let s = 11; for (const c of m.id) s = (s * 31 + c.charCodeAt(0)) % 9973;
+  const r = () => (s = (s * 137 + 71) % 9973) / 9973;
+  m.ctx ??= 65536; m.ctxMax ??= /qwen|llama|gpt/.test(m.id) ? 262144 : 131072; m.ttft ??= Math.round(180 + m.est / GiB * 17 + r() * 90);
+  m.count ??= m.last == null ? 0 : COUNTS[m.last] ?? 0;
+  if (m.avg && !m.external && !m.hist && m.count > 7) m.hist = Array.from({ length: Math.min(24, m.count) }, (_, i) => m.avg * (1 + (r() - .5) * .16) * (m.slow && i > Math.min(24, m.count) - 6 ? .64 : 1));
+}
+const settle = () => models.forEach((m) => { m.base = m.avg || 42; enrich(m); });
 settle();
 window.mockSet = (n) => { models = SETS[n](); settle(); changed(); };
 

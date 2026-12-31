@@ -13,12 +13,12 @@ await writeFile(path.join(out, "style.css"), css);
 // The app's .bar rule also hits the SVG bars of the speed chart and squashes them to 8px; the prototypes show them right.
 await writeFile(path.join(out, "style-fixed.css"), css.replace("\n.bar {", "\n:where(div).bar {"));
 for (const f of await readdir(path.join(ui, "js"))) await writeFile(path.join(out, "js", f), (await readFile(path.join(ui, "js", f), "utf8")).replaceAll('"/logo.png"', '"logo.png"'));
-for (const f of ["index.html", "common.css", "b.css", "cards.css", "mock.js", "common.js", "cards.js", "motion.js"]) await cp(path.join(here, f), path.join(out, f));
+for (const f of ["index.html", "common.css", "b.css", "cards.css", "boards.css", "mock.js", "common.js", "cards.js", "boards.js", "motion.js"]) await cp(path.join(here, f), path.join(out, f));
 
 const page = (await readFile(path.join(ui, "index.html"), "utf8")).replaceAll(/(href|src)="\/(?!\/)/g, '$1="').replace("<head>", '<head><script src="mock.js"></script>');
-for (const v of ["cells", "type", "family", "cover", "now"]) {
+for (const v of ["desk", "split", "player", "cells", "type", "family", "now"]) {
   let html = page;
-  if (v !== "now") html = html.replace("<html ", `<html data-proto="b" data-card="${v}" `).replace("style.css", "style-fixed.css").replace("</head>", `<link rel="stylesheet" href="common.css"><link rel="stylesheet" href="b.css"><link rel="stylesheet" href="cards.css"></head>`);
-  html = html.replace("</body>", `${v === "now" ? "" : '<script src="cards.js"></script>'}<script src="common.js"></script>${v === "now" ? "" : '<script src="motion.js"></script>'}</body>`);
+  if (v !== "now") html = html.replace("<html ", `<html data-proto="b" data-card="${v}" `).replace("style.css", "style-fixed.css").replace("</head>", `<link rel="stylesheet" href="common.css"><link rel="stylesheet" href="b.css"><link rel="stylesheet" href="cards.css"><link rel="stylesheet" href="boards.css"></head>`);
+  html = html.replace("</body>", `${v === "now" ? "" : '<script src="boards.js"></script><script src="cards.js"></script>'}<script src="common.js"></script>${v === "now" ? "" : '<script src="motion.js"></script>'}</body>`);
   await writeFile(path.join(out, v + ".html"), html);
 }

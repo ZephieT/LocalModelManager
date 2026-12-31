@@ -128,6 +128,17 @@ window.modelCards = ({ icon, act, mood, dot, PLAY }) => {
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
   $("#view-models").addEventListener("scroll", close, { passive: true });
 
+  // Round three draws the list itself and keeps the colours, the ring and the memory preview from here.
+  const board = window.modelBoards?.({ icon, act, mood, dot, PLAY }, { hue, num, kind, can, runnable, fits, budget, icon2, params, go });
+  const bar = {
+    hue,
+    // In the bar: the share of the budget this model holds, as a ring in its own colour.
+    pic: (m) => { const p = Math.min(1, m.est / budget()); return `<svg class="ring" viewBox="0 0 46 46" style="--h:${hue(m)}" role="img" aria-label="占模型内存上限的 ${Math.round(p * 100)}%"><circle cx="23" cy="23" r="18.5"/><circle class="v" cx="23" cy="23" r="18.5" pathLength="100" stroke-dasharray="${(p * 100).toFixed(1)} 100"/></svg><em>${num(m.est)}</em>`; },
+    wash: (m) => `radial-gradient(closest-side, oklch(.68 .19 ${hue(m)}), oklch(.74 .15 ${hue(m) + 40}) 62%, transparent)`,
+    note: (m) => { const at = m.residency?.unload_at; return m.pinned ? "已钉住" : at ? countdown(at) : `占用 ${gb(m.instance.est_memory_bytes)}`; },
+  };
+  if (board) return { ...bar, ...board };
+
   const KEY = { cells: () => `一格是 ${+(budget() / N / GiB).toFixed(1)} GiB，满格是模型内存上限 ${num(budget())} GiB。深色是模型文件，浅色是运行时另外要用的估算。`, type: () => `大字是参数量，量化位数越高笔画越粗。色条是占模型内存上限 ${num(budget())} GiB 的多少。`, family: () => `色条的满格是模型内存上限 ${num(budget())} GiB，同一系列的几份放在一起比。` };
   const key = document.createElement("p"); key.className = "key"; $("#models").before(key);
   return {
@@ -137,10 +148,6 @@ window.modelCards = ({ icon, act, mood, dot, PLAY }) => {
       const names = {}; for (const m of list) names[m.display_name] = (names[m.display_name] || 0) + 1; twins = names;
       list = list.filter((m) => m.instance || fits(m) !== "no").concat(list.filter((m) => !m.instance && fits(m) === "no"));
       $("#models").className = "grid k-" + KIND + (list.length > 16 ? " many" : ""); draw(KIND === "family" ? families(list) : list.map(VIEW[KIND]).join("")); },
-    hue,
-    // In the bar: the share of the budget this model holds, as a ring in its own colour.
-    pic: (m) => { const p = Math.min(1, m.est / budget()); return `<svg class="ring" viewBox="0 0 46 46" style="--h:${hue(m)}" role="img" aria-label="占模型内存上限的 ${Math.round(p * 100)}%"><circle cx="23" cy="23" r="18.5"/><circle class="v" cx="23" cy="23" r="18.5" pathLength="100" stroke-dasharray="${(p * 100).toFixed(1)} 100"/></svg><em>${num(m.est)}</em>`; },
-    wash: (m) => `radial-gradient(closest-side, oklch(.68 .19 ${hue(m)}), oklch(.74 .15 ${hue(m) + 40}) 62%, transparent)`,
-    note: (m) => { const at = m.residency?.unload_at; return m.pinned ? "已钉住" : at ? countdown(at) : `占用 ${gb(m.instance.est_memory_bytes)}`; },
+    ...bar,
   };
 };

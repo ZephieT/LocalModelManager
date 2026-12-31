@@ -120,7 +120,7 @@ const LMMotion = (() => {
   // Loading: the model's picture travels from the list into the bar.
   let flight = null;
   document.addEventListener("click", (e) => {
-    const b = e.target.closest?.('[data-act="load"]:not(.wont)'), pic = b?.closest(".tile, .mc, .fr")?.querySelector(".art, .fly"); if (!pic || still()) return;
+    const b = e.target.closest?.('[data-act="load"]:not(.wont)'), pic = b?.closest(".tile, .mc, .fr, .it, .mid, .one, .pane")?.querySelector(".art, .fly"); if (!pic || still()) return;
     const r = pic.getBoundingClientRect(), copy = pic.cloneNode(true), m = document.querySelector("main").getBoundingClientRect();
     Object.assign(copy.style, { position: "fixed", left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px", margin: 0, zIndex: 40, borderRadius: "14px", pointerEvents: "none", boxShadow: "0 20px 50px -12px rgba(0,0,0,.45)" });
     document.body.append(copy);
