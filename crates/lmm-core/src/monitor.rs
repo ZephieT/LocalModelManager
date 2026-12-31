@@ -545,7 +545,10 @@ fn walk_text_and_images(v: &Value, ascii: &mut u64, other: &mut u64, images: &mu
             }
             for (k, x) in o {
                 // Images and other base64 payloads aren't text.
-                if matches!(k.as_str(), "text" | "content" | "prompt" | "system" | "input" | "messages" | "instructions" | "arguments") {
+                if matches!(
+                    k.as_str(),
+                    "text" | "content" | "prompt" | "system" | "input" | "messages" | "instructions" | "arguments" | "output"
+                ) {
                     walk_text_and_images(x, ascii, other, images);
                 } else if k == "tool_calls" {
                     if let Ok(raw) = serde_json::to_string(x) {
@@ -1545,6 +1548,11 @@ mod tests {
         assert!(openai.tools_tokens > 20);
         assert!(openai.history_tokens > 0);
         assert_eq!(openai.image_count, 1);
+
+        // The Responses API keeps a tool's result in `output`.
+        let call = json!({"type": "function_call", "call_id": "1", "name": "read", "arguments": "{}"});
+        let result = json!({"type": "function_call_output", "call_id": "1", "output": "line of a long file ".repeat(100)});
+        assert!(analyze_prompt(&json!({"input": [call, result]})).history_tokens > 400);
 
         let anthropic = analyze_prompt(&json!({
             "system": [{"type": "text", "text": "System prompt here"}],
