@@ -2,14 +2,14 @@
 """发版前的真机测试：用真的引擎、模型和桌面窗口跑一遍主要功能。只用 Python 标准库，主要给 Mac 用。
 
     cargo build --release --locked -p modeld -p local-model-manager-app
-    python3 tools/smoke/device_test.py              # 全部，约 15 分钟
+    python3 tools/smoke/device_test.py              # 全部，约 17 分钟
     python3 tools/smoke/device_test.py --only 16,17 # 只跑几项，编号见 NAMES
 
 不碰正式配置：配置复制到临时目录，端口用 11600 到 11602，结束时核对原件的校验和并删除副本。
 已装的 app 会先正常退出，结束后重新打开，并重新加载原来加载着的模型。它正在回答请求时不开始。
 不打印任何密钥。结果写到 ~/lmm-device-test/result.md。桌面窗口会弹出来几次，屏幕要亮着、没锁。
 """
-import argparse, contextlib, hashlib, http.client, http.server, json, os, pathlib, platform, queue, re, shutil
+import argparse, contextlib, hashlib, http.client, http.server, json, os, pathlib, platform, plistlib, queue, re, shutil
 import signal, socket, sqlite3, subprocess, sys, threading, time, traceback, urllib.error, urllib.request
 
 MAC = platform.system() == "Darwin"
@@ -34,6 +34,8 @@ PORT, INNER, PORT2, EXT_PORT = 11600, 11601, 11602, 18190
 GIB = 1 << 30
 B = f"http://127.0.0.1:{PORT}"
 T0 = time.time()
+LOGIN = HOME / "Library/LaunchAgents/Local Model Manager.plist"  # the user's own login entry, only compared
+AGENT = f"gui/{os.getuid()}/lmm-device-test"  # where launchd keeps the test's own entry
 results, notes = [], []
 children = []          # processes this script started
 STATE = {}             # what the installed app was doing before
@@ -44,7 +46,8 @@ NAMES = {
     12: "家庭共享上的 Claude Code 请求", 13: "接口和配置版本", 14: "提示缓存的估算", 15: "别的程序里的模型", 16: "切换模型时的启动命令", 17: "自动调参和页面排版",
     18: "取消调参", 19: "调参中途退出", 20: "keep_alive 0", 21: "闲置倒计时和钉住", 22: "换模型时等待", 23: "嵌入接口", 24: "不流式请求的速度", 25: "用量记录",
     32: "嵌入模型和聊天模型同时驻留", 33: "Tailscale 和 IPv6 共享", 34: "配对码", 36: "真的替换应用", 37: "换标识后保留主题",
-    38: "回答到一半时退出", 40: "换模型途中取消请求",
+    38: "回答到一半时退出", 40: "换模型途中取消请求", 41: "登录时自动启动", 42: "菜单栏图标和菜单", 43: "加载失败的通知", 44: "模型库的估算和实际",
+    45: "检查引擎更新",
 }
 
 
@@ -336,17 +339,24 @@ def webui_config(db):
         con.close()
 
 
-def installed_pid():
-    return next((pid for pid, _, c in ps() if c.startswith(A.installed + "/Contents/MacOS/")), None)
+def installed():
+    """(pid, command line) of the installed app, or None."""
+    return next(((pid, c) for pid, _, c in ps() if c.startswith(A.installed + "/Contents/MacOS/")), None)
+
+
+def file_hash(f):
+    return hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else None
 
 
 def prepare():
     STATE["src"] = digest(SRC)
     oc = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "opencode"
     STATE["opencode"] = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in oc.glob("opencode.json*") if p.is_file()}
-    pid = installed_pid()
-    STATE["running"] = bool(pid)
-    if pid:
+    STATE["login"] = file_hash(LOGIN)
+    found = installed()
+    STATE["running"] = bool(found)
+    if found:
+        pid, STATE["hidden"] = found[0], found[1].endswith(" --hidden")
         old = "http://127.0.0.1:11500"
         ms = models(old)
         STATE["ids"] = sorted(ms)
@@ -358,9 +368,12 @@ def prepare():
             sys.exit(f"停下：{busy} 正在回答请求，用户可能在用。什么都没改。")
         STATE["quit"] = True
         app_do(pid, "quit")
-        if not wait(lambda: not installed_pid(), 40):
+        if not wait(lambda: not installed(), 40):
             sys.exit("停下：已装的 app 40 秒内没有退出。")
         wait(lambda: not engines_on(), 20)
+    # A second copy only brings the first one to the front and exits, so none may be left.
+    if not A.no_app and (other := next((c for _, _, c in ps() if re.fullmatch(r"/.*/local-model-manager( --hidden)?", c)), None)):
+        sys.exit(f"停下：另一个位置的管理器在运行，先退出它：{other}")
     left = engines_on()
     if left:
         sys.exit(f"停下：还有引擎进程在跑：{[c[:120] for _, c in left]}")
@@ -964,6 +977,58 @@ def t_rename(p):
         stop(q)
 
 
+def t_library(p):
+    """The page's numbers next to the files and to what a loaded model really takes. One look must not start anything."""
+    unload_all()
+    t = time.time()
+    lib = get("/lmm/library")
+    took = time.time() - t
+    ms, rows = models(), {m["id"]: m for m in lib["models"]}
+    bad = [] if not engines_on() else ["打开模型库启动了引擎"]
+    if missing := [i for i in p.all if i not in rows]:
+        bad.append(f"模型库里没有 {missing}")
+    bad += [f"{i} 大小不同：模型库 {r['size_bytes']}，模型列表 {ms[i]['size_bytes']}" for i, r in rows.items() if i in ms and r["size_bytes"] != ms[i]["size_bytes"]]
+    if not max((r["size_bytes"] for r in rows.values()), default=0) <= lib["total_bytes"] <= sum(r["size_bytes"] for r in rows.values()):
+        bad.append(f"总大小 {lib['total_bytes']} 对不上")
+    check(44, not bad, f"{len(rows)} 个模型一共 {lib['total_bytes'] / GIB:.1f} GiB，大小和模型列表一致，读取用了 {took * 1000:.0f} 毫秒，没有启动引擎", "；".join(bad))
+    notes.append("模型库的判断：" + "，".join(f"{i} {r['fit']['code']}" for i, r in rows.items() if r["fit"]))
+    for mid in dict.fromkeys(i for i in (p.a, p.splash) if i in rows):
+        fit = rows[mid]["fit"]
+        t = time.time() * 1000
+        try:
+            load(mid)
+        except (RuntimeError, SystemError) as e:
+            check(44, fit["level"] != "fits", f"{mid} 没有加载成功，模型库也没有说它装得下（{fit['code']}）", f"模型库说 {mid} 装得下，加载却失败：{e}"[:600])
+            continue
+        s, _, d = chat(mid, n=16)
+        time.sleep(1)
+        held = (get(path_of(mid) + "/monitor").get("process") or {}).get("memory_bytes") or 0
+        used = next(m for m in get("/lmm/library")["models"] if m["id"] == mid)["last_used_ms"] or 0
+        need = fit["needed_bytes"]
+        # The estimate counts on a full context and prompt cache, so it may be well above, but not below.
+        ok = s == 200 and used >= t - 1000 and (not MAC or need is None or held < need * 1.1)
+        check(44, ok, f"{mid}：估算 {(need or 0) / GIB:.1f} GiB（{fit['code']}，上限 {(fit['limit_bytes'] or 0) / GIB:.1f}），刚加载好实测 {held / GIB:.1f} GiB，“上次使用”随请求更新",
+              f"{mid}：估算 {need and need / GIB}，实测 {held / GIB:.1f} GiB，回答 {s}，上次使用 {used}（请求在 {t:.0f}）")
+        unload_all()
+
+
+def t_engine_updates(p):
+    """Asks GitHub once, as the button does. Downloads nothing."""
+    engines = {e["id"]: e for e in get("/lmm/status")["engines"]}
+    s, _, d = call("/lmm/engines/check-updates", {}, timeout=60)
+    if s != 200 or not d["engines"]:
+        return rec(45, "FAIL", f"{s} {str(d)[:300]}")
+    for e in d["engines"]:
+        name = f"{e['id']} 装的是 {e['installed'] or e['version']!r}，最新 {e['latest']}"
+        if e["code"] in ("network", "timeout", "rate_limited", "http_error"):
+            rec(45, "SKIP", f"{e['id']}：没查到（{e['code']}），联网后再跑 --only 45")
+        elif e["code"]:
+            rec(45, "SKIP", f"{name}，说不准有没有新版本（{e['code']}）")
+        else:
+            check(45, e["version"] == engines[e["id"]]["version"] and isinstance(e["newer"], bool) and (e["url"] or "").startswith("https://github.com/"),
+                  f"{name}，{'有新版本' if e['newer'] else '不用更新'}", f"{name}：{e}")
+
+
 def t_other(p):
     unload_all()
     exe = next(e["path"] for e in get("/lmm/status")["engines"] if e["id"] == "llamacpp")
@@ -1176,8 +1241,28 @@ OVER = """(()=>{const out={};for(const s of %s){const e=[...document.querySelect
 out.page=document.documentElement.scrollWidth-innerWidth;out.width=innerWidth;return out})()"""
 
 
-def shell(log="app.log"):
-    return start([binary("local-model-manager")], log, LMM_CONFIG_DIR=T, XDG_CONFIG_HOME=XDG)
+def shell(*args, **env):
+    return start([binary("local-model-manager"), *args], "app.log", **{"LMM_CONFIG_DIR": T, "XDG_CONFIG_HOME": XDG, **env})
+
+
+def quit_app(app, secs=30):
+    if alive(app):
+        with contextlib.suppress(RuntimeError):
+            app_do(app.pid, "quit")
+        if not wait(lambda: not alive(app), secs):
+            stop(app, signal.SIGTERM)
+
+
+def windows(pid, layer=0):
+    """How many windows of a process are on the screen, or None if the system doesn't say. Needs no permission.
+    Icons in the menu bar are in layer 25."""
+    if not MAC:
+        if layer or not shutil.which("xdotool"):
+            return None
+        return len(subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(pid)], capture_output=True, text=True).stdout.split())
+    ok, out = jxa("const all=ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1,0)));"
+                  f"String(all.filter(w=>w.kCGWindowOwnerPID=={pid}&&w.kCGWindowLayer=={layer}).length)")
+    return int(out) if ok and out.isdigit() else None
 
 
 def t_window(p):
@@ -1338,6 +1423,160 @@ def t_quit(p):
                 stop(app, signal.SIGTERM)
 
 
+TRAY = """on run argv
+  tell application "System Events" to tell (first process whose unix id is (item 1 of argv as integer))
+    set icon to menu bar item 1 of menu bar 2
+    ignoring application responses
+      click icon
+    end ignoring
+    delay 1
+    set found to name of menu items of menu 1 of icon
+    perform action "AXCancel" of menu 1 of icon
+  end tell
+  set text item delimiters to linefeed
+  return found as text
+end run"""
+
+
+def tray_menu(pid):
+    """What the menu says, or None. Reading another app's menu needs the Accessibility permission. It is
+    only used when the terminal has it already, because asking would put up a system dialog."""
+    if not MAC or jxa("ObjC.import('ApplicationServices');String($.AXIsProcessTrusted())") != (True, "true"):
+        return None
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        r = subprocess.run(["osascript", "-e", TRAY, str(pid)], capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            return [l for l in r.stdout.splitlines() if l and l != "missing value"]
+        notes.append(f"菜单没读出来：{r.stderr.strip()[:200]}")
+    return None
+
+
+def t_tray(p):
+    """The desktop app with its own gateway: the menu bar, and a load that fails while nobody looks."""
+    set_port(PORT)
+    app = shell()
+    try:
+        if not wait(lambda: get("/lmm/status"), 60):
+            return rec(42, "FAIL", "桌面程序 60 秒内没有起来，看 app.log")
+        if want(42):
+            load(p.a)
+            time.sleep(1.5)
+            icons, menu = windows(app.pid, 25), tray_menu(app.pid)
+            if menu is None:
+                rec(42, "SKIP", ("菜单栏里有图标" if icons else "看不出菜单栏里有没有图标") + f"，菜单内容要看一眼：应有“{p.a} · 运行中”“复制接口地址”“卸载全部模型”，用过别的模型时还有“最近使用”。给终端开辅助功能权限后能自动读")
+            else:
+                loaded = [l for l in menu if l.endswith(" · 运行中") and p.a.startswith(l.rsplit(" · ", 1)[0].split("…")[0])]  # a long name is cut in the middle
+                check(42, bool(loaded) and {"显示窗口", "复制接口地址", "卸载全部模型", "卸载全部模型并退出"} <= set(menu), f"菜单：{menu}")
+            unload_all()
+        if want(43):
+            app_do(app.pid, "hide")
+            time.sleep(1.5)
+            log = T / "logs/app.log"
+            before = log.stat().st_size
+            on = get("/lmm/status")["desktop"]["notify_failures"]
+            # Only in this one load, nothing is saved.
+            call(path_of(p.a) + "/load", {"params": {"extra_args": ["--lmm-device-test-no-such-option"]}})
+            failed = wait(lambda: (models()[p.a]["instance"] or {}).get("state") == "failed", 60)
+            time.sleep(2)
+            said = [l for l in log.read_bytes()[before:].decode("utf-8", "replace").splitlines() if "notification" in l]
+            if not on:
+                rec(43, "SKIP", "这个通知在设置里关着")
+            else:
+                check(43, bool(failed) and not said, "窗口隐藏时有一次加载失败，发通知没有报错。有没有弹出来要看一眼（没装成 .app 的测试程序会显示成“终端”发的）",
+                      f"加载失败了：{bool(failed)}，日志：{said[:3]}")
+            app_do(app.pid, "show")
+            unload_all()
+    finally:
+        quit_app(app)
+
+
+def launchctl(*args):
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True, check=False)
+
+
+def t_login(p):
+    """The page's switch with a home folder of its own, so the real login entries aren't touched. Then the
+    entry it wrote is started once by launchd under another name, without waiting for a real login."""
+    home = T / "login-home"
+    (home / "Library").mkdir(parents=True)
+    entry = home / ("Library/LaunchAgents/Local Model Manager.plist" if MAC else ".config/autostart/Local Model Manager.desktop")
+    set_port(INNER)
+    d = modeld(port=INNER, log="modeld-window.log")
+    set_port(PORT)
+    w = Watch()
+    app = shell(HOME=home, XDG_CONFIG_HOME=home / ".config")
+    text = None
+    try:
+        if not wait(lambda: any(k == "hello" for _, k, _ in w.said), 40):
+            return rec(41, "FAIL", "桌面窗口 40 秒内没有打开页面，看 app.log")
+        ask = lambda name, args="{}": w.js(f"window.__TAURI__.core.invoke('{name}',{args})")
+        was = ask("desktop_state")
+        if isinstance(was, dict) and was["autostart_unavailable"]:
+            return rec(41, "SKIP", f"程序在外接磁盘或安装包里，不能登录时启动（{was['autostart_unavailable']}）")
+        on = ask("desktop_autostart", "{on:true}")
+        text = entry.read_bytes() if entry.exists() else None
+        now = ask("desktop_state")
+        off = ask("desktop_autostart", "{on:false}")
+        states = [x.get("autostart") if isinstance(x, dict) else x for x in (was, now)]
+        ok = states == [False, True] and on is True and off is False and text and not entry.exists()
+    finally:
+        quit_app(app)
+        w.close()
+        stop(d)
+    if text and MAC:
+        plist = plistlib.loads(text)
+        cmd = plist["ProgramArguments"]
+        ok = ok and [plist.get(k) for k in ("RunAtLoad", "ProcessType", "AbandonProcessGroup")] == [True, "Interactive", True]
+    else:
+        cmd = (re.search(rb"(?m)^Exec=(.*)$", text or b"") or [b"", b""])[1].decode().split()
+    ok = ok and cmd[1:] == ["--hidden"] and os.path.realpath(cmd[0]) == os.path.realpath(binary("local-model-manager"))
+    check(41, bool(ok) and file_hash(LOGIN) == STATE["login"], "开关打开后写好登录项，带 --hidden，关掉后删掉；用的是临时的个人目录，真的登录项没动",
+          f"状态 {states}，打开 {on}，关闭 {off}，命令 {cmd}，登录项：{(text or b'').decode('utf-8', 'replace')[:600]}")
+    if ok:
+        start_by_login(plist if MAC else None, cmd)
+
+
+def start_by_login(plist, cmd):
+    if MAC:
+        # A name of its own, and the copied settings instead of the real ones.
+        f = T / "login.plist"
+        f.write_bytes(plistlib.dumps({**plist, "Label": AGENT.rsplit("/", 1)[1], "EnvironmentVariables": {"LMM_CONFIG_DIR": str(T)}}))
+        f.chmod(0o600)
+        r = launchctl("bootstrap", AGENT.rsplit("/", 1)[0], str(f))
+        if r.returncode:
+            return rec(41, "SKIP", f"launchd 没有接受测试用的登录项：{r.stderr.strip()[:200]}")
+        said = launchctl("print", AGENT).stdout
+        pid = int((re.search(r"(?m)^\s*pid = (\d+)", said) or [0, 0])[1])
+        notes.append("launchd 按什么类型运行登录项：" + (re.search(r"spawn type = (.*)", said) or ["", "没有写"])[1])
+    else:
+        pid = start(cmd, "app.log", LMM_CONFIG_DIR=T, XDG_CONFIG_HOME=XDG).pid
+    try:
+        if not wait(lambda: get("/lmm/status"), 60):
+            return rec(41, "FAIL", "按登录项启动后 60 秒内没有起来，看 ~/lmm-device-test/app.log")
+        time.sleep(2)
+        idle = not engines_on()
+        seen = [windows(pid)]
+        for args in (["--hidden"], []):  # the login entry coming late, then the user opening the app
+            second = shell(*args)
+            if not wait(lambda: not alive(second), 20):
+                stop(second, signal.SIGTERM)
+                return rec(41, "FAIL", "第二次打开时没有交给已经在运行的那个")
+            time.sleep(1.5)
+            seen.append(windows(pid))
+        t = time.time()
+    finally:
+        if MAC:
+            launchctl("bootout", AGENT)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    gone = wait(lambda: not any(x == pid and "defunct" not in c for x, _, c in ps()), 40)
+    took = time.time() - t
+    if None in seen:
+        return rec(41, "SKIP", f"系统没有告诉窗口在不在屏幕上，要看一眼：按登录项启动不弹窗口，再点应用图标才出现。退出 {bool(gone)}")
+    check(41, idle and seen[:2] == [0, 0] and seen[2] > 0 and gone and not engines_on(), f"按登录项启动不弹窗口、不加载模型；再启动一次仍不弹；自己打开时窗口出现；注销时 {took:.1f} 秒退出",
+          f"窗口数 {seen}（应为 0、0、1），没有加载模型 {idle}，退出 {bool(gone)}")
+
+
 def t_update(p):
     """The real .app, in a build of its own: from the old identifier's theme to an installed update."""
     cli = subprocess.run(["cargo", "tauri", "--version"], capture_output=True, text=True, cwd=REPO).stdout.strip() if MAC else ""
@@ -1365,6 +1604,8 @@ RESIDUE = [HOME / "Library" / d / "local-model-manager" for d in ("WebKit", "Cac
 
 
 def cleanup():
+    if MAC:
+        launchctl("bootout", AGENT)  # nothing is left of it unless the test was cut short
     for p in children:
         if alive(p):
             stop(p, signal.SIGTERM, 25)
@@ -1380,6 +1621,8 @@ def cleanup():
             bad.append(f"{f.name} 有变化")
     if STATE.get("webui") and webui_config(STATE["webui"][0]) != STATE["webui"][1]:
         bad.append("Open WebUI 设置有变化")
+    if file_hash(LOGIN) != STATE["login"]:
+        bad.append("登录项有变化")
     if MAC:
         # Set for the test build only; the installed app would otherwise open the wrong settings.
         subprocess.run(["launchctl", "unsetenv", "LMM_CONFIG_DIR"], check=False)
@@ -1388,7 +1631,7 @@ def cleanup():
     for d in STATE.get("residue", []):
         shutil.rmtree(d, ignore_errors=True)
     if STATE.get("quit"):
-        subprocess.run(["open", A.installed])
+        subprocess.run(["open", A.installed, *(["--args", "--hidden"] if STATE["hidden"] else [])])
         old = "http://127.0.0.1:11500"
         st = wait(lambda: get("/lmm/status", old), 60)
         if not st:
@@ -1448,6 +1691,8 @@ def main():
             raise RuntimeError("没有放得下的 llama.cpp 模型：" + json.dumps(notes, ensure_ascii=False))
         step([9, 13], t_upgrade, p)
         step([14], t_cache, p)
+        step([44], t_library, p)
+        step([45], t_engine_updates, p)
         step([2, 20], t_autoload_keepalive, p, ev)
         step([16], t_switch, p)
         step([21], t_residency, p, ev)
@@ -1470,6 +1715,8 @@ def main():
         if not A.no_app:
             step([3, 2, 8, 17, 21, 25], t_window, p)
             step([1, 19, 25, 38], t_quit, p)
+            step([42, 43], t_tray, p)
+            step([41], t_login, p)
             step([36, 37], t_update, p)
     except (Exception, SystemExit, KeyboardInterrupt) as e:
         rec(0, "FAIL", f"测试中断：{e!r}"[:700])
