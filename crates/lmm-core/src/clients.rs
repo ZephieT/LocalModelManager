@@ -442,4 +442,15 @@ mod tests {
         assert_eq!(disabled["auto_sync"], false);
         assert!(select_cindy_database(&mgr, None).await.is_ok());
     }
+
+    // The device test runs on a copy of the user's configuration, on another port. A record
+    // copied as it is would make that copy rewrite the real client's settings.
+    #[test]
+    fn the_device_test_leaves_every_sync_record_behind() {
+        let script = include_str!("../../../tools/smoke/device_test.py");
+        let skip = script.lines().find(|l| l.trim_start().starts_with("skip = {")).unwrap();
+        for record in RECORDS {
+            assert!(skip.contains(&format!("\"{record}\"")), "{record}");
+        }
+    }
 }
