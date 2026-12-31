@@ -514,3 +514,18 @@ button.usage-name:hover { text-decoration: underline; }
 /* Desktop app card (system view): layout only */
 .desktop-options { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .desktop-options p { margin: 0 0 6px; }
+#system { grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); }
+/* Two columns: the short cards stack beside the tall one instead of leaving a hole. */
+@media (min-width: 1021px) { #system:has(#desktop-card:not([hidden])) > #recovery + .card { grid-row: span 2; } }
+
+/* Cindy, the third client, takes the full row; lists keep their numbers clear of the scrollbar. */
+#connect > #cindy { grid-column: 1 / -1; }
+.oc-models { padding-right: 12px; }
+.client .db-candidate { padding: 8px 14px; border-radius: 16px; }
+
+/* Narrow windows: the title and the buttons keep to one line, the search box gives way. */
+.topbar h1, .actions .btn { white-space: nowrap; flex: none; }
+.actions { min-width: 0; }
+
+/* The tuning limits read as two groups */
+.tune-count { margin-left: 8px; }
