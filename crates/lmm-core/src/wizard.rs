@@ -46,6 +46,8 @@ pub fn presets() -> Vec<Preset> {
         m.name = "llama.cpp（另一份）".into();
         m.runtimes.clear();
         m.search_dirs.clear();
+        // It may be a fork, which numbers its versions its own way.
+        m.releases = None;
         m.priority = 9;
         out.push(Preset {
             id: "llamacpp-custom".into(),
@@ -124,6 +126,7 @@ pub fn presets() -> Vec<Preset> {
             maps_model_file: false,
             http_stop: None,
             embedding: None,
+            releases: None,
             no_mmap_flags: vec![],
         }),
         examples: vec![],
@@ -396,6 +399,7 @@ mod tests {
         }
         // The llama.cpp copy keeps the flags but not the bundled-runtime search.
         let ll = ps[0].manifest.as_ref().unwrap();
+        assert!(ll.releases.is_none());
         assert!(ll.runtimes.is_empty() && ll.params.iter().any(|p| p.key == "ctx_size"));
     }
 

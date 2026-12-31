@@ -26,7 +26,7 @@
     "allow-update-now",
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://github.com/ZephieT/LocalModelManager/releases/tag/*" }]
+      "allow": [{ "url": "https://github.com/*/*/releases/tag/*" }]
     }
   ]
 }

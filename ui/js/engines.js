@@ -150,6 +150,61 @@ function renderConnection(s) {
       ${source}</div>`;
 }
 
+// What the last check found: { at, rows: { engine id: row } }. Kept until the page is reloaded.
+let engineUpdates = null;
+
+// Why nothing was found out about an engine's newest version.
+const ENGINE_UPDATE_ERRORS = {
+  network: "连不上 GitHub，请检查网络或代理。",
+  timeout: "GitHub 很久没有回应，请稍后再试。",
+  rate_limited: "GitHub 限制了查询次数，请过一小时左右再试。",
+  no_release: "项目没有发布过正式版本，或者仓库已经不在了。",
+  http_error: "GitHub 拒绝了这次查询或暂时出错，请稍后再试。",
+  bad_response: "收到的内容不对，可能被网络登录页或代理拦截了。",
+  bad_repository: "描述文件里的仓库地址不对，应该写成 owner/repo。",
+};
+
+function engineUpdateHtml(row) {
+  if (row.newer === false) return `<span class="muted">已是最新（${esc(row.installed)}）</span>`;
+  const link = row.url ? `<a class="btn small" href="${esc(row.url)}" target="_blank" rel="noopener noreferrer">查看发布页</a>` : "";
+  if (row.newer) return `<span>项目发布了更新的版本：已安装 ${esc(row.installed)}，最新 ${esc(row.latest)}</span>${link}`;
+  if (row.code !== "not_comparable") return `<span class="muted">没查到：${esc(ENGINE_UPDATE_ERRORS[row.code] || "请稍后再试。")}</span>`;
+  const mine = row.installed || row.version;
+  return `<span class="muted">无法比较版本：${mine ? `已安装的是 ${esc(mine)}` : "没读到已安装的版本"}，项目最新的是 ${esc(row.latest)}</span>${link}`;
+}
+
+// Fills the line under each engine. A result is about one version: once the engine
+// reports another, it is dropped.
+function renderEngineUpdates() {
+  document.querySelectorAll("#engines [data-eng-update]").forEach((line) => {
+    const row = engineUpdates?.rows[line.dataset.engUpdate];
+    const shown = !!row && (row.version || "") === line.dataset.version;
+    line.classList.toggle("hidden", !shown);
+    line.innerHTML = shown ? engineUpdateHtml(row) : "";
+    const link = $("a", line);
+    if (link) link.onclick = openReleasePage;
+  });
+}
+
+$("#check-engines").onclick = async (event) => {
+  const button = event.currentTarget;
+  const result = $("#check-engines-result");
+  button.disabled = true;
+  result.textContent = "正在检查…";
+  try {
+    const { engines, checked_at_ms: at } = await api("/lmm/engines/check-updates", { body: {} });
+    engineUpdates = { at, rows: Object.fromEntries(engines.map((e) => [e.id, e])) };
+    const time = new Date(at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+    result.textContent = `${time} 检查过。`
+      + (engines.some((e) => e.newer) ? "用 Homebrew、pip 等工具安装的引擎，安装包可能比项目发布得晚，暂时升不到最新。" : "");
+    renderEngineUpdates();
+  } catch {
+    result.textContent = "没有检查成功，请稍后再试。";
+  } finally {
+    button.disabled = false;
+  }
+};
+
 async function renderEngines() {
   const [r, rem] = await Promise.all([api("/lmm/engines"), api("/lmm/remotes").catch(() => ({ servers: [] }))]);
   const rows = r.status.map((e) => {
@@ -169,9 +224,12 @@ async function renderEngines() {
         ${!user && e.supported_here ? `<button class="btn small ${e.installed ? "" : "primary"}" data-eng-path="${esc(e.id)}">设置路径</button>` : ""}
         <button class="btn small" data-eng-edit="${esc(e.id)}">${user ? "修改" : "自定义"}</button>
         ${user ? `<button class="btn small danger" data-eng-del="${esc(e.id)}">删除</button>` : ""}
-      </div></div>`;
+      </div>
+      <div class="row small engine-update hidden" data-eng-update="${esc(e.id)}" data-version="${esc(e.version || "")}"></div></div>`;
   }).join("");
   $("#engines").innerHTML = rows || `<p class="muted">暂无引擎</p>`;
+  $("#engine-updates").classList.toggle("hidden", !(r.installed || []).some((e) => e.releases));
+  renderEngineUpdates();
   const servers = rem.servers || [];
   const programs = r.discovered || [];
   const list = $("#discovered");

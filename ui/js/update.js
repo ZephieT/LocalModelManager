@@ -32,12 +32,13 @@ const updateSay = (text) => { $("#update-result").textContent = text; };
 const updateShow = (el, on) => el.classList.toggle("hidden", !on);
 
 // The native window opens no new windows, so a release page goes to the default browser.
-updateLink.onclick = (event) => {
+function openReleasePage(event) {
   const openUrl = window.__TAURI__?.opener?.openUrl;
   if (!openUrl || !event.currentTarget.href) return;
   event.preventDefault();
   openUrl(event.currentTarget.href).catch(() => toast("无法打开浏览器，请到 GitHub 的 Releases 页面查看新版本。", 6000));
-};
+}
+updateLink.onclick = openReleasePage;
 
 // Offers one step; null hides the button.
 function offerUpdateStep(label, run) {

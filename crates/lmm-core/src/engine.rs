@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::config::{AppConfig, LoadParams};
 use crate::detect::{CatalogEntry, ModelFormat};
+use crate::engine_updates::Releases;
 use crate::prompt_cache::{CacheRule, PromptCache};
 
 pub(crate) const BUILTIN: &[(&str, &str)] =
@@ -78,6 +79,9 @@ pub struct EngineManifest {
     /// How to start the engine for a model that turns texts into vectors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<EmbeddingSpec>,
+    /// Where the project publishes new versions, for the check the user can ask for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases: Option<Releases>,
 }
 
 /// What an engine needs to serve an embedding model.
@@ -1822,6 +1826,9 @@ pub fn validate_manifest(text: &str) -> Result<EngineManifest> {
     if m.http_stop.as_ref().is_some_and(|s| !s.path.starts_with('/')) {
         bail!("http_stop.path must start with /");
     }
+    if let Some(releases) = &m.releases {
+        releases.validate()?;
+    }
     Ok(m)
 }
 
@@ -2019,6 +2026,20 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         }
         let example = include_str!("../../../engines/examples/mlx-lm.toml.example");
         validate_manifest(example).unwrap();
+    }
+
+    #[test]
+    fn releases_are_optional_and_checked_when_saved() {
+        for (name, text) in BUILTIN {
+            assert!(validate_manifest(text).unwrap().releases.is_some(), "{name}");
+        }
+        let text = include_str!("../../../engines/examples/mlx-lm.toml.example");
+        assert_eq!(validate_manifest(text).unwrap().releases, None);
+        let with = |table: &str| validate_manifest(&format!("{text}\n[releases]\n{table}"));
+        // Fields of a newer version are ignored.
+        assert!(with("github = \"ml-explore/mlx-lm\"\nfuture = 1").is_ok());
+        assert!(with("github = \"https://example.com/a/b\"").is_err());
+        assert!(with("github = \"a/b\"\nbuild_tag = \"b/\"").is_err());
     }
 
     #[test]

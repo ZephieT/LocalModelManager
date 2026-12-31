@@ -2,7 +2,7 @@
 // OpenAI-compatible service, the program path form, and the drawer's speed test.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { chmod, copyFile, readFile, readdir } from "node:fs/promises";
+import { chmod, copyFile, readFile, readdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -426,5 +426,134 @@ test("the speed test on a loaded model shows the generation speed", async () => 
   } finally {
     page.close();
     await unloadAll();
+  }
+});
+
+// Adds an engine whose program only prints a version.
+async function addEngine(root, id, version, extra = "") {
+  const program = path.join(root, `${id}-program`);
+  await writeFile(program, `#!/bin/sh\necho '${version}'\n`);
+  await chmod(program, 0o755);
+  await writeFile(
+    path.join(root, `engines/${id}.toml`),
+    `id = "${id}"\nname = "Engine ${id}"\nexecutable = "${id}-program"\nsearch_dirs = [${JSON.stringify(root)}]\nformats = ["gguf"]\n` +
+      `health_path = "/health"\nargs = ["{model_path}", "--port", "{port}"]\n${extra}`,
+  );
+}
+const rescan = (base) => fetch(base + "/lmm/rescan", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+
+test("the engine update check runs only when asked and says what it found for each engine", async () => {
+  const own = await startModeld();
+  const page = await openPage(own.base, { hash: "#engines" });
+  const line = (id) => page.$(`[data-eng-update="${id}"]`);
+  const said = (id) => (line(id).classList.contains("hidden") ? null : line(id).textContent);
+  const link = (id) => line(id).querySelector("a")?.href;
+  try {
+    await page.waitFor(() => page.text("#engines").includes("Fake engine"));
+    assert.ok(!page.visible("#engine-updates"), "no installed engine names its releases");
+
+    const releases = '[releases]\ngithub = "owner/repo"\nbuild_tag = "b"\n';
+    const engines = { newer: "version: 13005 (0a069810e)", current: "Splash 1.7.7", odd: "version <b>today</b>", failed: "Splash 1.7.7", strange: "Splash 1.7.7" };
+    for (const [id, version] of Object.entries(engines)) await addEngine(own.root, id, version, releases);
+    assert.equal((await rescan(own.base)).status, 200);
+
+    const url = (tag) => `https://github.com/owner/repo/releases/tag/${tag}`;
+    const row = (id, over) => ({ id, version: engines[id], installed: "1.7.7", latest: null, newer: null, url: null, code: null, ...over });
+    const at = new Date(2026, 0, 2, 13, 5).getTime();
+    const answers = [
+      () => Response.json({ error: { message: "raw", code: "x" } }, { status: 500 }),
+      () => Response.json({
+        checked_at_ms: at,
+        engines: [
+          row("newer", { installed: "b13005", latest: "b13120", newer: true, url: url("b13120") }),
+          row("current", { latest: "1.7.7", newer: false, url: url("1.7.7") }),
+          row("odd", { installed: null, latest: "<i>1.9.3</i>", code: "not_comparable", url: url("1.9.3") }),
+          row("failed", { code: "rate_limited" }),
+          row("strange", { code: "a_new_code" }),
+        ],
+      }),
+    ];
+    let asked = 0;
+    const real = page.window.fetch;
+    page.window.fetch = async (path, init) => {
+      if (String(path) !== "/lmm/engines/check-updates") return real(path, init);
+      asked += 1;
+      assert.equal(init.method, "POST");
+      return answers.shift()();
+    };
+    await page.window.eval("renderEngines()");
+    assert.ok(page.visible("#engine-updates"));
+    assert.match(page.text("#check-engines-result"), /点了才会联网/);
+    assert.equal(asked, 0);
+    assert.equal(said("newer"), null);
+
+    page.click("#check-engines");
+    assert.ok(page.$("#check-engines").disabled);
+    await page.waitFor(() => page.text("#check-engines-result") === "没有检查成功，请稍后再试。", { message: "failed check" });
+    assert.ok(!page.$("#check-engines").disabled);
+
+    page.click("#check-engines");
+    await page.waitFor(() => said("newer"), { message: "result" });
+    assert.match(page.text("#check-engines-result"), /^13:05 检查过。用 Homebrew、pip 等工具安装的引擎/);
+    assert.match(said("newer"), /项目发布了更新的版本：已安装 b13005，最新 b13120/);
+    assert.equal(link("newer"), url("b13120"));
+    assert.equal(said("current"), "已是最新（1.7.7）");
+    assert.match(said("odd"), /无法比较版本：已安装的是 version <b>today<\/b>，项目最新的是 <i>1\.9\.3<\/i>/);
+    assert.ok(!line("odd").querySelector("b, i"), "versions are shown as text");
+    assert.match(said("failed"), /^没查到：GitHub 限制了查询次数/);
+    assert.equal(said("strange"), "没查到：请稍后再试。");
+    assert.ok(!link("failed"));
+    assert.equal(said("fake"), null, "an engine without releases says nothing");
+
+    // In the desktop app the link opens in the default browser.
+    const opened = [];
+    page.window.__TAURI__ = { opener: { openUrl: async (u) => { opened.push(u); } } };
+    page.click(line("newer").querySelector("a"));
+    assert.deepEqual(opened, [url("b13120")]);
+    delete page.window.__TAURI__;
+
+    // Coming back keeps the results, except for an engine that has been upgraded since.
+    await addEngine(own.root, "newer", "version: 13120 (0a069810e)", releases);
+    assert.equal((await rescan(own.base)).status, 200);
+    await page.go("#models");
+    await page.go("#engines");
+    await page.waitFor(() => line("newer").dataset.version.includes("13120"), { message: "upgraded engine" });
+    assert.equal(said("newer"), null);
+    assert.equal(said("current"), "已是最新（1.7.7）");
+    assert.equal(asked, 2);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+    await own.cleanup();
+  }
+});
+
+test("a repository that isn't on GitHub is refused, also in a file put there by hand", async () => {
+  const own = await startModeld();
+  const post = (p, body) =>
+    fetch(own.base + p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  try {
+    // A server that would notice a request.
+    const reached = [];
+    const server = createServer((req, res) => { reached.push(req.url); res.end("{}"); });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const github = `http://127.0.0.1:${server.address().port}/owner/repo`;
+    await addEngine(own.root, "sly", "Sly 1.0.0", `[releases]\ngithub = "${github}"\n`);
+    const toml = await readFile(path.join(own.root, "engines/sly.toml"), "utf8");
+    const refused = await post("/lmm/engines/validate", { toml });
+    assert.equal(refused.status, 400);
+    assert.match((await refused.json()).error.message, /owner\/repo/);
+
+    assert.equal((await rescan(own.base)).status, 200);
+    const { engines, checked_at_ms: at } = await (await post("/lmm/engines/check-updates", {})).json();
+    assert.deepEqual(engines, [
+      { id: "sly", version: "Sly 1.0.0", installed: "1.0.0", latest: null, newer: null, url: null, code: "bad_repository" },
+    ]);
+    assert.ok(Math.abs(Date.now() - at) < 60000);
+    assert.deepEqual(reached, []);
+    server.close();
+  } finally {
+    await own.cleanup();
   }
 });

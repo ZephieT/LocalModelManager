@@ -140,6 +140,7 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/clients/cindy/database", put(cindy_database))
         .route("/lmm/clients/{client}", get(client_get).put(client_put))
         .route("/lmm/engines", get(engines_list).post(engine_install))
+        .route("/lmm/engines/check-updates", post(engines_check_updates))
         .route("/lmm/engines/validate", post(engine_validate))
         .route("/lmm/engines/presets", get(engine_presets))
         .route("/lmm/engines/compose", post(engine_compose))
@@ -2350,6 +2351,23 @@ async fn engines_list(State(mgr): State<Shared>) -> Response {
         "discovered": *mgr.discovered.read().await,
     }))
     .into_response()
+}
+
+/// Goes online, so only when the user asks for it.
+async fn engines_check_updates(State(mgr): State<Shared>) -> Response {
+    let installed: Vec<_> = mgr
+        .engines
+        .read()
+        .await
+        .iter()
+        .filter_map(|e| {
+            let releases = e.manifest.releases.clone()?;
+            Some(crate::engine_updates::Installed { id: e.id().to_owned(), version: e.version.clone(), releases })
+        })
+        .collect();
+    let engines = crate::engine_updates::check(&installed).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    Json(json!({ "engines": engines, "checked_at_ms": now })).into_response()
 }
 
 #[derive(Deserialize)]
