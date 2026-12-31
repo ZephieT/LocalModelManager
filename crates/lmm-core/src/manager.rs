@@ -2053,6 +2053,8 @@ pub(crate) mod tests {
         let mut hardware = detect::detect_hardware();
         hardware.total_memory_bytes = total;
         hardware.unified_memory = false;
+        // This computer's own card would cap the automatic context.
+        hardware.gpu = None;
         Arc::new(Manager {
             settings_lock: Mutex::new(()),
             sharing: Mutex::new(Sharing::read(dir)),
