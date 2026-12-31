@@ -586,6 +586,46 @@ test("Cindy card selects a database, connects, toggles auto-sync and shows model
   }
 });
 
+test("the Cindy card says how to go on after a second account, a conflict or changes made in Cindy", async () => {
+  const page = await openPage(lmm.base, { hash: "#connect" });
+  try {
+    await page.waitFor(() => page.$("#cindy .pill"), { message: "cindy card checked" });
+    const db = path.join(lmm.root, "cindy-user.db");
+    const spec = { id: "lmm", name: "Local Model Manager", runtimes: { pi: { models: [{ id: "a", name: "<b>A</b>", contextWindow: 4096 }] } } };
+    let state = null;
+    const real = page.window.fetch;
+    page.window.fetch = async (url, init) =>
+      String(url) === "/lmm/clients/cindy" ? Response.json({ url: lmm.base + "/v1", config: { providers: { lmm: spec } }, ...state }) : real(url, init);
+    const show = async next => {
+      state = next;
+      await page.window.eval('renderClient($("#cindy"))');
+    };
+
+    // Signing in to another account adds a database. The choices are hidden while auto-sync is on.
+    await show({ state: "multiple", auto_sync: true, candidates: [db, db + "2"] });
+    assert.equal(page.$$("#cindy .db-candidate").length, 0);
+    assert.match(page.text("#cindy"), /自动同步已暂停。请先关闭自动同步，再选择/);
+    assert.ok(page.$("#cindy .sync").checked);
+    await show({ state: "multiple", auto_sync: false, candidates: [db, db + "2"] });
+    assert.equal(page.$$("#cindy .db-candidate").length, 2);
+    assert.doesNotMatch(page.text("#cindy"), /先关闭自动同步/);
+
+    // Cindy keeps the ID when a provider is renamed, so only removing it helps.
+    await show({ state: "manual", reason: "provider_conflict", existing_models: ["x"], auto_sync: false, path: db });
+    assert.match(page.text("#cindy"), /在 Cindy 中移除它.*只改名称没有用/);
+    assert.equal(page.$("#cindy #cindy-save"), null);
+
+    await show({ state: "outdated", auto_sync: false, path: db });
+    assert.equal(page.$("#cindy .oc-models b"), null, "model names are escaped");
+    page.click("#cindy #cindy-save");
+    await page.waitFor(() => askButton(page, "写入配置"), { message: "confirm" });
+    assert.match(page.text("#ask-text"), /改动会被覆盖/);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
 // ------------------------------------------------------------------ 本机状态
 
 test("the system view shows the machine, memory and config folder", async () => {
