@@ -1454,7 +1454,7 @@ impl Manager {
                     return;
                 }
                 if let Some(status) = proc_.exited().await {
-                    let tail = proc_.logs.tail(10).join("\n");
+                    let tail = proc_.last_lines(10).await;
                     if !watch.reached(InstanceState::Failed(format!("engine exited ({status}):\n{tail}"))).await {
                         return;
                     }
