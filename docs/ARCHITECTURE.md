@@ -335,6 +335,7 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 | `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
 | `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、驻留设置和钉住的模型（`residency`）、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
 | `opencode-sync.json`、`open-webui-sync.json`、`cindy-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 和 Cindy 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
+| `cindy-entries.json` | 管理器上次写进每个 Cindy 数据库的服务商，用来分辨用户改没改过；以及更新、移除之前备份下来的改过的条目，每个数据库最近 5 份。损坏时改名留存并重新开始 | 管理器自己，写 Cindy 之前和之后 |
 | `profiles.json` | 每个模型保存的参数 | app，用户点“保存”或“采用这组参数”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
 | `sharing.json` | 共享开关、Tailscale 和 IPv6 开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |

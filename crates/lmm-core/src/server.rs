@@ -138,6 +138,8 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/clients/opencode/open", post(opencode_open))
         .route("/lmm/clients/open-webui/database", put(webui_database))
         .route("/lmm/clients/cindy/database", put(cindy_database))
+        .route("/lmm/clients/cindy/remove", post(|s, b| cindy_entry(s, clients::CindyEntry::Remove, b)))
+        .route("/lmm/clients/cindy/restore", post(|s, b| cindy_entry(s, clients::CindyEntry::Restore, b)))
         .route("/lmm/clients/{client}", get(client_get).put(client_put))
         .route("/lmm/engines", get(engines_list).post(engine_install))
         .route("/lmm/engines/check-updates", post(engines_check_updates))
@@ -2102,6 +2104,24 @@ async fn cindy_database(State(mgr): State<Shared>, Json(body): Json<DatabaseBody
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CindyTarget {
+    /// The database the user confirmed.
+    target: std::path::PathBuf,
+}
+
+async fn cindy_entry(State(mgr): State<Shared>, change: clients::CindyEntry, Json(body): Json<CindyTarget>) -> Response {
+    match clients::cindy_entry(&mgr, change, body.target).await {
+        Ok(data) => Json(data).into_response(),
+        Err(e) if clients::is_busy(&e) => coded(StatusCode::CONFLICT, "client_busy", "Cindy is writing to its database; try again"),
+        Err(e) => match e.downcast_ref::<crate::cindy::Refused>() {
+            Some(refused) => coded(StatusCode::CONFLICT, refused.code(), &refused.to_string()),
+            None => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+    }
+}
+
 // The sidebar polls this more often than the full status and model catalog.
 async fn system_memory(State(mgr): State<Shared>) -> impl IntoResponse {
     let total = mgr.hardware.total_memory_bytes;
@@ -3897,6 +3917,8 @@ mod tests {
                 "/lmm/remotes/pair",
                 "/lmm/clients/cindy",
                 "/lmm/clients/cindy/database",
+                "/lmm/clients/cindy/remove",
+                "/lmm/clients/cindy/restore",
                 "/lmm/library",
                 "/lmm/models/big/reveal",
                 "/",

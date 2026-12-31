@@ -202,7 +202,7 @@ Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabl
 
 `current` 表示配置一致，未探测模型推理。其余状态包括 `not_detected`（未检测到本机安装）、`missing`（待添加）、`outdated`（可更新）、`empty`（暂无可用模型）、`manual`（需用户处理）、`modified`（检测到外部改动，暂停写入）、`not_found`（未找到数据库）、`multiple`（多个实例）、`disabled`（已停用）和 `unavailable`（无法读取）。手动冲突暂停期间仍可关闭同步。本机配置文件损坏时需先修复。
 
-Open WebUI 和 Cindy 的 `database_selected` 表示界面是否覆盖默认位置；`multiple` 返回各实例数据库绝对路径 `candidates`，Cindy 另有同样顺序的 `candidate_info`（`path`、`kind`：`account` 登录账号或 `local` 离线访客、最近写入时间 `modified_ms`）。正被占用、暂时读不了的 Cindy 数据库也列在里面。Cindy 里已有别的 ID 为 `lmm` 的服务商时返回 `manual`，`reason` 为 `provider_conflict`，并附 `existing_models`；Cindy 不支持 `takeover`。OpenCode 的 `manual` 通过 `reason` 区分 `multiple_configs`、`symlink`、`invalid_utf8`、`invalid_json`（含 `line`、`column`）、`invalid_root`、`invalid_providers`、`legacy_provider`、`duplicate_key` 和 `provider_conflict`。最后一种返回现有模型 ID `existing_models` 及与文件、路径和新配置绑定的 `takeover` 确认值。
+Open WebUI 和 Cindy 的 `database_selected` 表示界面是否覆盖默认位置；`multiple` 返回各实例数据库绝对路径 `candidates`，Cindy 另有同样顺序的 `candidate_info`（`path`、`kind`：`account` 登录账号或 `local` 离线访客、最近写入时间 `modified_ms`）。正被占用、暂时读不了的 Cindy 数据库也列在里面。Cindy 里已有别的 ID 为 `lmm` 的服务商时返回 `manual`，`reason` 为 `provider_conflict`，并附 `existing_models`；Cindy 不支持 `takeover`。能确定数据库时，Cindy 还返回 `removable`（里面的 `lmm` 是管理器写的，可以移除）、`edited`（用户在 Cindy 里改过它）和 `kept`（最近一份备份的 `kept_ms`、`name` 和模型数 `models`，没有时为 null）。OpenCode 的 `manual` 通过 `reason` 区分 `multiple_configs`、`symlink`、`invalid_utf8`、`invalid_json`（含 `line`、`column`）、`invalid_root`、`invalid_providers`、`legacy_provider`、`duplicate_key` 和 `provider_conflict`。最后一种返回现有模型 ID `existing_models` 及与文件、路径和新配置绑定的 `takeover` 确认值。
 
 预览和加载使用相同的参数格式。例如 `{"params":{"ctx_size":32768,"mmproj_cpu":true}}` 让支持该选项的 llama.cpp 使用 32,768 上下文，并将已选用的视觉投影放到 CPU。单次加载不改配置。投影文件仍占用内存，图片处理可能明显变慢。`memory_pressure_risk` 只提示风险，不改变预算限制。非流式响应的 `gen_tps` 只取引擎报告的值（响应里的 `timings`，或 llama.cpp 日志），都没有时为 null。
 
@@ -238,6 +238,8 @@ Open WebUI 和 Cindy 的 `database_selected` 表示界面是否覆盖默认位�
 | PUT | `/lmm/clients/{client}` | `{}` 立即应用并保留同步开关，`{"auto_sync":true}` 立即应用并开启同步，均可附带预览的 `target` 绝对路径以核对目标。`{"auto_sync":false}` 关闭同步并保留客户端配置。OpenCode 使用 `{"takeover":"预览确认值"}` 单独接管冲突的 `providers.lmm`，返回原文件的 `backup` 路径。目标变化、确认值失效、无法安全合并或首次连接无可用模型时，写入请求返回 409 |
 | PUT | `/lmm/clients/open-webui/database` | `{"path":"数据库绝对路径"}` 只读验证后保存到管理器设置，空字符串清除覆盖。成功返回 `{"ok":true}`，同步开启中、数据库无效或无法保存返回 409 |
 | PUT | `/lmm/clients/cindy/database` | `{"path":"数据库绝对路径"}` 只读验证 Cindy 本地数据库（`cindy-*.db`，含 `custom_providers` 表）后保存到管理器设置，空字符串清除覆盖。成功返回 `{"ok":true}`，同步开启中、数据库无效或无法保存返回 409 |
+| POST | `/lmm/clients/cindy/remove` | `{"target":"预览里的 path"}` 从 Cindy 删除管理器写的 `lmm` 服务商并关闭自动同步，用户改过的会先备份。返回新的预览。拒绝时返回 409，`error.code` 为 `client_changed`（数据库和确认的不同）、`not_ours`（不是管理器写的）、`no_entry` 或 `client_busy`（Cindy 正在写，可重试） |
+| POST | `/lmm/clients/cindy/restore` | `{"target":"预览里的 path"}` 把最近一份备份写回 Cindy 并关闭自动同步。被换下的如果也改过，同样先备份。错误同上，没有备份时为 `nothing_kept` |
 | POST | `/lmm/clients/opencode/open` | `{}` 打开 OpenCode 全局配置目录，目录不存在返回 404 |
 | POST | `/lmm/rescan` | 重新检测引擎、模型和外部服务 |
 | GET | `/lmm/model-dirs` | 返回最近一次扫描的 `folders`，每项含 `path`、`source`、`state` 和去重后的主模型数 `models`、草稿数 `drafts` |

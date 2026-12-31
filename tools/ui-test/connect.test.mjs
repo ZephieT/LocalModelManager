@@ -580,6 +580,7 @@ test("Cindy card selects a database, connects, toggles auto-sync and shows model
     await page.waitFor(() => page.$("#cindy .pill")?.textContent === "已连接", { message: "Cindy connected" });
     assert.equal(page.text("#toast"), "Cindy 配置已写入。如列表未更新，请重启 Cindy。");
     assert.ok(page.$("#cindy .sync"), "auto-sync toggle present");
+    assert.equal(page.$("#cindy .cindy-remove"), null, "nothing to remove unless the manager says so");
     assertNoErrors(assert, page);
   } finally {
     page.close();
@@ -615,11 +616,66 @@ test("the Cindy card says how to go on after a second account, a conflict or cha
     assert.match(page.text("#cindy"), /在 Cindy 中移除它.*只改名称没有用/);
     assert.equal(page.$("#cindy .cindy-save"), null);
 
-    await show({ state: "outdated", auto_sync: false, path: db });
+    await show({ state: "outdated", auto_sync: false, path: db, edited: true });
     assert.equal(page.$("#cindy .oc-models b"), null, "model names are escaped");
     page.click("#cindy .cindy-save");
     await page.waitFor(() => askButton(page, "写入配置"), { message: "confirm" });
-    assert.match(page.text("#ask-text"), /改动会被覆盖/);
+    assert.match(page.text("#ask-text"), /改过的那份会先备份/);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});
+
+test("removing the manager's entry from Cindy and putting back an edited one", async () => {
+  const page = await openPage(lmm.base, { hash: "#connect" });
+  try {
+    await page.waitFor(() => page.$("#cindy .pill"), { message: "cindy card checked" });
+    const db = path.join(lmm.root, "cindy-user.db");
+    let state = { state: "modified", path: db, url: lmm.base + "/v1", auto_sync: true, removable: true, edited: true, kept: null, config: { providers: {} } };
+    const calls = [];
+    let refuse = "client_busy";
+    const real = page.window.fetch;
+    page.window.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u === "/lmm/clients/cindy") return Response.json(state);
+      if (!/^\/lmm\/clients\/cindy\/(remove|restore)$/.test(u)) return real(url, init);
+      calls.push([u.split("/").pop(), JSON.parse(init.body)]);
+      if (refuse) return Response.json({ error: { code: refuse, message: "x" } }, { status: 409 });
+      state = calls.at(-1)[0] === "remove"
+        ? { ...state, state: "missing", auto_sync: false, removable: false, edited: undefined, kept: { kept_ms: Date.UTC(2026, 11, 28, 10, 30), models: 2 } }
+        : { ...state, state: "outdated", removable: true, edited: true, kept: null };
+      return Response.json(state);
+    };
+    await page.window.eval('renderClient($("#cindy"))');
+    await page.waitFor(() => page.$("#cindy .cindy-remove"), { message: "remove button" });
+
+    page.click("#cindy .cindy-remove");
+    await page.waitFor(() => askButton(page, "取消"));
+    assert.match(page.text("#ask-text"), /关闭自动同步.*其他服务商和对话记录保持不变.*先备份/);
+    page.click(askButton(page, "取消"));
+    assert.equal(calls.length, 0, "cancel changes nothing");
+
+    page.click("#cindy .cindy-remove");
+    await page.waitFor(() => askButton(page, "移除"));
+    page.click(askButton(page, "移除"));
+    await page.waitFor(() => /正在写入数据库/.test(page.text("#toast")), { message: "busy is explained" });
+    await page.waitFor(() => page.$("#cindy .cindy-remove:not([disabled])"), { message: "can try again" });
+
+    refuse = null;
+    page.click("#cindy .cindy-remove");
+    await page.waitFor(() => askButton(page, "移除"));
+    page.click(askButton(page, "移除"));
+    await page.waitFor(() => page.$("#cindy .cindy-restore"), { message: "restore offered" });
+    assert.deepEqual(calls.at(-1), ["remove", { target: db }]);
+    assert.equal(page.$("#cindy .cindy-remove"), null);
+    assert.match(page.text("#cindy .cindy-kept"), /备份（12-2[89] \d\d:30，2 个模型）/);
+
+    page.click("#cindy .cindy-restore");
+    await page.waitFor(() => askButton(page, "恢复"));
+    page.click(askButton(page, "恢复"));
+    await page.waitFor(() => page.$("#cindy .pill").textContent === "有变更", { message: "restored" });
+    assert.deepEqual(calls.at(-1), ["restore", { target: db }]);
     assertNoErrors(assert, page);
   } finally {
     page.close();

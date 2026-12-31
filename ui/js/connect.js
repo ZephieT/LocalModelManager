@@ -475,14 +475,19 @@ function webuiDetails(data) {
     </details>`;
 }
 
+// "12-31 14:05"
+function shortTime(ms) {
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function cindyCandidateLabel(path, info) {
   const file = String(path).split(/[\\/]/).pop() || "";
   const kind = info?.kind || (file.startsWith("cindy-local-") ? "local" : "account");
   const base = kind === "local" ? "离线访客库" : "登录账号库";
   if (!info?.modified_ms) return base;
-  const d = new Date(info.modified_ms);
-  const pad = n => String(n).padStart(2, "0");
-  return `${base}（最近使用 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}）`;
+  return `${base}（最近使用 ${shortTime(info.modified_ms)}）`;
 }
 
 function databaseControls(data, isCindy = false) {
@@ -596,6 +601,39 @@ function openCodeDetails(provider, entries) {
     ${provider?.env ? '<p class="warn-line">请将 <code>LMM_API_KEY</code> 设为管理器密钥。</p>' : ""}`;
 }
 
+const CINDY_REFUSED = {
+  client_busy: "Cindy 正在写入数据库，请过一会儿再试。",
+  client_changed: "要改的数据库和刚才显示的不一样了，请核对后再试。",
+  not_ours: "这个服务商不是管理器写的，请在 Cindy 里处理。",
+  no_entry: "Cindy 里已经没有管理器写的服务商了。",
+  nothing_kept: "没有可以恢复的配置。",
+};
+
+// Removing our entry from Cindy, and putting back one the user had changed there.
+function bindCindyEntry(card, data) {
+  const syncNote = data.auto_sync ? "，并关闭自动同步" : "";
+  const editedNote = data.edited ? "你在 Cindy 里改过它，改过的那份会先备份，之后可以恢复。" : "";
+  const change = async (action, text, label, done) => {
+    if (!await ask(`${text}\n\n${data.path}`, [label])) return;
+    card.querySelectorAll("input, button").forEach(el => { el.disabled = true; });
+    try {
+      await api("/lmm/clients/cindy/" + action, { body: { target: data.path } });
+      toast(done);
+    } catch (err) {
+      toastError(CINDY_REFUSED[err.code] || "没有改成，请检查数据库文件的权限。", 5500);
+    }
+    await renderClient(card);
+  };
+  const remove = $(".cindy-remove", card);
+  if (remove) remove.onclick = () => change("remove",
+    `从 Cindy 里删除「Local Model Manager」这个服务商${syncNote}。其他服务商和对话记录保持不变。${editedNote}`,
+    { label: "移除", value: true, danger: true }, "已从 Cindy 移除。请重启 Cindy，让模型列表更新。");
+  const restore = $(".cindy-restore", card);
+  if (restore) restore.onclick = () => change("restore",
+    `把 Cindy 里的「Local Model Manager」换回 ${shortTime(data.kept.kept_ms)} 备份的那份${syncNote}。${editedNote}其他服务商和对话记录保持不变。`,
+    { label: "恢复", value: true, primary: true }, "已恢复。请重启 Cindy，让改动生效。");
+}
+
 // Draws one client's card with its actions. Which client is the card's id, or data-client
 // where another view shows the same card (the first-run guide).
 async function renderClient(card, body = null, recheck = true) {
@@ -668,6 +706,7 @@ async function renderClient(card, body = null, recheck = true) {
     <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : ""}" title="${state === "current" ? "本机配置一致，尚未测试推理" : ""}">${reason?.[0] || labels[state]}</span></div>
     ${reason || hint[state] ? `<p>${esc(reason?.[1] || hint[state])}</p>` : ""}
     ${data.backup ? `<p class="small">原配置已备份至 <span class="mono">${esc(data.backup)}</span></p>` : ""}
+    ${isCindy && data.kept ? `<p class="small muted cindy-kept">你在 Cindy 里改过的配置有一份备份（${esc(shortTime(data.kept.kept_ms))}，${data.kept.models} 个模型），可以恢复。</p>` : ""}
     ${isDb ? databaseControls(data, isCindy) : ""}
     ${enabled || canSave || state === "current" ? `<label class="switch-row" title="同步${scope}，关闭后保留配置">
       <input class="sync" type="checkbox" aria-label="自动同步 ${name}" title="同步${scope}，关闭后保留配置" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
@@ -677,6 +716,8 @@ async function renderClient(card, body = null, recheck = true) {
       ${entries.length ? '<button class="btn oc-copy">复制配置</button>' : ""}
       ${isCode && (reason || state === "unavailable") ? '<button class="btn small oc-open">打开配置目录</button>' : ""}
       ${(!canSave && state !== "current") || state === "not_detected" ? `<button class="btn small client-retry" aria-label="重新检测 ${name}">重新检测</button>` : ""}
+      ${isCindy && data.kept ? '<button class="btn small cindy-restore">恢复改过的配置</button>' : ""}
+      ${isCindy && data.removable ? '<button class="btn small danger cindy-remove">从 Cindy 移除</button>' : ""}
     </div>
     ${isCode ? openCodeDetails(provider, entries) : isCindy ? cindyDetails(data, provider) : webuiDetails(data)}
     ${isCode && (entries.length || path) ? `<details class="oc-config"><summary>查看配置</summary>
@@ -700,7 +741,7 @@ async function renderClient(card, body = null, recheck = true) {
       if (!await ask(takeoverPreview(data), [{ label: "备份并接管", value: true, primary: true }])) return;
     } else if (payload.auto_sync !== false) {
       const target = isCode ? `更新 providers.lmm，包含 ${entries.length} 个模型及可识别的推理档位。其他服务商和默认模型保持不变。`
-        : isCindy ? `写入 Cindy 的自定义服务商「Local Model Manager」（Pi、Codex、Claude Code），包含 ${cindyModels.length} 个模型。${state === "outdated" ? "你在 Cindy 里对这个服务商做过的改动会被覆盖。" : ""}其他服务商和对话记录保持不变。`
+        : isCindy ? `写入 Cindy 的自定义服务商「Local Model Manager」（Pi、Codex、Claude Code），包含 ${cindyModels.length} 个模型。${data.edited ? "你在 Cindy 里改过这个服务商，改过的那份会先备份，之后可以恢复。" : ""}其他服务商和对话记录保持不变。`
         : `配置管理器连接 ${data.url}，为可识别的模型补充推理档位，保留手动设置。${status.gateway.auth_required ? "管理器密钥将保存在 Open WebUI 数据库中。" : ""}`;
       const message = (canSave ? target : "") + (payload.auto_sync ? `允许管理器自动同步 ${name} 的${scope}。` : "");
       const ok = await ask(`${message}\n\n${path}`, [{ label: payload.auto_sync ? "开启自动同步" : "写入配置", value: true, primary: true }]);
@@ -711,6 +752,7 @@ async function renderClient(card, body = null, recheck = true) {
     await renderClient(card, payload);
   };
   if (isDb) bindDatabaseControls(card, data, isCindy);
+  if (isCindy) bindCindyEntry(card, data);
   const retry = $(".client-retry", card);
   if (retry) retry.onclick = () => renderClient(card);
   const open = $(".oc-open", card);
