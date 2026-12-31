@@ -53,10 +53,20 @@ impl Discovery {
                 continue;
             }
             let path = entry.path();
-            if open_database(&path, false).and_then(|db| Ok(supported_schema(&db)?)).unwrap_or(false) {
+            if may_be_cindy(&path) {
                 self.paths.push(path);
             }
         }
+    }
+}
+
+/// Only a database that was read and turned out to be something else is left out. One that is
+/// locked or unreadable right now still counts: without it, another account's database would
+/// look like the only one, and a sync that only has to wait would report a missing database.
+fn may_be_cindy(path: &Path) -> bool {
+    match open_database(path, false).and_then(|db| Ok(supported_schema(&db)?)) {
+        Ok(supported) => supported,
+        Err(e) => e.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()) != Some(rusqlite::ErrorCode::NotADatabase),
     }
 }
 
@@ -68,8 +78,16 @@ fn is_local_guest_db(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("cindy-local-"))
 }
 
+/// When the database was last written. A running Cindy writes to the `-wal` file beside it,
+/// and the database itself can stay unchanged for days.
 fn modified_ms(path: &Path) -> Option<u64> {
-    std::fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+    let time = |path: &Path| {
+        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+        Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis().min(u64::MAX as u128) as u64)
+    };
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    time(path).max(time(Path::new(&wal)))
 }
 
 fn candidate_info(path: &Path) -> Value {
@@ -471,6 +489,46 @@ mod tests {
     }
 
     #[test]
+    fn the_account_in_use_is_listed_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (used, idle) = (dir.path().join("cindy-a.db"), dir.path().join("cindy-b.db"));
+        let at = |path: &Path, secs| {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        at(&used, 100);
+        at(&dir.path().join("cindy-a.db-wal"), 300);
+        at(&idle, 200);
+        let mut paths = vec![idle.clone(), used.clone()];
+        sort_candidates(&mut paths);
+        assert_eq!(paths, [used.clone(), idle]);
+        assert_eq!(candidate_info(&used)["modified_ms"], 300_000);
+    }
+
+    #[test]
+    fn a_locked_database_stays_a_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cindy = dir.path().join("Cindy");
+        std::fs::create_dir_all(&cindy).unwrap();
+        let (local, user) = (cindy.join("cindy-local-v1.db"), cindy.join("cindy-user123.db"));
+        create_cindy_db(&local);
+        let held = create_cindy_db(&user);
+        std::fs::write(cindy.join("cindy-notes.db"), "not a database, but long enough to have a header".repeat(20)).unwrap();
+        held.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
+
+        let mut found = Discovery::default();
+        found.scan_user_data(dir.path());
+        sort_candidates(&mut found.paths);
+        assert_eq!(found.paths, [user.clone(), local], "the locked account database must not leave the guest one as the only choice");
+
+        // Busy is reported as such, so the background sync tries again.
+        let cfg = AppConfig { cindy_db: Some(user), ..Default::default() };
+        let models = BTreeMap::from([("chat".into(), ClientModel { name: "Chat".into(), ..Default::default() })]);
+        let busy = configure(models, &cfg, &ENABLE, None).unwrap_err();
+        assert_eq!(busy.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()), Some(rusqlite::ErrorCode::DatabaseBusy));
+    }
+
+    #[test]
     fn builds_valid_runtimes_for_pi_codex_and_claude_code_with_efforts_and_embeddings() {
         let qwen = Reasoning::from_template("{%- if enable_thinking and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}", None)
             .unwrap()
@@ -653,5 +711,159 @@ mod tests {
         // Other provider row untouched.
         let other: String = db.query_row("SELECT name FROM custom_providers WHERE id='other'", [], |r| r.get(0)).unwrap();
         assert_eq!(other, "Other");
+    }
+
+    fn chat_model() -> BTreeMap<String, ClientModel> {
+        BTreeMap::from([("chat".into(), ClientModel { name: "Chat".into(), context: Some(8192), ..Default::default() })])
+    }
+
+    fn link(path: &Path, result: &Value) -> Link {
+        Link {
+            path: path.to_owned(),
+            url: result["url"].as_str().unwrap().into(),
+            provider: result.pointer("/config/providers/lmm").cloned(),
+            shared_models: false,
+            web: Default::default(),
+        }
+    }
+
+    /// Every table's rows except the managed entry, exactly as stored.
+    fn foreign_rows(db: &Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        ["SELECT * FROM custom_providers WHERE id <> 'lmm' ORDER BY id", "SELECT * FROM messages"]
+            .iter()
+            .flat_map(|sql| {
+                let mut stmt = db.prepare(sql).unwrap();
+                let n = stmt.column_count();
+                let rows = stmt.query_map([], |r| (0..n).map(|i| r.get(i)).collect()).unwrap();
+                rows.map(Result::unwrap).collect::<Vec<Vec<_>>>()
+            })
+            .collect()
+    }
+
+    // Cindy keeps its database open in WAL mode for as long as it runs.
+    #[test]
+    fn works_beside_a_running_cindy_and_leaves_everything_else_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cindy-user.db");
+        let cindy = create_cindy_db(&path);
+        cindy
+            .execute_batch(
+                r#"PRAGMA journal_mode = WAL;
+                ALTER TABLE custom_providers ADD COLUMN later TEXT DEFAULT 'kept';
+                CREATE TABLE messages(id INTEGER PRIMARY KEY, body TEXT);
+                INSERT INTO messages VALUES (1, 'private');
+                INSERT INTO custom_providers VALUES
+                    ('other', 'Other', '{ "pi":{"baseUrl":"https://example.com",  "future":[1, 2.50]} }', 7, 1, 2, '{"method" : "oauth"}', 'x'),
+                    ('broken', 'Broken', 'not json', 8, 1, 2, 'not json', NULL);"#,
+            )
+            .unwrap();
+        let before = foreign_rows(&cindy);
+        let version = || cindy.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).unwrap();
+        let row = || {
+            cindy
+                .query_row("SELECT runtimes, updated_at, later FROM custom_providers WHERE id='lmm'", [], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))
+                })
+                .unwrap()
+        };
+        let cfg = AppConfig { cindy_db: Some(path.clone()), ..Default::default() };
+
+        let untouched = version();
+        assert_eq!(configure(chat_model(), &cfg, &Action::Preview, None).unwrap()["state"], "missing");
+        assert_eq!(version(), untouched, "a preview writes nothing");
+        let applied = configure(chat_model(), &cfg, &ENABLE, None).unwrap();
+        assert_eq!(applied["state"], "current");
+        assert_eq!(foreign_rows(&cindy), before);
+
+        // Nothing changed: nothing is written, however often the sync runs.
+        let link = link(&path, &applied);
+        let (written, first) = (version(), row());
+        for _ in 0..3 {
+            assert_eq!(configure(chat_model(), &cfg, &Action::Refresh, Some(&link)).unwrap()["state"], "current");
+        }
+        assert_eq!((version(), row()), (written, first));
+
+        // Cindy is in the middle of a write: wait, report busy, and change nothing.
+        cindy.execute_batch("BEGIN IMMEDIATE; UPDATE messages SET body = 'new' WHERE id = 1;").unwrap();
+        let mut more = chat_model();
+        more.insert("second".into(), ClientModel { name: "Second".into(), ..Default::default() });
+        assert_eq!(configure(more.clone(), &cfg, &Action::Preview, Some(&link)).unwrap()["state"], "outdated");
+        assert!(configure(more.clone(), &cfg, &Action::Refresh, Some(&link)).is_err());
+        cindy.execute_batch("COMMIT").unwrap();
+        assert_eq!(configure(more, &cfg, &Action::Refresh, Some(&link)).unwrap()["state"], "current");
+        let (runtimes, _, later) = row();
+        assert!(runtimes.contains("second"));
+        assert_eq!(later.as_deref(), Some("kept"), "a column this app doesn't know keeps its value");
+        assert_eq!(cindy.query_row("SELECT body FROM messages", [], |r| r.get::<_, String>(0)).unwrap(), "new");
+        assert_eq!(foreign_rows(&cindy)[..2], before[..2]);
+
+        // Deleted in Cindy while linked: not added again behind the user's back.
+        cindy.execute("DELETE FROM custom_providers WHERE id='lmm'", []).unwrap();
+        assert_eq!(configure(chat_model(), &cfg, &Action::Refresh, Some(&link)).unwrap()["state"], "modified");
+        assert_eq!(foreign_rows(&cindy)[..2], before[..2]);
+        assert_eq!(cindy.query_row("SELECT count(*) FROM custom_providers", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn refuses_what_it_does_not_understand_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cindy-user.db");
+        let apply =
+            |path: &Path| configure(chat_model(), &AppConfig { cindy_db: Some(path.to_owned()), ..Default::default() }, &ENABLE, None);
+
+        assert_eq!(apply(&path).unwrap()["state"], "not_found");
+        assert!(!path.exists(), "a missing database is never created");
+
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(apply(&path).unwrap()["state"], "manual");
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+
+        let junk = "not a database ".repeat(100);
+        std::fs::write(&path, &junk).unwrap();
+        assert!(apply(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), junk);
+
+        // An entry of ours that no longer parses, and one from another schema.
+        std::fs::remove_file(&path).unwrap();
+        let db = create_cindy_db(&path);
+        for (runtimes, auth) in [("{", None), ("[]", None), ("{}", Some("{")), ("null", None)] {
+            db.execute("DELETE FROM custom_providers", []).unwrap();
+            db.execute("INSERT INTO custom_providers VALUES ('lmm', 'Local Model Manager', ?1, 0, 1, 1, ?2)", params![runtimes, auth])
+                .unwrap();
+            assert_eq!(apply(&path).unwrap()["state"], "manual", "{runtimes} {auth:?}");
+            let kept: String = db.query_row("SELECT runtimes FROM custom_providers", [], |r| r.get(0)).unwrap();
+            assert_eq!(kept, runtimes);
+        }
+        db.execute_batch("DELETE FROM custom_providers; ALTER TABLE custom_providers RENAME COLUMN runtimes TO agents;").unwrap();
+        assert_eq!(apply(&path).unwrap()["state"], "manual");
+        assert!(validate_database(&path).is_err());
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("cindy-real.db");
+            create_cindy_db(&real);
+            let alias = dir.path().join("cindy-alias.db");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            assert_eq!(apply(&alias).unwrap()["state"], "not_found");
+            assert!(validate_database(&alias).is_err());
+        }
+    }
+
+    #[test]
+    fn the_gateway_key_and_derived_limits_never_reach_the_database_or_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cindy-user.db");
+        create_cindy_db(&path);
+        let key = "sk-very-secret-key";
+        let cfg = AppConfig { cindy_db: Some(path.clone()), api_key: Some(key.into()), ..Default::default() };
+        for action in [Action::Preview, ENABLE, Action::Preview] {
+            let answer = configure(chat_model(), &cfg, &action, None).unwrap();
+            assert!(!answer.to_string().contains(key));
+            assert_eq!(answer["auth_required"], true);
+            let model = &answer["config"]["providers"]["lmm"]["runtimes"]["pi"]["models"][0];
+            // Only what was measured: no output limit was saved, so none is made up from the context.
+            assert_eq!(model, &json!({"id": "chat", "name": "Chat", "contextWindow": 8192, "supportsToolCalls": true}));
+        }
+        assert!(!String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains(key));
     }
 }

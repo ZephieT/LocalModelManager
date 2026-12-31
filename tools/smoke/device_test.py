@@ -367,7 +367,7 @@ def prepare():
     for d in (T, T2, XDG):
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(mode=0o700)
-    skip = {"running.json", "logs", "opencode-sync.json", "open-webui-sync.json"}
+    skip = {"running.json", "logs", "opencode-sync.json", "open-webui-sync.json", "cindy-sync.json"}
     for p in SRC.iterdir():
         # Bundled runtimes and drafts stay where they are; engines are found through the real path.
         if p.name in skip or p.is_symlink():
@@ -393,7 +393,13 @@ def prepare():
 
 def sync_copies(oc):
     """OpenCode and Open WebUI sync, pointed at copies. If a redirect failed, the manager sees another
-    path than the one it agreed on and refuses to write, so the real files are safe either way."""
+    path than the one it agreed on and refuses to write, so the real files are safe either way.
+    Cindy isn't tested: its record stays behind and its database is set to a file that doesn't exist,
+    so that the test's page can't find, read or change the real one."""
+    sf = T / "settings.json"
+    s = json.loads(sf.read_text()) if sf.exists() else {}
+    s["cindy_db"] = str(T / "no-cindy.db")
+    sf.write_text(json.dumps(s))
     f = SRC / "opencode-sync.json"
     if f.exists():
         link = json.loads(f.read_text())

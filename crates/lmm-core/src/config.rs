@@ -467,7 +467,8 @@ pub(crate) fn save_json<T: Serialize + serde::de::DeserializeOwned>(path: &Path,
     atomic_write(path, &new)
 }
 
-const FILES: &[&str] = &["settings.json", "profiles.json", "open-webui-sync.json", "opencode-sync.json", "sharing.json", "model-ids.json"];
+const FILES: &[&str] =
+    &["settings.json", "profiles.json", "open-webui-sync.json", "opencode-sync.json", "cindy-sync.json", "sharing.json", "model-ids.json"];
 
 fn validate(name: &str, bytes: &[u8]) -> Result<()> {
     match name {
@@ -477,7 +478,7 @@ fn validate(name: &str, bytes: &[u8]) -> Result<()> {
         "profiles.json" => {
             parse_config::<Profiles>(bytes)?;
         }
-        "open-webui-sync.json" | "opencode-sync.json" => {
+        _ if crate::clients::RECORDS.contains(&name) => {
             parse_config::<crate::clients::Link>(bytes)?;
         }
         "sharing.json" => {
@@ -670,5 +671,19 @@ mod recovery_tests {
         assert!(recover(dir, "profiles.json", true).is_err());
         recover(dir, "profiles.json", false).unwrap();
         assert!(issues(dir).is_empty());
+    }
+
+    #[test]
+    fn a_damaged_sync_record_of_any_client_is_reported_and_can_be_repaired() {
+        for name in crate::clients::RECORDS {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            std::fs::write(dir.join(name), r#"{"path":"/tmp/client","url":"http://127.0.0.1:11500/v1"}"#).unwrap();
+            assert!(issues(dir).is_empty(), "{name}");
+            std::fs::write(dir.join(name), "{").unwrap();
+            assert_eq!(issues(dir).iter().map(|i| i.name).collect::<Vec<_>>(), [name]);
+            recover(dir, name, false).unwrap();
+            assert!(issues(dir).is_empty() && !dir.join(name).exists(), "{name}");
+        }
     }
 }

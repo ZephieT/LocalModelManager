@@ -680,6 +680,7 @@ model_dirs = ["{models.as_posix()}"]
 probe_ports = []
 cors_origins = {json.dumps(origins)}
 open_webui_db = "{root.as_posix()}/missing.db"
+cindy_db = "{root.as_posix()}/missing-cindy.db"
 [residency]
 switch_wait_secs = 1
 [engine_paths]

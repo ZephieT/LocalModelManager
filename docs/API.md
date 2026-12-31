@@ -198,11 +198,11 @@ Anthropic 客户端用 `thinking.type`（`enabled`、`adaptive` 为开，`disabl
 
 ## 管理接口 `/lmm`
 
-全部管理接口仅限本机。`{client}` 支持 `opencode` 和 `open-webui`。返回 `state` 和 `auto_sync`，能确定目标文件时还返回 `path`。OpenCode 2 额外返回管理器生成的 `config.providers.lmm`。可识别推理档位的模型在 `models.<id>.variants` 中列出档位 `id` 及对应的请求体字段 `body`。未选择档位时沿用引擎默认值。网关密钥通过环境变量 `LMM_API_KEY` 提供。Open WebUI 返回目标地址 `url`，启用网关鉴权时首次连接会将密钥写入本机数据库。接口不会返回客户端的密钥。
+全部管理接口仅限本机。`{client}` 支持 `opencode`、`open-webui` 和 `cindy`。返回 `state` 和 `auto_sync`，能确定目标文件时还返回 `path`。OpenCode 2 额外返回管理器生成的 `config.providers.lmm`。可识别推理档位的模型在 `models.<id>.variants` 中列出档位 `id` 及对应的请求体字段 `body`。未选择档位时沿用引擎默认值。网关密钥通过环境变量 `LMM_API_KEY` 提供。Open WebUI 返回目标地址 `url`，启用网关鉴权时首次连接会将密钥写入本机数据库。Cindy 返回 `url` 和管理器生成的 `config.providers.lmm`（`custom_providers` 表里 ID 为 `lmm` 的一行），启用网关鉴权时 `auth_required` 为 true，密钥不写入数据库，由用户在 Cindy 里填写。接口不会返回客户端的密钥。
 
 `current` 表示配置一致，未探测模型推理。其余状态包括 `not_detected`（未检测到本机安装）、`missing`（待添加）、`outdated`（可更新）、`empty`（暂无可用模型）、`manual`（需用户处理）、`modified`（检测到外部改动，暂停写入）、`not_found`（未找到数据库）、`multiple`（多个实例）、`disabled`（已停用）和 `unavailable`（无法读取）。手动冲突暂停期间仍可关闭同步。本机配置文件损坏时需先修复。
 
-Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multiple` 返回各实例数据库绝对路径 `candidates`。OpenCode 的 `manual` 通过 `reason` 区分 `multiple_configs`、`symlink`、`invalid_utf8`、`invalid_json`（含 `line`、`column`）、`invalid_root`、`invalid_providers`、`legacy_provider`、`duplicate_key` 和 `provider_conflict`。最后一种返回现有模型 ID `existing_models` 及与文件、路径和新配置绑定的 `takeover` 确认值。
+Open WebUI 和 Cindy 的 `database_selected` 表示界面是否覆盖默认位置；`multiple` 返回各实例数据库绝对路径 `candidates`，Cindy 另有同样顺序的 `candidate_info`（`path`、`kind`：`account` 登录账号或 `local` 离线访客、最近写入时间 `modified_ms`）。正被占用、暂时读不了的 Cindy 数据库也列在里面。Cindy 里已有别的 ID 为 `lmm` 的服务商时返回 `manual`，`reason` 为 `provider_conflict`，并附 `existing_models`；Cindy 不支持 `takeover`。OpenCode 的 `manual` 通过 `reason` 区分 `multiple_configs`、`symlink`、`invalid_utf8`、`invalid_json`（含 `line`、`column`）、`invalid_root`、`invalid_providers`、`legacy_provider`、`duplicate_key` 和 `provider_conflict`。最后一种返回现有模型 ID `existing_models` 及与文件、路径和新配置绑定的 `takeover` 确认值。
 
 预览和加载使用相同的参数格式。例如 `{"params":{"ctx_size":32768,"mmproj_cpu":true}}` 让支持该选项的 llama.cpp 使用 32,768 上下文，并将已选用的视觉投影放到 CPU。单次加载不改配置。投影文件仍占用内存，图片处理可能明显变慢。`memory_pressure_risk` 只提示风险，不改变预算限制。非流式响应的 `gen_tps` 只取引擎报告的值（响应里的 `timings`，或 llama.cpp 日志），都没有时为 null。
 

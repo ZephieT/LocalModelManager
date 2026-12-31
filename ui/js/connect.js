@@ -610,7 +610,7 @@ async function renderClient(card, body = null, recheck = true) {
   };
   const reasons = {
     provider_conflict: isCindy
-      ? ["已有手动配置", `Cindy 中已有 ID 为 lmm 的自定义服务商，包含 ${data.existing_models?.length || 0} 个模型。请在 Cindy 中改名或移除后再自动连接。`]
+      ? ["已有手动配置", `Cindy 中已有 ID 为 lmm 的自定义服务商，包含 ${data.existing_models?.length || 0} 个模型。请在 Cindy 中移除它，再回来连接。只改名称没有用，ID 不会变。`]
       : ["已有手动配置", `已有 providers.lmm，包含 ${data.existing_models?.length} 个模型。接管前可以核对变更。`],
     invalid_json: ["配置解析失败", `请检查第 ${data.line} 行、第 ${data.column} 列附近的 JSON 语法。`],
     invalid_utf8: ["无法识别文件编码", "请将配置文件保存为 UTF-8。"],
@@ -632,7 +632,9 @@ async function renderClient(card, body = null, recheck = true) {
       : isCindy ? "安装并打开过一次本机 Cindy 后可重新检测，或手动选择 cindy-*.db。"
       : "如果只用浏览器访问其他电脑上的 Open WebUI，请在那台电脑上配置连接。",
     not_found: isCindy ? "请先启动一次本机 Cindy，或选择已有的 cindy-*.db。" : "请先启动本机 Open WebUI，或选择已有的 webui.db。",
-    multiple: isCindy ? "检测到多个 Cindy 账号或本地数据库，请选择要连接的一个。" : "请选择要连接的 Open WebUI 数据库。",
+    // While auto-sync is on the choices below are hidden, so say how to get to them.
+    multiple: enabled ? "现在找到了多个数据库，自动同步已暂停。请先关闭自动同步，再选择要连接的一个。"
+      : isCindy ? "检测到多个 Cindy 账号或本地数据库，请选择要连接的一个。" : "请选择要连接的 Open WebUI 数据库。",
     disabled: "请在 Open WebUI 中启用 OpenAI 连接。",
   };
   const canSave = state === "missing" || state === "outdated" || (isCode && state === "not_detected" && entries.length > 0);
@@ -674,7 +676,7 @@ async function renderClient(card, body = null, recheck = true) {
       if (!await ask(takeoverPreview(data), [{ label: "备份并接管", value: true, primary: true }])) return;
     } else if (payload.auto_sync !== false) {
       const target = isCode ? `更新 providers.lmm，包含 ${entries.length} 个模型及可识别的推理档位。其他服务商和默认模型保持不变。`
-        : isCindy ? `写入 Cindy 的自定义服务商「Local Model Manager」（Pi、Codex、Claude Code），包含 ${cindyModels.length} 个模型。其他服务商和对话记录保持不变。`
+        : isCindy ? `写入 Cindy 的自定义服务商「Local Model Manager」（Pi、Codex、Claude Code），包含 ${cindyModels.length} 个模型。${state === "outdated" ? "你在 Cindy 里对这个服务商做过的改动会被覆盖。" : ""}其他服务商和对话记录保持不变。`
         : `配置管理器连接 ${data.url}，为可识别的模型补充推理档位，保留手动设置。${status.gateway.auth_required ? "管理器密钥将保存在 Open WebUI 数据库中。" : ""}`;
       const message = (canSave ? target : "") + (payload.auto_sync ? `允许管理器自动同步 ${name} 的${scope}。` : "");
       const ok = await ask(`${message}\n\n${path}`, [{ label: payload.auto_sync ? "开启自动同步" : "写入配置", value: true, primary: true }]);

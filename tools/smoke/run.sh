@@ -20,6 +20,8 @@ cat > "$cfg/config.toml" <<TOML
 gateway_port = ${PORT:-11599}
 model_dirs = ["$cfg/models"]
 probe_ports = []
+open_webui_db = "$cfg/missing.db"
+cindy_db = "$cfg/missing-cindy.db"
 [engine_paths]
 fake = "$here/fake-engine"
 TOML
