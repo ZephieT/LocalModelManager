@@ -19,12 +19,12 @@ function smoothPath(pts) {
 // Small trend line for a stat tile. `values` oldest first; nulls are skipped.
 function sparkline(values, color = "var(--accent)") {
   const v = values.filter((x) => x != null && isFinite(x));
-  if (v.length < 2) return `<svg class="spark" viewBox="0 0 120 32" preserveAspectRatio="none"></svg>`;
+  if (v.length < 2) return `<svg class="spark" aria-hidden="true" viewBox="0 0 120 32" preserveAspectRatio="none"></svg>`;
   const max = Math.max(...v) || 1, min = Math.min(0, ...v);
   const pts = v.map((x, i) => [(i / (v.length - 1)) * 120, 30 - ((x - min) / (max - min || 1)) * 26]);
   const line = smoothPath(pts);
   const id = "g" + Math.random().toString(36).slice(2, 8);
-  return `<svg class="spark" viewBox="0 0 120 32" preserveAspectRatio="none">
+  return `<svg class="spark" aria-hidden="true" viewBox="0 0 120 32" preserveAspectRatio="none">
     <defs><linearGradient id="${id}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:${color};stop-opacity:.35"/><stop offset="1" style="stop-color:${color};stop-opacity:0"/></linearGradient></defs>
     <path d="${line} L120,32 L0,32 Z" fill="url(#${id})"/><path d="${line}" fill="none" style="stroke:${color}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>`;
 }
@@ -33,13 +33,6 @@ function sparkline(values, color = "var(--accent)") {
 // x is a percentage of the width, y the top in pixels.
 function axLabel(text, x, y, anchor = "start") {
   return `<span class="ax ${anchor}" style="left:${x.toFixed(2)}%;top:${y.toFixed(0)}px">${esc(text)}</span>`;
-}
-
-// Replaces the content only when it changed, so a repeated refresh doesn't flicker or drop a text selection.
-function setHtml(el, html) {
-  if (el.lastHtml === html) return;
-  el.lastHtml = html;
-  el.innerHTML = html;
 }
 
 // A request's time, with the date when it wasn't today.
@@ -55,14 +48,14 @@ function whenText(ms) {
 function speedCell(r) {
   if (r.gen_tps != null || r.stream || !r.completion_tokens || !r.duration_ms) return fmtTps(r.gen_tps);
   const average = fmtTps(r.completion_tokens / (r.duration_ms / 1000));
-  return `<span class="hint" title="引擎没报生成时间，无法单独算出生成速度。整个请求平均 ${average} tok/s，含读提示。">–</span>`;
+  return `<span class="hint" title="引擎没报生成时间，无法单独算出生成速度。整个请求平均 ${average} tok/s，含读提示。">–<span class="sr-only">（整个请求平均 ${average} tok/s）</span></span>`;
 }
 
 const RUN_TAG = { test: "测试", bench: "测速", tune: "调参" };
 function resultPill(r) {
   if (r.result === "failed" || r.error) {
     const http = r.status === 0 ? "引擎没有响应" : r.status ? `HTTP ${r.status}` : "";
-    return `<span class="pill bad" title="${esc([logText(r.error), http].filter(Boolean).join("\n"))}">出错</span>`;
+    return `<span class="pill bad" tabindex="0" title="${esc([logText(r.error), http].filter(Boolean).join("\n"))}">出错</span>`;
   }
   return r.result === "stopped" || r.aborted ? `<span class="pill">已停止</span>` : `<span class="pill ok">完成</span>`;
 }
@@ -110,17 +103,21 @@ function diagText(diag) {
   }
 }
 
+const tableHead = (...names) => names.map((name) => `<th scope="col">${name}</th>`).join("");
+// A cell's hover text again, for screen readers only.
+const alsoSaid = (tip) => (tip ? `<span class="sr-only">（${esc(tip.replace(/\n/g, "，"))}）</span>` : "");
+
 // Rows of finished requests, for the monitor and the usage page.
 // `extra(r)` adds cells after the time, `live` holds rows to put first.
-function requestTable(rows, { live = "", extraHead = "", extra = () => "", apiHead = "来源" } = {}) {
-  return `<table><tr><th>时间</th>${extraHead}<th>${apiHead}</th><th>输入</th><th>输出</th><th>首字</th><th>速度</th><th>耗时</th><th>结果</th></tr>${live}${rows.map((r) => {
+function requestTable(rows, { live = "", extraHead = [], extra = () => "", apiHead = "来源", label = "最近请求" } = {}) {
+  return `<table aria-label="${label}"><tr>${tableHead("时间", ...extraHead, apiHead, "输入", "输出", "首字", "速度", "耗时", "结果")}</tr>${live}${rows.map((r) => {
         const tip = promptTooltip(r);
         const toolBadge = r.anatomy?.tools_tokens >= 8000
           ? ` <span class="tag warn" title="携带 ${fmtNum(r.anatomy.tool_count)} 个工具定义，约 ${fmtNum(r.anatomy.tools_tokens)} token">${fmtNum(r.anatomy.tool_count)} 工具</span>`
           : "";
         return `<tr>
         <td>${whenText(r.started_ms)}${RUN_TAG[r.kind] ? ` <span class="tag">${RUN_TAG[r.kind]}</span>` : ""}</td>${extra(r)}<td>${esc(API_NAME[r.api] || r.api)}${r.stream ? "" : " <span class='muted'>整段</span>"}</td>
-        <td${tip ? ` title="${esc(tip)}"` : ""}>${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}${toolBadge}</td><td>${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
+        <td${tip ? ` title="${esc(tip)}"` : ""}>${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}${alsoSaid(tip)}${toolBadge}</td><td>${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
         <td>${fmtMs(r.ttft_ms)}</td><td><b>${speedCell(r)}</b></td><td>${fmtMs(r.duration_ms)}</td>
         <td>${resultPill(r)}</td></tr>`;
       }).join("")}</table>`;
@@ -145,7 +142,10 @@ function speedChart(recent) {
     const tip = `${whenText(r.started_ms)} ${API_NAME[r.api] || r.api}\n${r.error ? "出错：" + r.error : r.aborted ? "已停止" : "完成"}\n生成 ${fmtTps(r.gen_tps)} tok/s\n输出 ${fmtNum(r.completion_tokens)} token`;
     return `<rect class="column ${cls}" x="${x.toFixed(1)}" y="${(H - 16 - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(5, bw / 2)}"><title>${esc(tip)}</title></rect>`;
   }).join("");
-  return `<div class="chart-wrap yaxis"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${ticks}${bars}</svg>
+  const speeds = rs.map((r) => r.gen_tps).filter((x) => x != null);
+  const failed = rs.filter((r) => r.error).length;
+  const summary = `最近 ${rs.length} 个请求的生成速度：${speeds.length ? `最慢 ${fmtTps(Math.min(...speeds))}，最快 ${fmtTps(Math.max(...speeds))}，最新 ${fmtTps(rs.at(-1).gen_tps)} tok/s` : "没有速度数据"}${failed ? `，${failed} 个出错` : ""}`;
+  return `<div class="chart-wrap yaxis" role="img" aria-label="${summary}"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${ticks}${bars}</svg>
     ${labels}<div class="xlabels">${axLabel("较早", 0.5, H - 12)}${axLabel("最新", 99.5, H - 12, "end")}</div></div>`;
 }
 
@@ -207,7 +207,9 @@ function resourceChart(samples, unified) {
       : peakShared != null && peakShared >= 512 * MiB
         ? `显存最高 ${usageSize(peakVram)}，共享显存 ${usageSize(peakShared)}`
         : `显存最高 ${usageSize(peakVram)}`;
-  return `<div class="chart-wrap"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+  const now = samples[samples.length - 1];
+  const summary = [`最近 ${Math.max(1, span)} 分钟的资源占用：内存现在 ${usageSize(now.memory_bytes)}，最高 ${usageSize(peakMem)}`, gpuNote, `CPU 现在 ${now.cpu_percent.toFixed(0)}%`].filter(Boolean).join("，");
+  return `<div class="chart-wrap" role="img" aria-label="${esc(summary)}"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
     <defs><linearGradient id="memfill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:var(--accent);stop-opacity:.32"/><stop offset="1" style="stop-color:var(--accent);stop-opacity:0"/></linearGradient></defs>
     <g class="tick"><line x1="0" x2="${W}" y1="${H - 18}" y2="${H - 18}"/></g>
     <path d="${mem} L${x(t1)},${H - 18} L${x(samples[0].t)},${H - 18} Z" fill="url(#memfill)"/>
@@ -227,7 +229,7 @@ function memNote(proc, d) {
   const mapped = proc.mapped_bytes || 0;
   if (mapped > 256 * MiB) {
     const why = `其中 ${gb(mapped)} 是映射进内存的模型文件。活动监视器进程的“内存”列不算它，所以只显示 ${gb(proc.memory_bytes - mapped)}。加载时估算 ${gb(d.est_memory_bytes)}。`;
-    return `<span title="${esc(why)}">${cpu}，映射 ${gb(mapped)}</span>`;
+    return `<span title="${esc(why)}">${cpu}，映射 ${gb(mapped)}</span>${alsoSaid(why)}`;
   }
   return `${cpu}，预估 ${gb(d.est_memory_bytes)}`;
 }
@@ -273,11 +275,11 @@ function monitorEmpty(e) {
   const notLoaded = /not loaded/.test(e.message);
   // Called every 2 seconds: the button and the table keep their elements while nothing changes.
   if (!$("#mon-idle", box)) {
-    box.innerHTML = `<div id="mon-idle"></div><div class="glass-inset panel hidden" id="mon-past"><div class="panel-title">最近请求</div><div class="mon-table"></div></div>`;
+    box.innerHTML = `<div id="mon-idle"></div><div class="glass-inset panel hidden" id="mon-past"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>`;
     $("#mon-idle").addEventListener("click", async (ev) => {
       if (ev.target.id !== "mon-load") return;
       ev.target.disabled = true;
-      try { await loadModel(mon.id); await tick(); } catch (err) { toast(err.message, 6000); }
+      try { await loadModel(mon.id); await tick(); } catch (err) { toastError(err.message, 6000); }
       ev.target.disabled = false;
     });
     mon.pastAt = 0;
@@ -330,12 +332,12 @@ function drawMonitor(d) {
       <div class="glass-inset panel diag-panel hidden" id="mon-diag"></div>
       <div class="mon-grid" id="mon-stats"></div>
       <div class="mon-charts">
-        <div class="glass-inset panel"><div class="panel-title">生成速度 <span class="muted small">tok/s</span></div><div id="mon-speed"></div></div>
-        <div class="glass-inset panel"><div class="panel-title">资源占用 <span class="legend" id="mon-legend"></span></div><div id="mon-res"></div></div>
+        <div class="glass-inset panel"><div class="panel-title" role="heading" aria-level="3">生成速度 <span class="muted small">tok/s</span></div><div id="mon-speed"></div></div>
+        <div class="glass-inset panel"><div class="panel-title"><span role="heading" aria-level="3">资源占用</span> <span class="legend" id="mon-legend"></span></div><div id="mon-res"></div></div>
       </div>
       <div class="glass-inset panel" id="mon-ctx"></div>
-      <div class="glass-inset panel"><div class="panel-title">最近请求</div><div id="mon-recent" class="mon-table"></div></div>
-      <details class="glass-inset panel" id="mon-logwrap"><summary class="panel-title">实时日志</summary><div class="logs mon-logs" id="mon-log"></div></details>`;
+      <div class="glass-inset panel"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div id="mon-recent" class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>
+      <details class="glass-inset panel" id="mon-logwrap"><summary class="panel-title">实时日志</summary><div class="logs mon-logs" id="mon-log" role="region" aria-label="实时日志" tabindex="0"></div></details>`;
     $("#mon-logwrap").addEventListener("toggle", (event) => {
       const log = $("#mon-log", event.currentTarget);
       if (event.currentTarget.open) log.scrollTop = log.scrollHeight;
@@ -357,7 +359,7 @@ function drawMonitor(d) {
   const diagBox = $("#mon-diag");
   diagBox.classList.toggle("hidden", !diags.length);
   if (diags.length) {
-    setHtml(diagBox, `<div class="panel-title">运行诊断</div><div class="diag-list">${diags.map((diag) =>
+    setHtml(diagBox, `<div class="panel-title" role="heading" aria-level="3">运行诊断</div><div class="diag-list">${diags.map((diag) =>
       `<div class="diag-item small ${diag.severity === "warn" ? "warn-line" : "muted"}" data-diag="${esc(diag.code)}">${esc(diagText(diag))}</div>`
     ).join("")}</div>`);
   }
@@ -403,13 +405,13 @@ function drawMonitor(d) {
   const anatomyHtml = refParts.length
     ? `<div class="anatomy-line small muted">${refReq === cur ? "当前输入构成：" : "最近输入构成："}${esc(refParts.join("，"))}</div>`
     : "";
-  $("#mon-ctx").innerHTML = `<div class="ctx-row"><div style="flex:1">
-      <div class="panel-title">上下文 <span class="muted small">${ctx.last_tokens ? `上次 ${d.last?.approx_prompt ? "约 " : ""}${fmtNum(ctx.last_tokens)} / ${fmtNum(ctx.size)} token` : ctx.size ? `上限 ${fmtNum(ctx.size)} token` : "上限未知"}</span>
-        <span class="tag" title="${esc(ctxNote(ctx))}">${esc(ctxSource(ctx))}</span></div>
-      <div class="bar ctx-bar"><div class="${pct > 90 ? "hot" : pct > 70 ? "warm" : ""}" style="width:${pct}%"></div></div>
+  setHtml($("#mon-ctx"), `<div class="ctx-row"><div style="flex:1">
+      <div class="panel-title"><span role="heading" aria-level="3">上下文</span> <span class="muted small">${ctx.last_tokens ? `上次 ${d.last?.approx_prompt ? "约 " : ""}${fmtNum(ctx.last_tokens)} / ${fmtNum(ctx.size)} token` : ctx.size ? `上限 ${fmtNum(ctx.size)} token` : "上限未知"}</span>
+        <span class="tag" tabindex="0" title="${esc(ctxNote(ctx))}">${esc(ctxSource(ctx))}</span></div>
+      <div class="bar ctx-bar" role="meter" aria-label="上下文已用" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}"><div class="${pct > 90 ? "hot" : pct > 70 ? "warm" : ""}" style="width:${pct}%"></div></div>
       ${anatomyHtml}</div>
       <div class="totals"><div><b>${fmtNum(t.prompt_tokens)}</b><span>输入 token</span></div><div><b>${fmtNum(t.completion_tokens)}</b><span>输出 token</span></div>
-      <div><b class="${t.errors ? "bad" : ""}">${fmtNum(t.errors)}</b><span>出错</span></div><div><b>${fmtNum(t.aborted)}</b><span>中途停止</span></div></div></div>`;
+      <div><b class="${t.errors ? "bad" : ""}">${fmtNum(t.errors)}</b><span>出错</span></div><div><b>${fmtNum(t.aborted)}</b><span>中途停止</span></div></div></div>`);
 
   const liveLabel = (l) => {
     if (l.phase === "generating") return "生成中";
@@ -423,13 +425,13 @@ function drawMonitor(d) {
       : "";
     return `<tr class="live">
         <td>${clock(l.started_ms)}</td><td>${esc(API_NAME[l.api] || l.api)}${l.stream ? "" : " <span class='muted'>整段</span>"}</td>
-        <td${tip ? ` title="${esc(tip)}"` : ""}>${l.prompt_total ? fmtNum(l.prompt_total) : l.prompt_estimate ? fmtNum(l.prompt_estimate) + "<span class='muted'>≈</span>" : "–"}${toolBadge}</td><td>${fmtNum(l.tokens)}</td>
+        <td${tip ? ` title="${esc(tip)}"` : ""}>${l.prompt_total ? fmtNum(l.prompt_total) : l.prompt_estimate ? fmtNum(l.prompt_estimate) + "<span class='muted'>≈</span>" : "–"}${alsoSaid(tip)}${toolBadge}</td><td>${fmtNum(l.tokens)}</td>
         <td>${fmtMs(l.ttft_ms)}</td><td><b>${fmtTps(l.current_tps ?? l.gen_tps)}</b></td><td>${fmtMs(l.elapsed_ms)}</td>
         <td><span class="pill live">${liveLabel(l)}</span></td></tr>`;
   }).join("");
-  $("#mon-recent").innerHTML = recent.length || live.length
+  setHtml($("#mon-recent"), recent.length || live.length
     ? requestTable(recent.slice(0, 20), { live: liveRows })
-    : `<div class="chart-empty">暂无请求</div>`;
+    : `<div class="chart-empty">暂无请求</div>`);
 
   if (d.logs) {
     if (d.logs.next < mon.logNext) mon.logs = [];

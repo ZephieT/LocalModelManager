@@ -3,11 +3,19 @@
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
 const TITLES = { models: "模型", library: "模型库", folders: "模型目录", connect: "连接客户端", engines: "推理引擎", usage: "用量", system: "本机状态" };
+let shownView = null;
 function route() {
   const v = (location.hash || "#models").slice(1);
   const view = TITLES[v] ? v : "models";
+  const moved = shownView !== null && shownView !== view;
+  shownView = view;
+  document.title = `${TITLES[view]} - 本地模型管理器`;
   document.querySelectorAll(".view").forEach((el) => el.classList.toggle("hidden", el.id !== "view-" + view));
-  document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("on", a.dataset.view === view));
+  document.querySelectorAll("nav a").forEach((a) => {
+    a.classList.toggle("on", a.dataset.view === view);
+    if (a.dataset.view === view) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
   $("#title").textContent = TITLES[view];
   $("#search").classList.toggle("hidden", view !== "models" && view !== "library");
   $("#add-engine").classList.toggle("hidden", view !== "engines");
@@ -18,6 +26,8 @@ function route() {
   if (view === "folders") refreshFolders();
   if (view === "usage") renderUsage();
   if (view === "system") renderSystem();
+  // The heading says where one is now, and the view's controls come right after it.
+  if (moved && !dialogs.length) $("#title").focus();
 }
 window.addEventListener("hashchange", route);
 
@@ -36,7 +46,10 @@ async function refreshMemory() {
     const usedGiB = (used / 1024 ** 3).toFixed(1);
     const totalGiB = Number((total / 1024 ** 3).toFixed(1));
     $("#mem-text").textContent = `已用 ${usedGiB} / ${totalGiB} GiB`;
+    $("#mem-meter").setAttribute("aria-valuenow", Math.round(percent));
+    $("#mem-meter").setAttribute("aria-valuetext", `已用 ${usedGiB} GiB，共 ${totalGiB} GiB`);
   } catch {
+    $("#mem-meter").setAttribute("aria-valuetext", "暂时无法读取");
     $("#mem-percent").textContent = "–";
     $("#mem-bar").style.width = "0%";
     $("#mem-text").textContent = "暂时无法读取";
@@ -79,8 +92,29 @@ async function refreshStatus() {
   if (location.hash === "#system" && $("#recovery")?.dataset.issues !== JSON.stringify(status.config_issues)) renderSystem();
   $("#mem-bar").classList.toggle("low-memory", ws.some((w) => w.code === "system_memory_low"));
   $("#sys-warn").classList.toggle("hidden", ws.length === 0);
-  $("#sys-warn").innerHTML = ws.map((w) => `<div class="warn-line">${esc(warnText(w))}${w.code === "stray_engine" ? ` <button class="btn small danger" data-stray="${Number(w.pid)}">停止</button>` : ""}</div>`).join("");
+  sayWarnings(ws);
+  setHtml($("#sys-warn"), ws.map((w) => `<div class="warn-line">${esc(warnText(w))}${w.code === "stray_engine" ? ` <button class="btn small danger" data-stray="${Number(w.pid)}" aria-label="停止进程 ${Number(w.pid)}">停止</button>` : ""}</div>`).join(""));
 }
+
+// Tells screen readers about a warning once, not each time its numbers change.
+let saidWarnings = new Set();
+function sayWarnings(ws) {
+  const key = (w) => [w.code || w.message, w.model_id, w.pid].join(" ");
+  for (const w of ws) if (!saidWarnings.has(key(w))) say(warnText(w));
+  saidWarnings = new Set(ws.map(key));
+}
+
+// Loading takes a while and may end out of sight, so its end is spoken. The first-run guide
+// tells about its own model.
+onEvent((e) => {
+  if (e.code !== "model_ready" && e.code !== "model_failed") return;
+  const m = models.find((x) => x.id === e.model_id);
+  if (onb?.trial?.running && onb.trial.id === e.model_id) return;
+  const name = m?.display_name || e.model_id;
+  if (e.code === "model_ready") say(`${name} 加载完成`);
+  // One failure can come as two events: an error in the log, then the engine's exit.
+  else if (m?.instance?.state !== "failed") say(`${name} ${e.reason === "load" ? "加载失败" : "运行中出错"}`, true);
+});
 
 // Stopping a stray engine only happens on the user's press, after a second look.
 document.addEventListener("click", async (e) => {
@@ -97,7 +131,7 @@ document.addEventListener("click", async (e) => {
     toast(`已停止进程 ${pid}`);
     await tick();
   } catch (err) {
-    toast(err.message, 6000);
+    toastError(err.message, 6000);
     b.disabled = false;
     b.textContent = "停止";
   }
@@ -125,12 +159,23 @@ function renderModels() {
   const empty = $("#models-empty");
   empty.classList.toggle("hidden", list.length > 0);
   if (!list.length) renderEmpty(empty, q);
-  $("#models").innerHTML = list.map(modelCard).join("");
+  // "Load" becomes "Unload" and so on: then another button of the same card gets the focus, never one that stops the model.
+  const owner = (b) => b.dataset.id || b.dataset.pin;
+  setHtml($("#models"), list.map(modelCard).join(""), (old) => [...document.querySelectorAll("#models button:not(.danger)")].find((b) => owner(b) === owner(old)));
+}
+
+// Tells how many models a search or filter left, once the typing stops.
+function sayMatches() {
+  clearTimeout(sayMatches.timer);
+  sayMatches.timer = setTimeout(() => {
+    const n = [...document.querySelectorAll("#models > *, #library-list > *")].filter((el) => !el.closest(".hidden")).length;
+    say(n ? `找到 ${n} 个模型` : "没有匹配的模型");
+  }, 700);
 }
 
 function renderEmpty(panel, query) {
   if (query) {
-    panel.innerHTML = '<p class="empty">没有匹配的模型</p>';
+    setHtml(panel, '<p class="empty">没有匹配的模型</p>');
     return;
   }
   const installed = (status?.engines || []).filter(e => e.installed).map(e => e.name);
@@ -154,7 +199,7 @@ function renderEmpty(panel, query) {
         : "未检测到本机引擎。已有 llama-server 或 splash 时，请指定程序路径。"}
     </div>
   </div>`;
-  if (panel.innerHTML !== html) panel.innerHTML = html;
+  setHtml(panel, html);
 }
 
 function loadHint(message) {
@@ -176,6 +221,8 @@ function loadHint(message) {
 }
 
 function modelCard(m) {
+  const name = esc(m.display_name || m.id);
+  const button = (act, label, look) => `<button type="button" class="btn ${look}" data-act="${act}" data-id="${esc(m.id)}" aria-label="${label} ${name}">${label}</button>`;
   const inst = m.instance;
   const st = inst ? inst.state : null;
   // A [[custom_models]] entry: show GGUF when it points at a local file, otherwise that it is user-defined.
@@ -188,12 +235,12 @@ function modelCard(m) {
   const canRun = (m.engines || []).some(id => !status || status.engines.some(e => e.installed && e.id === id));
   let btn = "";
   if (inst?.managed && st !== "failed") {
-    btn = `<button class="btn danger" data-act="unload" data-id="${esc(m.id)}">卸载</button>`;
+    btn = button("unload", "卸载", "danger");
   } else if (!inst || st === "failed") {
     btn = canRun
-      ? `<button class="btn primary" data-act="load" data-id="${esc(m.id)}">${inst ? "重试" : "加载"}</button>`
+      ? button("load", inst ? "重试" : "加载", "primary")
       : '<a class="btn primary" href="#engines">设置引擎</a>';
-    if (st === "failed") btn = `<button class="btn ghost" data-act="unload" data-id="${esc(m.id)}">清除</button>` + btn;
+    if (st === "failed") btn = button("unload", "清除", "ghost") + btn;
   }
   const live = inst && (inst.port || inst.beside || inst.active || inst.last_gen_tps != null)
     ? `<div class="model-activity">
@@ -205,8 +252,8 @@ function modelCard(m) {
     : "";
   const err = (st === "failed" ? failText(m.id, inst.detail) : "")
     + (inst && st !== "failed" ? (inst.warnings || []).map((w) => `<div class="small warn-line">${esc(warnText(w))}</div>`).join("") : "");
-  return `<div class="glass model">
-    <h3 title="${esc(source)}">${esc(m.display_name || m.id)}</h3>
+  return `<div class="glass model" role="listitem">
+    <h3 title="${esc(source)}">${name}</h3>
     <div class="model-specs">
       ${specs.map((value) => `<span>${esc(value)}</span>`).join("")}
       ${m.draft_candidates?.length ? "<span>草稿可用</span>" : ""}
@@ -216,7 +263,7 @@ function modelCard(m) {
     ${!inst && !canRun ? `<div class="small muted">未找到兼容引擎，请先设置程序路径。</div>` : ""}
     ${err}${live}${residencyLine(m)}
     <div class="row model-actions">${stateHtml}<span class="spacer"></span>
-      ${inst ? `<button class="btn ghost" data-act="monitor" data-id="${esc(m.id)}">监控</button>` : ""}${m.external ? "" : `<button class="btn ghost" data-act="open" data-id="${esc(m.id)}">调参</button>`}${btn}</div>
+      ${inst ? button("monitor", "监控", "ghost") : ""}${m.external ? "" : button("open", "调参", "ghost")}${btn}</div>
   </div>`;
 }
 
@@ -230,8 +277,10 @@ $("#models").addEventListener("click", async (e) => {
   try {
     if (b.dataset.act === "load") await loadModel(id);
     else if (await unloadModel(id)) toast("已卸载");
-  } catch (err) { toast(err.message, 6000); }
+  } catch (err) { toastError(err.message, 6000); }
   await tick();
+  // The card is only drawn anew when it changed.
+  b.disabled = false;
 });
 
 async function unloadModel(id) {
@@ -299,7 +348,7 @@ async function loadModel(id, params, opts = {}) {
   }
 }
 
-$("#search").addEventListener("input", renderModels);
+$("#search").addEventListener("input", () => { renderModels(); sayMatches(); });
 async function rescanAll() {
   try {
     await api("/lmm/rescan", { body: {} });
@@ -310,7 +359,7 @@ async function rescanAll() {
     if (location.hash === "#engines") await renderEngines();
     toast("检测完成");
   }
-  catch (e) { toast(e.message); }
+  catch (e) { toastError(e.message); }
 }
 $("#rescan").addEventListener("click", async () => {
   $("#rescan").disabled = true;

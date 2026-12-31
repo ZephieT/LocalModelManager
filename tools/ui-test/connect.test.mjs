@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { chmod, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { after, before, test } from "node:test";
-import { assertNoErrors, openPage, startModeld } from "./harness.mjs";
+import { assertNoErrors, openPage, seen, startModeld } from "./harness.mjs";
 
 let lmm;
 before(async () => {
@@ -21,7 +21,7 @@ const exists = (p) => stat(p).then(() => true, () => false);
 // Same formatting as the page: binary gigabytes, one decimal below 100 GiB.
 const gib = (b) => (b / 1024 ** 3).toFixed(b >= 100 * 1024 ** 3 ? 0 : 1) + " GiB";
 // Terms of a <dl class="kv">, as { dt: dd text }.
-const kv = (el) => Object.fromEntries([...el.querySelectorAll("dt")].map((dt) => [dt.textContent.trim(), dt.nextElementSibling.textContent.trim()]));
+const kv = (el) => Object.fromEntries([...el.querySelectorAll("dt")].map((dt) => [seen(dt), dt.nextElementSibling.textContent.trim()]));
 const checking = (page, sel) => /正在检查配置/.test(page.text(sel) || "");
 
 // ------------------------------------------------------------------ 连接客户端
@@ -392,8 +392,8 @@ test("client cards finish checking and show the state of a machine without the c
     assert.ok(!web.querySelector(".pill").classList.contains("ok"));
     assert.match(web.textContent, /请先启动本机 Open WebUI，或选择已有的 webui\.db。/);
     assert.match(web.textContent, /missing\.db/, "configured database path");
-    assert.ok(web.querySelector("#db-form input"), "path form outside the native window");
-    assert.ok(web.querySelector("#client-retry"), "recheck button");
+    assert.ok(web.querySelector(".db-form input"), "path form outside the native window");
+    assert.ok(web.querySelector(".client-retry"), "recheck button");
     assert.ok(!web.querySelector(".sync"), "no auto-sync switch without a database");
     assert.ok(web.textContent.includes(lmm.base + "/v1"), "manual connection address");
 
@@ -402,9 +402,9 @@ test("client cards finish checking and show the state of a machine without the c
     assert.equal(code.querySelector("h3").textContent, "OpenCode（本机）");
     assert.equal(code.querySelector(".pill").textContent, "未检测到本机安装");
     assert.match(code.textContent, /安装后可重新检测，也可以先创建全局配置。/);
-    assert.equal(code.querySelector("#oc-save")?.textContent, "创建配置");
-    assert.ok(code.querySelector("#oc-copy"), "copy config button");
-    assert.ok(code.querySelector("#client-retry"), "recheck button");
+    assert.equal(code.querySelector(".oc-save")?.textContent, "创建配置");
+    assert.ok(code.querySelector(".oc-copy"), "copy config button");
+    assert.ok(code.querySelector(".client-retry"), "recheck button");
     assert.match(code.querySelector("details summary").textContent, /^1 个模型$/);
     assert.match(code.querySelector(".oc-models").textContent, /Tiny Test/);
     assert.match(code.querySelector(".oc-models").textContent, /4,096 tokens/);
@@ -415,12 +415,12 @@ test("client cards finish checking and show the state of a machine without the c
     assert.equal(cindy.querySelector("h3").textContent, "Cindy（本机）");
     assert.equal(cindy.querySelector(".pill").textContent, "未找到本机数据库");
     assert.match(cindy.textContent, /missing-cindy\.db/);
-    assert.ok(cindy.querySelector("#db-form input"), "Cindy database path form");
+    assert.ok(cindy.querySelector(".db-form input"), "Cindy database path form");
     assert.match(cindy.textContent, /1 个模型（Pi \/ Codex \/ Claude Code）/);
     assert.ok(cindy.textContent.includes(lmm.base + "/v1"), "Cindy manual OpenAI URL");
 
     // Recheck draws the same state again.
-    page.click(code.querySelector("#client-retry"));
+    page.click(code.querySelector(".client-retry"));
     await page.waitFor(() => page.$("#opencode .pill")?.textContent === "未检测到本机安装", { message: "rechecked" });
     assertNoErrors(assert, page);
   } finally {
@@ -465,12 +465,12 @@ test("the endpoints card lists the OpenAI, Anthropic and Ollama base URLs", asyn
 test("creating the OpenCode config asks first, then writes it and shows it connected", async () => {
   const page = await openPage(lmm.base, { hash: "#connect" });
   try {
-    await page.waitFor(() => page.$("#opencode #oc-save"), { message: "create button" });
+    await page.waitFor(() => page.$("#opencode .oc-save"), { message: "create button" });
     const file = (await (await fetch(lmm.base + "/lmm/clients/opencode")).json()).path;
     assert.ok(file.startsWith(lmm.root), "config inside the temp dir: " + file);
     assert.equal(await exists(file), false);
 
-    page.click("#opencode #oc-save");
+    page.click("#opencode .oc-save");
     await page.waitFor(() => askOpen(page), { message: "confirm dialog" });
     assert.match(page.text("#ask-text"), /更新 providers\.lmm，包含 1 个模型/);
     assert.ok(page.text("#ask-text").includes(file), "dialog names the file");
@@ -479,14 +479,14 @@ test("creating the OpenCode config asks first, then writes it and shows it conne
     await sleep(300);
     assert.equal(await exists(file), false, "cancel writes nothing");
 
-    page.click("#opencode #oc-save");
+    page.click("#opencode .oc-save");
     await page.waitFor(() => askButton(page, "写入配置"), { message: "write button" });
     page.click(askButton(page, "写入配置"));
     await page.waitFor(() => page.$("#opencode .pill")?.textContent === "已连接", { message: "connected state" });
     assert.ok(page.$("#opencode .pill").classList.contains("ok"));
     assert.equal(page.text("#toast"), "OpenCode 配置已写入。如列表未更新，请执行 /reload。");
     assert.ok(page.$("#opencode .sync"), "auto-sync switch once connected");
-    assert.ok(!page.$("#opencode #oc-save"), "nothing left to create");
+    assert.ok(!page.$("#opencode .oc-save"), "nothing left to create");
     const written = JSON.parse(await readFile(file, "utf8"));
     assert.equal(written.providers.lmm.settings.baseURL, lmm.base + "/v1");
     assert.ok(written.providers.lmm.models["tiny-test-q4_k_m"]);
@@ -569,11 +569,11 @@ test("Cindy card selects a database, connects, toggles auto-sync and shows model
     page.click("#cindy .db-candidate");
     await page.waitFor(() => askButton(page, "使用此数据库"), { message: "select Cindy DB confirm" });
     page.click(askButton(page, "使用此数据库"));
-    await page.waitFor(() => page.$("#cindy #cindy-save"), { message: "connect button after DB pick" });
+    await page.waitFor(() => page.$("#cindy .cindy-save"), { message: "connect button after DB pick" });
     assert.equal(calls.at(-2).u, "/lmm/clients/cindy/database");
     assert.equal(calls.at(-2).body.path, dbB);
 
-    page.click("#cindy #cindy-save");
+    page.click("#cindy .cindy-save");
     await page.waitFor(() => askButton(page, "写入配置"), { message: "write Cindy config confirm" });
     assert.match(page.text("#ask-text"), /Pi、Codex、Claude Code.*2 个模型/);
     page.click(askButton(page, "写入配置"));
@@ -613,11 +613,11 @@ test("the Cindy card says how to go on after a second account, a conflict or cha
     // Cindy keeps the ID when a provider is renamed, so only removing it helps.
     await show({ state: "manual", reason: "provider_conflict", existing_models: ["x"], auto_sync: false, path: db });
     assert.match(page.text("#cindy"), /在 Cindy 中移除它.*只改名称没有用/);
-    assert.equal(page.$("#cindy #cindy-save"), null);
+    assert.equal(page.$("#cindy .cindy-save"), null);
 
     await show({ state: "outdated", auto_sync: false, path: db });
     assert.equal(page.$("#cindy .oc-models b"), null, "model names are escaped");
-    page.click("#cindy #cindy-save");
+    page.click("#cindy .cindy-save");
     await page.waitFor(() => askButton(page, "写入配置"), { message: "confirm" });
     assert.match(page.text("#ask-text"), /改动会被覆盖/);
     assertNoErrors(assert, page);

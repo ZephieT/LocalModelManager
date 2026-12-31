@@ -47,6 +47,9 @@ test("an update is downloaded, waits for running answers and can be cancelled", 
     Object.assign(shell.state, { phase: "downloading", version: "9.0.0-beta.2", received: 4_200_000, total: 15_000_000 });
     await said(page, "正在下载 v9.0.0-beta.2… 4.2 MB / 15.0 MB");
     assert.ok(page.$("#check-update").disabled && page.visible("#update-cancel") && !page.visible("#update-go"));
+    // Screen readers get a progress bar instead of every new number.
+    assert.equal(page.$("#update-progress").getAttribute("aria-valuenow"), "28");
+    assert.equal(page.$("#update-result").getAttribute("aria-live"), "off");
     shell.state.phase = "ready";
     shell.pending.download.resolve();
     await said(page, "v9.0.0-beta.2 已下载，签名校验通过。");

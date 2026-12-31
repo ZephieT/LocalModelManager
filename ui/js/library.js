@@ -32,6 +32,7 @@ function renderLibrary() {
       if (!key) return;
       libraryView.filter = key;
       drawLibrary();
+      sayMatches();
     });
     $("#library-sort").value = libraryView.sort;
     $("#library-sort").onchange = (e) => { libraryView.sort = e.target.value; drawLibrary(); };
@@ -113,10 +114,7 @@ function libraryRow(m) {
 function drawLibrary() {
   const list = $("#library-list");
   if (!list) return;
-  document.querySelectorAll("#library-filter button").forEach((b) => {
-    b.classList.toggle("on", b.dataset.filter === libraryView.filter);
-    b.setAttribute("aria-checked", String(b.dataset.filter === libraryView.filter));
-  });
+  markChosen($("#library-filter"), (b) => b.dataset.filter === libraryView.filter);
   const { data, filter, sort } = libraryView;
   const empty = $("#library-empty");
   const show = (rows, message) => {
@@ -127,11 +125,10 @@ function drawLibrary() {
   };
   if (!data) return show(false, libraryView.failed ? "暂时无法读取模型库。" : "正在读取…");
   const drafts = data.models.filter((m) => m.is_draft).length;
-  $("#library-sum").textContent = data.models.length
-    ? `${data.models.length - drafts} 个模型${drafts ? `，${drafts} 个草稿` : ""}，共 ${gb(data.total_bytes)}` : "";
+  setText($("#library-sum"), data.models.length
+    ? `${data.models.length - drafts} 个模型${drafts ? `，${drafts} 个草稿` : ""}，共 ${gb(data.total_bytes)}` : "");
   if (!data.models.length) {
     show(false);
-    empty.lastHtml = null;
     return renderEmpty(empty, "");
   }
   const q = $("#search").value.trim().toLowerCase();
@@ -141,12 +138,7 @@ function drawLibrary() {
     .sort((a, b) => LIBRARY_SORTS[sort](a, b) || LIBRARY_SORTS.name(a, b));
   if (!rows.length) return show(false, "没有匹配的模型");
   show(true);
-  // Redrawing replaces the buttons, so the one that had the focus gets it back.
-  const { act, id } = list.contains(document.activeElement) ? document.activeElement.dataset : {};
   setHtml(list, rows.map(libraryRow).join(""));
-  if (act && !list.contains(document.activeElement)) {
-    [...list.querySelectorAll(`[data-act="${act}"]`)].find((b) => b.dataset.id === id)?.focus({ preventScroll: true });
-  }
 }
 
 async function libraryAction(event) {
@@ -154,11 +146,11 @@ async function libraryAction(event) {
   if (!b) return;
   const { act, id } = b.dataset;
   if (act === "show") return showInModels(id);
-  if (act === "tune") return openDrawer(id, "params").catch(() => { $("#d-close").click(); toast("模型已不可用，请重新检测。"); });
+  if (act === "tune") return openDrawer(id, "params").catch(() => { $("#d-close").click(); toastError("模型已不可用，请重新检测。"); });
   try {
     await api(`/lmm/models/${encodeURIComponent(id)}/reveal`, { body: {} });
   } catch (e) {
-    toast(e.code === "file_missing" ? "找不到模型文件，请检查外接磁盘，然后重新检测。" : "没能打开文件夹。", 5000);
+    toastError(e.code === "file_missing" ? "找不到模型文件，请检查外接磁盘，然后重新检测。" : "没能打开文件夹。", 5000);
   }
 }
 

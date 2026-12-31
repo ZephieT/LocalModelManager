@@ -30,7 +30,7 @@ const folderHelp = folderFeedback.textContent;
 let folderBusy = false;
 
 function folderMessage(message, warning = false) {
-  folderFeedback.textContent = message;
+  setText(folderFeedback, message);
   folderFeedback.classList.toggle("fail", warning);
 }
 
@@ -55,17 +55,17 @@ function folderRow(folder, editable = true) {
       <div class="mono muted">${esc(path)}</div>
       <div class="small">${results.join("，")}${warning ? ` <span class="fail">${warning}</span>` : ""}</div>
     </div>
-    ${action && editable ? `<button class="btn small ${action === "remove" ? "danger" : ""}" data-folder="${action}" data-path="${esc(path)}">${labels[action]}</button>` : ""}
+    ${action && editable ? `<button class="btn small ${action === "remove" ? "danger" : ""}" data-folder="${action}" data-path="${esc(path)}" aria-label="${labels[action]} ${esc(title)}">${labels[action]}</button>` : ""}
   </div>`;
 }
 
 function renderFolders({ folders }) {
   const manual = folders.filter(f => ["app", "folder"].includes(f.source));
   const automatic = folders.filter(f => !["app", "folder"].includes(f.source));
-  $("#folder-list").innerHTML = manual.length ? `<div class="glass card folder-card">
+  setHtml($("#folder-list"), manual.length ? `<div class="glass card folder-card">
     <div class="row between"><h3>扫描目录</h3><a href="#models">查看模型</a></div>
-    ${manual.map(folderRow).join("")}</div>` : "";
-  $("#folder-defaults").innerHTML = automatic.map(folderRow).join("");
+    ${manual.map(folderRow).join("")}</div>` : "", () => folderInput);
+  setHtml($("#folder-defaults"), automatic.map(folderRow).join(""));
 }
 
 async function refreshFolders() {
@@ -109,6 +109,7 @@ async function editFolder(action, path) {
     if (data) renderFolders(data);
     if (action === "add" && !failed) folderInput.value = "";
     folderMessage(message, failed);
+    if (action === "add") folderInput.setAttribute("aria-invalid", String(!!failed));
     if (!failed) await tick();
   } finally {
     folderBusy = false;

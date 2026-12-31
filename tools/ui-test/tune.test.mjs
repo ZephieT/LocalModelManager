@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
-import { assertNoErrors, openPage, startModeld } from "./harness.mjs";
+import { assertNoErrors, openPage, seen, startModeld } from "./harness.mjs";
 
 const MODEL = "tiny-test-q4_k_m";
 const OTHER = "other-q4_k_m";
@@ -72,7 +72,7 @@ test("tuning compares every combination with the current parameters and saves on
     await page.waitFor(() => page.$$("#tune-trials tbody tr").length >= 1, { timeout: 30000, message: "finished trials show while tuning" });
     const adopt = await page.waitFor(() => page.$("#job [data-adopt]"), { timeout: 60000, message: "result" });
 
-    const rows = page.$$("#job .tune-table tbody tr").map((tr) => [...tr.cells].map((c) => c.textContent.trim()));
+    const rows = page.$$("#job .tune-table tbody tr").map((tr) => [...tr.cells].map(seen));
     // "red" is the default color: the command would be the same, so it isn't tried.
     assert.deepEqual(rows.map((r) => r[0]), ["现在的参数", "目标速度 300", "目标速度 600 最好"]);
     assert.match(rows[1][1], /^\d+(\.\d)?\s+快 \d+(\.\d)?%$/);
