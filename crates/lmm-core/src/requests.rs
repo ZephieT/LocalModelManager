@@ -762,6 +762,17 @@ impl RequestLog {
         .await
     }
 
+    /// When each model last answered a request, in milliseconds since the Unix epoch.
+    pub async fn last_used(&self) -> Result<Vec<(String, u64)>> {
+        self.run(|s| {
+            let sql = format!("SELECT model_id, MAX(started_ms) FROM requests WHERE {USAGE_KINDS} GROUP BY model_id");
+            let mut rows = s.db.prepare(&sql)?;
+            let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     pub async fn retention(&self) -> Result<Retention> {
         self.run(|s| Ok(s.retention()?)).await
     }
@@ -1070,6 +1081,8 @@ mod tests {
         assert_eq!(log.usage(None, None, 0).await.unwrap().by_day.len(), 1);
         assert_eq!(log.usage(Some(late + 1), Some(late + 3_700_000), 540).await.unwrap().totals.requests, 1);
 
+        assert_eq!(log.last_used().await.unwrap().len(), log.usage(None, None, 0).await.unwrap().by_model.len());
+
         let run = log.list(Filter { run_id: Some("run-1".into()), ..Default::default() }, 10).await.unwrap();
         assert_eq!((run.len(), run[0].kind), (1, Kind::Tune));
     }
@@ -1085,6 +1098,7 @@ mod tests {
             log.add(e);
         }
         assert_eq!(all(&log).await.len(), 4);
+        assert_eq!(log.last_used().await.unwrap(), [("m".to_owned(), now)]);
         log.set_days(30).await.unwrap();
         let kept = |rows: Vec<Entry>| rows.iter().map(|e| e.kind).collect::<Vec<_>>();
         assert_eq!(kept(all(&log).await), [Kind::Request, Kind::Request, Kind::Tune]);

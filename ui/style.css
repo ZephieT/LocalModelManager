@@ -455,3 +455,7 @@ button.usage-name:hover { text-decoration: underline; }
 .day-bars > div:hover i { opacity: 1; }
 .day-bars .ax { bottom: -16px; left: 50%; transform: translateX(-50%); }
 .hint { cursor: help; }
+
+/* Desktop app card (system view): layout only */
+.desktop-options { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.desktop-options p { margin: 0 0 6px; }
