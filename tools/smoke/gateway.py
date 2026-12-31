@@ -209,6 +209,7 @@ def check_grants(base, client, key):
     call(client, "/api/show", {"model": B}, key=limited, expected=404)
     call(client, "/api/chat", chat(B), key=limited, expected=404)
     call(client, "/v1/messages", chat(B), key=limited, expected=404)
+    call(client, "/v1/messages/count_tokens", chat(B), key=limited, expected=404)
     assert not call(base, "/api/ps")["models"]
     call(base, endpoint, {"name": "desktop", "models": [B]}, method="PUT")
     assert [m["id"] for m in call(client, "/v1/models", key=limited)["data"]] == [B]
@@ -388,6 +389,16 @@ def exercise(base, lan, pair=None):
         call(client, CHAT, chat("fake-upstream"), key=key, expected=404)
         check_anthropic_reasoning(base, client, key)
         assert call(client, "/v1/messages", chat(B), key=key)["content"]
+        # The engine counts for the running model; for the other one the gateway estimates
+        # rather than switching to it.
+        count = "/v1/messages/count_tokens"
+        assert call(client, count, chat(B), key=key) == {"input_tokens": 12}
+        assert call(client, count, chat(A), key=key)["input_tokens"] > 0
+        assert [m["model"] for m in call(client, "/api/ps", key=key)["models"]] == [B]
+        # Codex and Open WebUI name the effort inside "reasoning".
+        ask = {"model": B, "input": "hi", "max_output_tokens": 2}
+        assert call(client, "/v1/responses", {**ask, "reasoning": {"effort": "medium"}}, key=key)["output"]
+        call(client, "/v1/responses", {**ask, "reasoning": {"effort": "turbo"}}, key=key, expected=400)
         assert call(client, "/api/chat", {**chat(B), "stream": False}, key=key)["done"]
         call(base, "/lmm/sharing", {"enabled": True, "models": [A]}, method="PUT")
         assert [r["model_name"] for r in call(client, "/v1/model/info", key=key)["data"]] == [A]
