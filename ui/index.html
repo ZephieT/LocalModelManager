@@ -18,6 +18,7 @@
     <div class="brand" data-tauri-drag-region><img class="logo" src="/logo.png" alt="" draggable="false"><b>本地模型管理器</b></div>
     <nav>
       <a href="#models" data-view="models">模型</a>
+      <a href="#library" data-view="library">模型库</a>
       <a href="#folders" data-view="folders">模型目录</a>
       <a href="#connect" data-view="connect">连接客户端</a>
       <a href="#engines" data-view="engines">推理引擎</a>
@@ -52,6 +53,10 @@
       <div id="sys-warn" class="glass card warnbox hidden"></div>
       <div id="models" class="grid"></div>
       <div id="models-empty" class="hidden"></div>
+    </section>
+
+    <section id="view-library" class="view hidden">
+      <div id="library"></div>
     </section>
 
     <section id="view-folders" class="view hidden">
@@ -120,6 +125,7 @@
 <script src="/js/models.js"></script>
 <script src="/js/residency.js"></script>
 <script src="/js/folders.js"></script>
+<script src="/js/library.js"></script>
 <script src="/js/drawer.js"></script>
 <script src="/js/tune.js"></script>
 <script src="/js/monitor.js"></script>

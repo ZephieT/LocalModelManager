@@ -186,6 +186,7 @@ pub fn router(mgr: Shared) -> Router {
         .merge(manage)
         .merge(tune::api::routes())
         .merge(crate::requests::routes())
+        .merge(crate::library::routes())
         .merge(ui)
         .layer(middleware::from_fn_with_state(mgr.clone(), crate::drain::gate))
         .layer(middleware::from_fn_with_state(mgr.clone(), guard))
@@ -199,6 +200,7 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("models.js", include_str!("../../../ui/js/models.js")),
     ("residency.js", include_str!("../../../ui/js/residency.js")),
     ("folders.js", include_str!("../../../ui/js/folders.js")),
+    ("library.js", include_str!("../../../ui/js/library.js")),
     ("drawer.js", include_str!("../../../ui/js/drawer.js")),
     ("tune.js", include_str!("../../../ui/js/tune.js")),
     ("monitor.js", include_str!("../../../ui/js/monitor.js")),
@@ -231,7 +233,7 @@ pub(crate) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 /// An error with a stable code the page and other managers can tell apart.
-fn coded(status: StatusCode, code: &str, msg: &str) -> Response {
+pub(crate) fn coded(status: StatusCode, code: &str, msg: &str) -> Response {
     (status, Json(json!({"error": {"message": msg, "type": "lmm_error", "code": code}}))).into_response()
 }
 
@@ -3489,6 +3491,38 @@ async fn model_import(State(mgr): State<Shared>, Path(id): Path<String>, Json(b)
     }
 }
 
+/// The GPU layers a planned launch asks for, if it names a number.
+pub(crate) fn gpu_layers(manifest: &engine::EngineManifest, spec: &engine::LaunchSpec) -> Option<u64> {
+    engine::params_from_args(manifest, &spec.args).values.get("gpu_layers").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+}
+
+/// The graphics card with memory of its own, and how much of that other programs hold right
+/// now. What the loaded models matched by `leaving` hold counts as free.
+pub(crate) async fn live_gpu(
+    mgr: &Manager,
+    leaving: impl Fn(&crate::manager::Instance) -> bool,
+) -> Option<(crate::detect::gpu::Adapter, Option<u64>)> {
+    mgr.hardware.gpu.as_ref()?;
+    let gpu = tokio::task::spawn_blocking(crate::detect::gpu::adapter).await.ok()??;
+    #[cfg(windows)]
+    let other_used = {
+        let luid = gpu.luid;
+        let used = tokio::task::spawn_blocking(crate::monitor::vram::adapter_dedicated_by_luid)
+            .await
+            .ok()
+            .and_then(|map| luid.and_then(|k| map.get(&k).copied()));
+        let instances = mgr.instances.read().await;
+        let reclaim: u64 = instances.values().filter(|i| i.managed && leaving(i)).filter_map(|i| i.monitor.vram_bytes()).sum();
+        used.map(|u| u.saturating_sub(reclaim))
+    };
+    #[cfg(not(windows))]
+    let other_used: Option<u64> = {
+        let _ = leaving;
+        None
+    };
+    Some((gpu, other_used))
+}
+
 async fn gpu_preview(
     mgr: &Manager,
     id: &str,
@@ -3499,7 +3533,7 @@ async fn gpu_preview(
     mgr.hardware.gpu.as_ref()?;
     let entry = mgr.entry(id).await?;
     let layers = entry.gguf.as_ref()?.block_count?;
-    let (parsed, ctx_steps, supports_q8_kv) = {
+    let (count, ctx_steps, supports_q8_kv) = {
         let engines = mgr.engines.read().await;
         let engine = engines.iter().find(|e| e.id() == spec.engine_id)?;
         if !engine.manifest.params.iter().any(|p| p.key == "gpu_layers") {
@@ -3508,35 +3542,12 @@ async fn gpu_preview(
         let steps =
             engine.manifest.params.iter().find(|p| p.tune_role.as_deref() == Some("context")).map(|p| p.tune.clone()).unwrap_or_default();
         let has_q8 = engine.manifest.params.iter().find(|p| p.key == "cache_type").is_some_and(|p| p.choices.iter().any(|c| c == "q8_0"));
-        (engine::params_from_args(&engine.manifest, &spec.args), steps, has_q8)
+        (gpu_layers(&engine.manifest, spec), steps, has_q8)
     };
-    let count = parsed.values.get("gpu_layers").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
     if count == Some(0) {
         return None;
     }
-    let gpu = tokio::task::spawn_blocking(crate::detect::gpu::adapter).await.ok()??;
-    #[cfg(windows)]
-    let other_used = {
-        let luid = gpu.luid;
-        let used = tokio::task::spawn_blocking(crate::monitor::vram::adapter_dedicated_by_luid)
-            .await
-            .ok()
-            .and_then(|map| luid.and_then(|k| map.get(&k).copied()));
-        let reclaim: u64 = mgr
-            .instances
-            .read()
-            .await
-            .values()
-            .filter(|i| i.managed && (i.model_id == id || leaving.contains(&i.model_id)))
-            .filter_map(|i| i.monitor.vram_bytes())
-            .sum();
-        used.map(|u| u.saturating_sub(reclaim))
-    };
-    #[cfg(not(windows))]
-    let other_used: Option<u64> = {
-        let _ = leaving;
-        None
-    };
+    let (gpu, other_used) = live_gpu(mgr, |i| i.model_id == id || leaving.contains(&i.model_id)).await?;
     let limit = other_used.map(|u| gpu.budget_bytes().saturating_sub(u)).unwrap_or_else(|| gpu.budget_bytes());
     let suggested_ctx =
         spec.context.and_then(|ctx| engine::fit_context_for_vram(&entry, params, &ctx_steps, spec.weights_bytes, limit, ctx));
@@ -3864,6 +3875,8 @@ mod tests {
                 "/lmm/remotes/pair",
                 "/lmm/clients/cindy",
                 "/lmm/clients/cindy/database",
+                "/lmm/library",
+                "/lmm/models/big/reveal",
                 "/",
             ] {
                 let req = axum::http::Request::post(path).header("x-api-key", &common);

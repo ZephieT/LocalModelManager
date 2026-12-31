@@ -459,3 +459,16 @@ button.usage-name:hover { text-decoration: underline; }
 /* Engine update check: the result sits on its own line under the engine */
 .engine-row .engine-update { flex-basis: 100%; gap: 10px; overflow-wrap: anywhere; }
 #engine-updates { margin: 12px 0; gap: 10px; }
+
+/* Model library: name and size, what it is and when it was used, fit and actions. Layout only. */
+.library-bar { margin-bottom: 14px; }
+.library-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 16px; align-items: center; padding: 12px 0; border-top: 1px solid var(--edge); }
+.library-row:first-child { padding-top: 0; border-top: 0; }
+.library-row:last-child { padding-bottom: 0; }
+.library-name, .library-specs span { min-width: 0; overflow-wrap: anywhere; }
+.library-specs span { white-space: normal; }
+.library-size, .library-used { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.library-fit { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.library-fit .tag { flex: none; }
+.library-actions { justify-content: flex-end; }
+@media (max-width: 1100px) { .library-fit, .library-actions { grid-column: 1 / -1; } }
