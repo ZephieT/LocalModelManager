@@ -495,7 +495,7 @@ test("the engine update check runs only when asked and says what it found for ea
     page.click("#check-engines");
     await page.waitFor(() => said("newer"), { message: "result" });
     assert.match(page.text("#check-engines-result"), /^13:05 检查过。用 Homebrew、pip 等工具安装的引擎/);
-    assert.match(said("newer"), /项目发布了更新的版本：已安装 b13005，最新 b13120/);
+    assert.match(said("newer"), /有新版本：已安装 b13005，最新 b13120/);
     assert.equal(link("newer"), url("b13120"));
     assert.equal(said("current"), "已是最新（1.7.7）");
     assert.match(said("odd"), /无法比较版本：已安装的是 version <b>today<\/b>，项目最新的是 <i>1\.9\.3<\/i>/);

@@ -69,7 +69,7 @@ test("saved settings change the fit, and the row keeps the focus", async () => {
     target.focus();
     await saveContext(B, 1_000_000_000);
     await page.waitFor(() => /不确定/.test(row(page, B).textContent), { message: "uncertain after saving" });
-    assert.match(row(page, B).textContent, /超过上限 .*按 1,000,000,000 上下文估算。可以在调参里调小上下文。/);
+    assert.match(row(page, B).textContent, /超过上限 .*按 1,000,000,000 上下文估算。可以在调参页调小上下文。/);
     assert.notEqual(button(page, B, "tune"), target, "the list was drawn again");
     assert.equal(page.document.activeElement, button(page, B, "tune"));
 

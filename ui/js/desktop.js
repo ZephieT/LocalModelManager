@@ -13,7 +13,7 @@ const NOTIFY_FIELDS = { "notify-failures": "notify_failures", "notify-tuning": "
 // Why this copy can't start at login, and what went wrong while switching it.
 const AUTOSTART_TEXT = {
   not_installed: "请先把应用拖到“应用程序”文件夹，再从那里打开，才能登录时自动启动。",
-  failed: "没有改成功，请到系统设置的登录项里查看。",
+  failed: "没有改成功，请到系统设置里查看登录项（Windows 上是“启动”）。",
 };
 
 async function renderDesktopCard() {

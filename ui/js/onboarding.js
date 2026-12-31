@@ -183,10 +183,10 @@ function drawOnbEngines() {
   onbDraw("engines", found.length
     ? `<p>已经检测到可以用的推理引擎，模型就由它来运行。</p>${found.map((e) => row(e)).join("")}`
     : `<p>推理引擎是真正运行模型的程序${missing.length ? `，比如 ${esc(missing.map((e) => e.name).join("、"))}` : ""}。管理器负责启动和停止它，但不自带引擎，也不会替你下载。</p>
-      <p>这台电脑上还没有找到。如果已经装好，请指定程序的位置；刚装好的话，点「重新检测」。</p>
+      <p>这台电脑上还没有找到。如果已经装好，点「设置路径」指定程序的位置；刚装好的话，点「重新检测」。</p>
       ${missing.map((e) => row(e, e.manifest_source && e.manifest_source !== "builtin"
-        ? `<button type="button" class="btn small" data-eng-edit="${esc(e.id)}">修改设置</button>`
-        : `<button type="button" class="btn small" data-eng-path="${esc(e.id)}">指定程序路径</button>`)).join("")}`);
+        ? `<button type="button" class="btn small" data-eng-edit="${esc(e.id)}">修改</button>`
+        : `<button type="button" class="btn small" data-eng-path="${esc(e.id)}">设置路径</button>`)).join("")}`);
   const programs = found.length ? [] : status.discovered || [];
   const services = programs.filter((p) => p.base_url).map((p) => p.name);
   onbDraw("programs", `${programs.map((p, i) => (p.base_url ? "" : `<div class="glass-inset engine-row onb-row">

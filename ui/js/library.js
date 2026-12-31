@@ -63,7 +63,7 @@ function fitText(fit) {
   switch (fit.code) {
     case "fits": return `需要约 ${needed}，上限 ${limit}，${length}。`;
     case "tight": return `需要约 ${needed}，离上限 ${limit} 很近，${length}。`;
-    case "over_budget": return `需要约 ${needed}，超过上限 ${limit}，${length}。${fit.ctx_size > 8192 ? "可以在调参里调小上下文。" : ""}`;
+    case "over_budget": return `需要约 ${needed}，超过上限 ${limit}，${length}。${fit.ctx_size > 8192 ? "可以在调参页调小上下文。" : ""}`;
     case "gpu_partial": return `全部放进显存需要约 ${needed}，可用显存约 ${limit}，${length}。放不下的部分会用内存，速度较慢。`;
     case "memory_capped": return `需要约 ${needed}，引擎的内存上限是 ${limit}，可以运行，但可能较慢。`;
     case "context_unknown": return `上下文长度由引擎决定，没法准确估算，大约需要 ${needed}，上限 ${limit}。`;
@@ -71,7 +71,7 @@ function fitText(fit) {
     case "no_engine": return "没有找到能运行它的引擎，请到「推理引擎」设置。";
     case "remote_reference": return "这里只记了模型名称，文件由引擎自己管理，没法估算。";
     case "file_missing": return "找不到模型文件，请检查外接磁盘，然后重新检测。";
-    default: return "按现在保存的参数没法估算，请在调参里检查参数、草稿模型和视觉投影。";
+    default: return "按现在保存的参数没法估算，请在调参页检查参数、草稿模型和视觉投影。";
   }
 }
 

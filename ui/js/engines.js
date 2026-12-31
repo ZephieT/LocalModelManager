@@ -167,7 +167,7 @@ const ENGINE_UPDATE_ERRORS = {
 function engineUpdateHtml(row) {
   if (row.newer === false) return `<span class="muted">已是最新（${esc(row.installed)}）</span>`;
   const link = row.url ? `<a class="btn small" href="${esc(row.url)}" target="_blank" rel="noopener noreferrer">查看发布页</a>` : "";
-  if (row.newer) return `<span>项目发布了更新的版本：已安装 ${esc(row.installed)}，最新 ${esc(row.latest)}</span>${link}`;
+  if (row.newer) return `<span>有新版本：已安装 ${esc(row.installed)}，最新 ${esc(row.latest)}</span>${link}`;
   if (row.code !== "not_comparable") return `<span class="muted">没查到：${esc(ENGINE_UPDATE_ERRORS[row.code] || "请稍后再试。")}</span>`;
   const mine = row.installed || row.version;
   return `<span class="muted">无法比较版本：${mine ? `已安装的是 ${esc(mine)}` : "没读到已安装的版本"}，项目最新的是 ${esc(row.latest)}</span>${link}`;
