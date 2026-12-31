@@ -3713,7 +3713,15 @@ mod tests {
                 assert_eq!(knock(&mgr, network, local, peer, get("wrong"), "").await.status(), expected, "{peer} to {local}");
             }
             // Nothing of the management API, whatever the network.
-            for path in ["/lmm/status", "/lmm/sharing/pairing", "/lmm/sharing/key/reveal", "/lmm/remotes/pair", "/"] {
+            for path in [
+                "/lmm/status",
+                "/lmm/sharing/pairing",
+                "/lmm/sharing/key/reveal",
+                "/lmm/remotes/pair",
+                "/lmm/clients/cindy",
+                "/lmm/clients/cindy/database",
+                "/",
+            ] {
                 let req = axum::http::Request::post(path).header("x-api-key", &common);
                 assert_eq!(
                     knock(&mgr, network, local, doors[network as usize].2, req, "{}").await.status(),
