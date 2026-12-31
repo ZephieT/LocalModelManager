@@ -43,6 +43,9 @@ pub struct AppConfig {
     /// Interface preferences, kept in settings.json.
     #[serde(skip)]
     pub ui: UiPrefs,
+    /// Which notifications the desktop app shows, kept in settings.json.
+    #[serde(skip)]
+    pub desktop: DesktopPrefs,
     /// Explicit executable path per engine id, e.g. `llamacpp = "/opt/llama/bin/llama-server"`.
     pub engine_paths: BTreeMap<String, PathBuf>,
     /// OpenAI-compatible servers you run yourself (Ollama, LM Studio, vLLM, another machine).
@@ -86,6 +89,7 @@ impl Default for AppConfig {
             model_dirs: Vec::new(),
             folders: FolderSettings::default(),
             ui: UiPrefs::default(),
+            desktop: DesktopPrefs::default(),
             engine_paths: BTreeMap::new(),
             remote_servers: Vec::new(),
             cors_origins: Vec::new(),
@@ -322,6 +326,36 @@ impl UiPrefs {
     }
 }
 
+/// Which system notifications the desktop app shows. Launch at login isn't here: the
+/// system keeps that itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DesktopPrefs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_failures: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_tuning: Option<bool>,
+    /// Preferences a newer version saved, kept when this one saves.
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl DesktopPrefs {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A model failed to load or stopped with an error. On unless switched off.
+    pub fn failures(&self) -> bool {
+        self.notify_failures.unwrap_or(true)
+    }
+
+    /// A speed test or tuning ended. Off unless switched on.
+    pub fn tuning(&self) -> bool {
+        self.notify_tuning.unwrap_or(false)
+    }
+}
+
 /// The app's changes to `[residency]`, kept in settings.json.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -353,6 +387,8 @@ pub struct AppSettings {
     pub schema_version: Option<u32>,
     #[serde(skip_serializing_if = "UiPrefs::is_empty")]
     pub ui: UiPrefs,
+    #[serde(skip_serializing_if = "DesktopPrefs::is_empty")]
+    pub desktop: DesktopPrefs,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_webui_db: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -390,6 +426,7 @@ impl AppSettings {
         }
         cfg.folders.clone_from(&self.folders);
         cfg.ui.clone_from(&self.ui);
+        cfg.desktop.clone_from(&self.desktop);
         if let Some(n) = self.max_loaded_models {
             cfg.max_loaded_models = n;
         }
@@ -611,13 +648,14 @@ mod tests {
         let dir = temp.path();
         std::fs::write(
             dir.join("settings.json"),
-            r#"{"schema_version":7,"auto_load":false,"ui":{"theme":"dark","accent":"teal","onboarding":"pending"},"pins":{"a":1}}"#,
+            r#"{"schema_version":7,"auto_load":false,"ui":{"theme":"dark","accent":"teal","onboarding":"pending"},"desktop":{"notify_tuning":true,"sound":"x"},"pins":{"a":1}}"#,
         )
         .unwrap();
         std::fs::write(dir.join("profiles.json"), r#"{"m":{"idle_unload_minutes":3,"keep_alive":"10m"}}"#).unwrap();
         let cfg = load_config(dir).unwrap();
         assert!(written_by_newer(dir, &cfg));
         assert_eq!(cfg.ui.theme.as_deref(), Some("dark"));
+        assert!(cfg.desktop.failures() && cfg.desktop.tuning());
         let mut s = load_settings(dir).unwrap();
         s.auto_load = Some(true);
         s.ui.onboarding = Some("done".into());
@@ -627,6 +665,7 @@ mod tests {
         assert_eq!(saved["pins"]["a"], 1);
         assert_eq!(saved["ui"]["accent"], "teal");
         assert_eq!(saved["ui"]["onboarding"], "done");
+        assert_eq!(saved["desktop"], serde_json::json!({"notify_tuning": true, "sound": "x"}));
         assert_eq!(saved["auto_load"], true);
         save_profiles(dir, &load_profiles(dir).unwrap()).unwrap();
         assert!(std::fs::read_to_string(dir.join("profiles.json")).unwrap().contains("keep_alive"));

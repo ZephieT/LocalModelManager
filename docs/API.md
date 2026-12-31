@@ -232,7 +232,7 @@ Open WebUI 和 Cindy 的 `database_selected` 表示界面是否覆盖默认位�
 | GET | `/lmm/requests` | 请求明细，见[请求记录](#请求记录) |
 | PUT | `/lmm/requests` | `{"days": 90}` 设置请求记录保留的天数（0 到 3650，0 表示退出时清空）。改短时立即删除更早的记录。返回 `retention`；记录文件打不开时返回 500 |
 | DELETE | `/lmm/requests` | `{}`；清空请求记录，测速和调参历史保留 |
-| PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true, "residency": {"idle_unload_minutes": 30, "switch_wait_secs": 10}}`，都可省略；`residency` 见[驻留时间](#驻留时间)，`idle_unload_minutes` 最大 43200，`switch_wait_secs` 最大 300，改动后已加载模型的空闲时间重新计算；`/lmm/status` 的 `residency` 是当前值；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。`{"ui":{"theme":"dark","lan_migrated":true}}` 保存界面偏好，`theme` 为 `system`、`light` 或 `dark`；`onboarding` 是首次使用引导的状态，`pending` 或 `done`，其他值返回 400，没有这个字段表示引导出现之前就装好的，不会自动弹出。保存到 settings.json，返回新的 status。status 的 `ui` 是当前偏好，`config_schema` 是配置格式版本 `version` 和 `newer`（配置被更新版本的管理器写过） |
+| PUT | `/lmm/settings` | `{"max_loaded_models": 1, "auto_load": true, "residency": {"idle_unload_minutes": 30, "switch_wait_secs": 10}}`，都可省略；`residency` 见[驻留时间](#驻留时间)，`idle_unload_minutes` 最大 43200，`switch_wait_secs` 最大 300，改动后已加载模型的空闲时间重新计算；`/lmm/status` 的 `residency` 是当前值；`max_loaded_models` 1 表示一次一个模型，0 表示不限；`auto_load` 在客户端里列出所有模型、选中时自动加载（默认开）。`{"ui":{"theme":"dark","lan_migrated":true}}` 保存界面偏好，`theme` 为 `system`、`light` 或 `dark`；`onboarding` 是首次使用引导的状态，`pending` 或 `done`，其他值返回 400，没有这个字段表示引导出现之前就装好的，不会自动弹出。`{"desktop":{"notify_failures":true,"notify_tuning":false}}` 是桌面程序的系统通知：模型加载失败或出错（默认开）、测速和自动调参完成（默认关），可以只传一个。保存到 settings.json，返回新的 status。status 的 `ui` 和 `desktop` 是当前偏好，`config_schema` 是配置格式版本 `version` 和 `newer`（配置被更新版本的管理器写过） |
 | POST | `/lmm/clients/opencode/export-plugin` | `{}` 将内置的 `lmm-remote.js` 导出到下载目录下的版本文件夹，返回 `path`。同内容可重复导出。已存在不同内容的同名文件或写入失败时返回 409 |
 | GET | `/lmm/clients/{client}` | 预览连接和自动同步状态（`client` 为 `opencode`、`open-webui` 或 `cindy`） |
 | PUT | `/lmm/clients/{client}` | `{}` 立即应用并保留同步开关，`{"auto_sync":true}` 立即应用并开启同步，均可附带预览的 `target` 绝对路径以核对目标。`{"auto_sync":false}` 关闭同步并保留客户端配置。OpenCode 使用 `{"takeover":"预览确认值"}` 单独接管冲突的 `providers.lmm`，返回原文件的 `backup` 路径。目标变化、确认值失效、无法安全合并或首次连接无可用模型时，写入请求返回 409 |
@@ -456,7 +456,7 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 | `resync` | 无法补发漏掉的事件（id 来自上一次运行、太旧或格式不对），或客户端读得太慢被挤掉。不保存 | 收到后应重新读取完整状态。读得太慢时它的 `id` 是当时最新的，后面可能还跟着几条序号更小的事件，可以忽略 |
 | `model_loading` | 开始加载 | `request`（本机）或 `remote_request`（家庭设备触发）；`data.engine_id`、`data.estimated_bytes`、`data.prompt_cache`（同预览接口）、`data.unloaded`（为它卸载的模型） |
 | `model_ready` | 加载完成 | |
-| `model_failed` | 加载失败或运行中出错 | `load`（加载失败）、`fatal_log`（日志里出现致命错误）、`exited`（引擎退出） |
+| `model_failed` | 加载失败或运行中出错；加载到一半被卸载不算失败 | `load`（加载失败）、`fatal_log`（日志里出现致命错误）、`exited`（引擎退出） |
 | `model_unloading` | 开始停止引擎（最多约 15 秒），之后是 `model_unloaded` | 同 `model_unloaded` |
 | `model_unloaded` | 模型卸载 | `user`（手动或点“清除”）、`cleared`（重新加载前清掉了失败的实例）、`replaced`（达到 `max_loaded_models`，给别的模型让位）、`make_room`（为别的模型腾内存）、`idle`（超过你设置的闲置时间）、`keep_alive`（超过客户端请求的时间）、`client_request`（Ollama 客户端请求卸载）、`quit`（程序退出）。`idle` 和 `keep_alive` 带 `data.idle_limit`（`secs`、`source`）和 `data.loaded_by` |
 | `model_pinned`、`model_unpinned` | 钉住、取消钉住 | |

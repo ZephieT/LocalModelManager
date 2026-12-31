@@ -1385,6 +1385,8 @@ impl Manager {
                     tracing::info!("{} is ready on port {}", watch.model_id, spec.port);
                     me.events.emit(Draft::new("model_ready", format!("{} is ready", watch.model_id)).model(&watch.model_id));
                 }
+                // Unloaded before it was ready: the engine ended because it was told to.
+                Err(_) if *watch.state.read().await == InstanceState::Stopping => return,
                 Err(e) => {
                     tracing::warn!("{} failed to load: {e}", watch.model_id);
                     watch.failed.store(true, Ordering::Relaxed);

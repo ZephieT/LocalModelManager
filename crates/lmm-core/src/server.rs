@@ -208,6 +208,7 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("connect.js", include_str!("../../../ui/js/connect.js")),
     ("engines.js", include_str!("../../../ui/js/engines.js")),
     ("system.js", include_str!("../../../ui/js/system.js")),
+    ("desktop.js", include_str!("../../../ui/js/desktop.js")),
     ("update.js", include_str!("../../../ui/js/update.js")),
     ("onboarding.js", include_str!("../../../ui/js/onboarding.js")),
     ("main.js", include_str!("../../../ui/js/main.js")),
@@ -2347,6 +2348,7 @@ async fn status(State(mgr): State<Shared>) -> Response {
         "config_issues": config::issues(&mgr.config_dir),
         "config_schema": {"version": config::CONFIG_SCHEMA_VERSION, "newer": config::written_by_newer(&mgr.config_dir, &cfg)},
         "ui": cfg.ui,
+        "desktop": {"notify_failures": cfg.desktop.failures(), "notify_tuning": cfg.desktop.tuning()},
         "legacy_bind": !matches!(cfg.bind.as_str(),"127.0.0.1"|"localhost"|"::1"|"[::1]") && !mgr.config_dir.join("sharing.json").exists(),
     }))
     .into_response()
@@ -3012,6 +3014,7 @@ struct SettingsBody {
     auto_load: Option<bool>,
     residency: Option<residency::Patch>,
     ui: Option<UiPatch>,
+    desktop: Option<DesktopPatch>,
 }
 
 #[derive(Deserialize)]
@@ -3020,6 +3023,13 @@ struct UiPatch {
     theme: Option<String>,
     lan_migrated: Option<bool>,
     onboarding: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopPatch {
+    notify_failures: Option<bool>,
+    notify_tuning: Option<bool>,
 }
 
 /// Settings the app can change; saved to settings.json beside config.toml.
@@ -3056,6 +3066,10 @@ async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) ->
             }
             s.ui.onboarding = Some(onboarding);
         }
+    }
+    if let Some(desktop) = b.desktop {
+        s.desktop.notify_failures = desktop.notify_failures.or(s.desktop.notify_failures);
+        s.desktop.notify_tuning = desktop.notify_tuning.or(s.desktop.notify_tuning);
     }
     if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());

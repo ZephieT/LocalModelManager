@@ -1081,6 +1081,8 @@ mod tests {
         assert_eq!(log.usage(None, None, 0).await.unwrap().by_day.len(), 1);
         assert_eq!(log.usage(Some(late + 1), Some(late + 3_700_000), 540).await.unwrap().totals.requests, 1);
 
+        assert_eq!(log.last_used().await.unwrap().len(), log.usage(None, None, 0).await.unwrap().by_model.len());
+
         let run = log.list(Filter { run_id: Some("run-1".into()), ..Default::default() }, 10).await.unwrap();
         assert_eq!((run.len(), run[0].kind), (1, Kind::Tune));
     }
@@ -1096,6 +1098,7 @@ mod tests {
             log.add(e);
         }
         assert_eq!(all(&log).await.len(), 4);
+        assert_eq!(log.last_used().await.unwrap(), [("m".to_owned(), now)]);
         log.set_days(30).await.unwrap();
         let kept = |rows: Vec<Entry>| rows.iter().map(|e| e.kind).collect::<Vec<_>>();
         assert_eq!(kept(all(&log).await), [Kind::Request, Kind::Request, Kind::Tune]);

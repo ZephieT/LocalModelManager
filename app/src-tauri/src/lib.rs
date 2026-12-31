@@ -1,14 +1,16 @@
 //! Desktop shell: runs the Local Model Manager core in-process and shows its web
 //! UI in a native window with a translucent (vibrancy / Mica) background.
 
+mod desktop;
 mod identity;
+mod menu;
+mod notify;
+mod tray;
 mod update;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
 use tauri::{Manager as _, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{oneshot, Mutex, Notify};
@@ -126,8 +128,16 @@ pub fn run() {
         // Registered first: a second launch (a copy still in a mounted dmg, or the installed
         // app next to the standalone Windows exe) focuses this window and exits before it
         // touches the gateway, so there is one tray and one quit path that stops the models.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        // The login entry starting late must not bring up a window nobody asked for.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !desktop::hidden(args) {
+                show_main(app);
+            }
+        }))
+        .plugin(tauri_plugin_autostart::Builder::new().arg(desktop::HIDDEN).build())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
@@ -137,6 +147,9 @@ pub fn run() {
             update::update_install,
             update::update_cancel,
             update::update_now,
+            desktop::desktop_state,
+            desktop::desktop_autostart,
+            desktop::desktop_try_notification,
         ])
         .setup(|app| {
             // An old daemon may still expose management on every interface.
@@ -183,7 +196,12 @@ pub fn run() {
                 identity::carry_over_storage(&app.config().identifier);
             }
             let version = app.package_info().version.to_string();
-            app.manage(update::Updates::new(gateway, &lmm_core::config::config_dir(), &version));
+            let updates = update::Updates::new(gateway.clone(), &lmm_core::config::config_dir(), &version);
+            // An update starts the app with the arguments it had, but the user was looking at
+            // the window when they pressed the button.
+            let hidden = desktop::hidden(std::env::args()) && !updates.just_tried();
+            app.manage(updates);
+            app.manage(desktop::OwnGateway(gateway.is_some()));
             app.manage(Shutdown { signal, done: Mutex::new(Some(done_rx)), quitting: AtomicBool::new(false) });
 
             // `kill`, logging out or a terminal closing: stop the models before exiting,
@@ -214,6 +232,7 @@ pub fn run() {
                 .title("本地模型管理器")
                 .inner_size(1180.0, 780.0)
                 .min_inner_size(900.0, 600.0)
+                .visible(!hidden)
                 // The page may call this app's commands, so nothing else opens in its window.
                 .on_navigation(move |url| {
                     url.as_str() == "about:blank" || (url.host_str() == Some("127.0.0.1") && url.port_or_known_default() == Some(port))
@@ -241,20 +260,11 @@ pub fn run() {
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let _ = &window;
 
-            let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "卸载全部模型并退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit_item])?;
-            let mut tray = TrayIconBuilder::with_id("tray").tooltip("本地模型管理器").menu(&menu).on_menu_event(|app, event| {
-                match event.id.as_ref() {
-                    "show" => show_main(app),
-                    "quit" => quit(app),
-                    _ => {}
-                }
-            });
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
+            menu::install(app.handle(), gateway.clone())?;
+            if let Some(mgr) = gateway {
+                notify::install(app.handle(), mgr);
             }
-            tray.build(app)?;
+            desktop::repair_autostart(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {

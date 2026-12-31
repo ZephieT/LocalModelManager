@@ -200,6 +200,22 @@ test("switching auto-load keeps sharing edits in progress", async () => {
 });
 
 // Runs last: it stops modeld.
+test("unloading a model that is still loading isn't reported as a failure", async () => {
+  const s = listen();
+  try {
+    await s.wait((e) => e.code === "connected");
+    assert.equal((await post(`/lmm/models/${A}/load`)).status, 200);
+    assert.equal((await post(`/lmm/models/${A}/unload`)).status, 200);
+    await s.wait((e) => e.code === "model_unloaded" && e.reason === "user");
+    // The load notices the stopped engine within half a second.
+    await new Promise((r) => setTimeout(r, 1200));
+    assert.deepEqual(s.seen.filter((e) => e.code === "model_failed"), []);
+  } finally {
+    s.close();
+    await s.done;
+  }
+});
+
 test("quitting isn't held up by an open event stream", async () => {
   const s = listen();
   try {

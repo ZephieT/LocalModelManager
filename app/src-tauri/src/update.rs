@@ -93,6 +93,11 @@ impl Updates {
         Self { gateway, phase: Mutex::default(), last: take_attempt(config_dir, version), cancel: Notify::new(), now: Notify::new() }
     }
 
+    /// Whether this start follows an update, installed or not.
+    pub fn just_tried(&self) -> bool {
+        self.last.is_some()
+    }
+
     /// Ends a download or a wait that is under way.
     pub fn call_off(&self) {
         self.cancel.notify_waiters();
