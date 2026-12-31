@@ -1104,29 +1104,32 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
 /// the gateway's prompt analyzer without waking or swapping models.
 async fn count_tokens(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Value, model: &str) -> Response {
     let resolved = mgr.resolve_id(model).await;
-    if remote && sharing::approved(&mgr, &resolved).await.is_none() {
+    let shared = if remote { sharing::approved(&mgr, &resolved).await } else { None };
+    if remote && shared.is_none() {
         return err(StatusCode::NOT_FOUND, "model not available");
     }
-    let ready_anthropic = {
-        let instances = mgr.instances.read().await;
-        match instances.get(&resolved) {
-            Some(i) if i.api.iter().any(|a| a == "anthropic") => {
-                matches!(*i.state.read().await, crate::manager::InstanceState::Ready)
-            }
-            _ => false,
-        }
-    };
-    let estimated = monitor::analyze_prompt(&v).total();
-    let estimate = || Json(json!({"input_tokens": estimated})).into_response();
-    if !ready_anthropic {
-        if !remote && !mgr.servable_models().await.iter().any(|(id, _)| id == &resolved) {
-            return err(StatusCode::NOT_FOUND, format!("unknown model {model}"));
-        }
-        return estimate();
+    let mut found = mgr.instances.read().await.get(&resolved).cloned();
+    // Only local clients may use an upstream alias.
+    if !remote && found.is_none() {
+        found = mgr.by_upstream_name(&resolved).await;
     }
-    let Ok(inst) = mgr.instance_for(model, remote).await else {
-        return estimate();
-    };
+    if !remote && found.is_none() && !mgr.servable_models().await.iter().any(|(id, _)| id == &resolved) {
+        return err(StatusCode::NOT_FOUND, format!("unknown model {model}"));
+    }
+    let estimate = json!({"input_tokens": monitor::analyze_prompt(&v).total()});
+    let mut native = found.filter(|i| i.api.iter().any(|a| a == "anthropic"));
+    if let Some((approved, _)) = &shared {
+        native = native.filter(|i| i.shared_model.as_ref() == Some(approved));
+    }
+    if let Some(inst) = &native {
+        if *inst.state.read().await != InstanceState::Ready {
+            native = None;
+        }
+    }
+    // No lease: counting isn't use. A lease would restart the model's idle time, hold up a
+    // switch, and make the model this device's. An engine that stops meanwhile only costs
+    // the exact count.
+    let Some(inst) = native else { return Json(estimate).into_response() };
     if let Some(obj) = v.as_object_mut() {
         obj.insert("model".into(), Value::String(inst.upstream_model.read().await.clone()));
     }
@@ -1140,19 +1143,18 @@ async fn count_tokens(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
         req = req.bearer_auth(k);
     }
     let Ok(up) = send_within(req).await else {
-        return estimate();
+        return Json(estimate).into_response();
     };
     let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED) {
-        return estimate();
+        return Json(estimate).into_response();
     }
-    let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_string();
     let bytes = tokio::time::timeout(FIRST_RESPONSE, up.bytes()).await.ok().and_then(Result::ok).unwrap_or_default();
+    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
     if !status.is_success() {
-        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
         return if remote { remote_rejection(status, parsed.as_ref()) } else { (status, bytes).into_response() };
     }
-    (status, [(header::CONTENT_TYPE, ct)], bytes).into_response()
+    Json(parsed.filter(|v| v["input_tokens"].is_u64()).unwrap_or(estimate)).into_response()
 }
 
 /// Bridges `/v1/messages` to an OpenAI-only engine's `/v1/chat/completions` endpoint.
@@ -4338,5 +4340,30 @@ mod tests {
         let (status, text) = local_post(&mgr, "/v1/messages", json!({"model": "missing", "messages": []})).await;
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!((status, v["type"].as_str()), (StatusCode::NOT_FOUND, Some("error")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn counting_tokens_does_not_count_as_using_the_model() {
+        fn engine(v: Value) -> Response {
+            match v["messages"][0]["content"].as_str().unwrap() {
+                "odd" => Json(json!({"error": "no"})).into_response(),
+                _ => Json(json!({"input_tokens": 77})).into_response(),
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let inst = stub_model(&mgr, "llamacpp", &["openai", "anthropic"], "/v1/messages/count_tokens", engine).await;
+        *inst.upstream_model.write().await = "Upstream/Name".into();
+        let ask = |model: &str, text: &str| json!({"model": model, "messages": [{"role": "user", "content": text}]});
+        // A local client may use the engine's own name for the model, as with /v1/messages.
+        for model in ["stub", "Upstream/Name"] {
+            let (status, text) = local_post(&mgr, "/v1/messages/count_tokens", ask(model, "hello")).await;
+            assert_eq!((status, text.as_str()), (StatusCode::OK, "{\"input_tokens\":77}"), "{model}");
+        }
+        let (status, text) = local_post(&mgr, "/v1/messages/count_tokens", ask("stub", "odd")).await;
+        assert!(status == StatusCode::OK && text.contains("input_tokens"), "{text}");
+        // Idle unloading goes by these, and Claude Code counts before every message.
+        assert_eq!(inst.last_used.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(inst.requests.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

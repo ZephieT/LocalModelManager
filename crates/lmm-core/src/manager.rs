@@ -1839,7 +1839,7 @@ impl Manager {
         Some(eng.manifest.api.iter().any(|a| a == api))
     }
 
-    async fn by_upstream_name(&self, name: &str) -> Option<Arc<Instance>> {
+    pub(crate) async fn by_upstream_name(&self, name: &str) -> Option<Arc<Instance>> {
         for i in self.instances.read().await.values() {
             if *i.upstream_model.read().await == name {
                 return Some(i.clone());
