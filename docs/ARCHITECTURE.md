@@ -46,7 +46,7 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `core.js` | `$`、`esc`、`gb` 和各种格式化、页内对话框 `ask`、`api`、`toast`、主题、窗口拖动、共享状态 `status` / `models` / `current` |
+| `core.js` | `$`、`esc`、`gb` 和各种格式化、键盘和读屏支持（见“无障碍”）、页内对话框 `ask`、`api`、`toast`、主题、窗口拖动、共享状态 `status` / `models` / `current` |
 | `events.js` | 事件流客户端：`connectEvents` 用 `fetch` 读 `/lmm/events`，断线后 1 秒起、最长 10 秒重连并带上 `Last-Event-ID`；`onEvent` 注册处理函数，`nextEvent` 等下一条符合条件的事件 |
 | `models.js` | 路由 `route`、侧栏内存、`refreshStatus` 和顶部警告、模型卡片、加载和卸载、搜索、重新检测 |
 | `residency.js` | 卡片上的倒计时和钉住按钮，「本机状态」里的闲置卸载和等待时间 |
@@ -66,7 +66,21 @@
 
 只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
 
-`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`embedding`（小嵌入模型的卡片、预览和说明）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速、检查引擎更新）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`library`（模型库的估算说明、筛选、排序、焦点、打开文件夹、空列表）、`onboarding`（引导只在新安装时出现、每一步、跳过、稍后再说、接着上次、重新打开；`startModeld({ fresh: true })` 让 modeld 自己生成配置）、`update`（更新卡片的每一步，桌面外壳的命令是假的）、`desktop`（登录启动和通知的开关，桌面外壳的命令是假的）、`combined`（测速和调参碰上自动卸载、内存不足和退出）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`embedding`（小嵌入模型的卡片、预览和说明）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速、检查引擎更新）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`library`（模型库的估算说明、筛选、排序、焦点、打开文件夹、空列表）、`onboarding`（引导只在新安装时出现、每一步、跳过、稍后再说、接着上次、重新打开；`startModeld({ fresh: true })` 让 modeld 自己生成配置）、`update`（更新卡片的每一步，桌面外壳的命令是假的）、`desktop`（登录启动和通知的开关，桌面外壳的命令是假的）、`combined`（测速和调参碰上自动卸载、内存不足和退出）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）、`a11y`（每个视图、抽屉标签和对话框的名称、标签和引用检查，焦点、方向键、Esc 和读屏播报）。
+
+## 无障碍
+
+目标是只用键盘，或者用 VoiceOver、讲述人都能完成所有操作（WCAG 2.1 AA）。公用的部分都在 `core.js`，新界面照下面做：
+
+- **名称。** 每个控件都要有名称，只有占位文字不算。列表里重复的按钮用 `aria-label` 带上对象，例如「加载 xx」，必须包含按钮上显示的字。表头写 `scope`（用 `tableHead`），表格、图表（`role="img"`）和进度条写 `aria-label`，图表用一句话概括数字
+- **对话框。** 盖住窗口的一层用 `openDialog(层, { close, home })` 打开，`closeDialog(层)` 关闭，不要自己监听 Esc 或切换 `hidden`。它管背景 `inert`、Tab 不出去、Esc 只关最上面一层、关闭后焦点回到打开它的按钮。用 `showModal()` 的 `<dialog>` 由浏览器管这些，内容用 `drawDialog` 换
+- **重画。** 会定时刷新的列表用 `setHtml`，内容没变就不动；一定要重画时用 `keepFocus` 包起来，焦点会回到同一个控件（按 `id` 或 `data-*` 认），控件没了就去 `fallback`。同一页可能出现两次的东西用类名，不用 `id`
+- **单选和标签页。** 容器写 `role="radiogroup"` 或 `tablist`，按钮写 `role="radio"` 或 `tab`，选中状态用 `markChosen` 设置。方向键、Home 和 End 已经统一处理，相当于点击
+- **播报。** `toast` 会同时念出来，出错用 `toastError`（会打断正在念的内容）。画面上没有提示的变化用 `say`，一件事只说一次。每秒都变的数字不要放进 `role="status"`，进度用 `role="progressbar"`。写 `role="status"` 的文字用 `setText`
+- **只在 `title` 里的说明。** 放在能聚焦的控件上：用键盘移过去会显示出来，读屏也会念。普通文字上的重要说明，加 `tabindex="0"`，或者用 `.sr-only` 再写一遍
+- **输入法。** 自己处理 Esc、回车或方向键时先看 `composing(e)`，正在选字时不处理
+- **样式。** 不要去掉焦点框。会裁剪内容的容器给焦点框留 4 像素。颜色不能是唯一的区别。动画、减少透明度、增强对比度和强制颜色的规则在 `style.css` 末尾
+- 新视图在 `tools/ui-test/a11y.test.mjs` 里加一次 `check(page, …)`
 
 ## 客户端请求回放
 
