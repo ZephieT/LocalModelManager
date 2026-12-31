@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The app's own page may move the window, set its theme, open a file picker, open an official release in the default browser and install an update.",
+  "description": "The app's own page may move the window, set its theme, open a file picker, open an official release in the default browser, install an update, switch launch at login and show a sample notification.",
   "windows": [
     "main"
   ],
@@ -24,6 +24,9 @@
     "allow-update-install",
     "allow-update-cancel",
     "allow-update-now",
+    "allow-desktop-state",
+    "allow-desktop-autostart",
+    "allow-desktop-try-notification",
     {
       "identifier": "opener:allow-open-url",
       "allow": [{ "url": "https://github.com/ZephieT/LocalModelManager/releases/tag/*" }]
