@@ -262,6 +262,7 @@ Open WebUI 和 Cindy 的 `database_selected` 表示界面是否覆盖默认位�
 | GET | `/lmm/strays` | 没人管的引擎进程（父进程已经不在了）：`pid`、`engine_id`、`engine_name`、`memory_bytes`、`command_line`、`model_file` |
 | POST | `/lmm/strays/{pid}/stop` | `{}`；先重新确认它还是没人管的引擎，再停止（Ctrl+C，3 秒后 SIGTERM，10 秒后强制结束；Windows 上直接结束它和它启动的进程）。不是的话返回 409 |
 | GET | `/lmm/engines` | `status` 和 `installed` 保留已配置引擎的状态和完整描述。与 `/lmm/status` 一样，`discovered` 单独列出启动或重新检测时发现的其他程序，每项包含 `id`、`name`、`path`、向导预设 `preset`、建议地址 `base_url`（本机预设为 null）。`cli_only` 表示仅找到配套命令行工具。`service_status` 是默认地址的自动探测结果，取值为 `unchecked`、`unreachable`、`auth_required`、`invalid_response` 或 `online`，本机预设为 null。有效的空列表也算在线。服务类型不再按端口推断 |
+| POST | `/lmm/engines/check-updates` | `{}` 到 GitHub 查已安装的引擎有没有新版本，只在用户点「检查引擎更新」时调用。只查描述文件里写了 [`[releases]`](ENGINES.md#新版本提示) 的引擎，不下载也不安装。返回 `{"engines":[…],"checked_at_ms":…}`，见[引擎更新检查](#引擎更新检查) |
 | POST | `/lmm/engines/validate` | `{"toml": "..."}` 检查描述文件 |
 | POST | `/lmm/engines` | `{"toml": "..."}` 或 `{"manifest": {...}}`，可带 `program_path`（填路径设置程序，空字符串清除，不带则不变）和 `replaces`（修改时原来的 id）。保存到配置目录并重新检测 |
 | GET | `/lmm/engines/presets` | 向导第一步的类型：`llamacpp-custom`、`mlx-lm`、`koboldcpp`、`remote`、`custom`，各带说明、`supported_here` 和一份可改的描述 |
@@ -292,6 +293,20 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 - splash 这类按 `--max-memory` 运行的引擎，分到的上限少于它想要的一半时，也算放不下
 - 别的程序（Ollama、LM Studio、手动启动的 llama-server 等）里的模型会从预算里扣除，只算占 1 GiB 以上的进程，`config.toml` 里 `count_other_programs = false` 可以关掉。管理器只读取占用，不会让它们卸载。程序名和占用只出现在本机的 `/lmm` 接口和本机客户端的错误说明里，家庭设备只收到 `not_enough_memory` 和固定文字
 - 没人管的引擎（`stray_engine`）占的内存也算在已用里：它们映射的模型文件在系统看来是“可用”的缓存，不算进去就会以为放得下
+
+#### 引擎更新检查
+
+`POST /lmm/engines/check-updates` 的 `engines` 按引擎各一项，没写 `[releases]` 的不列出：
+
+```json
+{"id": "llamacpp", "version": "version: 13005 (0a069810e)", "installed": "b13005", "latest": "b13120",
+ "newer": true, "url": "https://github.com/ggml-org/llama.cpp/releases/tag/b13120", "code": null}
+```
+
+- `version` 是引擎输出的原文，`installed` 和 `latest` 是从里面和标签里读出的版本，读不出时 `installed` 为 null，`latest` 为标签原文
+- `newer` 为 `false` 表示已是最新，或者装的比最新发布的还新。为 null 表示说不准，原因在 `code`：`not_comparable`（查到了最新版本，但两边没法比较）、`no_release`（没有正式版本或没有这个仓库）、`rate_limited`（GitHub 限制了查询次数，未登录时每小时 60 次）、`network`、`timeout`、`http_error`、`bad_response`、`bad_repository`（描述文件里的仓库写法不对，没有发出请求）
+- `url` 是最新版本的发布页，标签里有特殊字符时为 null
+- 一个引擎查询失败不影响其他引擎，请求本身仍返回 200。整个查询最长约 15 秒。不发事件
 
 #### 嵌入模型的位置
 

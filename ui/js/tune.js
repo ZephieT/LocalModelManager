@@ -334,6 +334,14 @@ async function loadTuneHistory() {
   box.querySelectorAll("[data-rec]").forEach((b) => b.addEventListener("click", () => toggleRecord(b, tuneRecords[b.dataset.rec])));
 }
 
+// Speeds measured on another version of the engine may not hold any more.
+function engineChangedHtml(r) {
+  const now = status?.engines?.find((e) => e.id === r.engine?.id)?.version;
+  if (!now || !r.engine.version || now === r.engine.version) return "";
+  const short = (v) => v.replace(/^version:\s*/i, "");
+  return `<p class="muted">这次结果是用 ${esc(short(r.engine.version))} 测的，现在是 ${esc(short(now))}，速度可能不一样了。</p>`;
+}
+
 // Opens a saved record under its row, or folds it away.
 function toggleRecord(button, r) {
   const tr = button.closest("tr");
@@ -348,7 +356,7 @@ function toggleRecord(button, r) {
   const body = r.kind === "bench"
     ? `<p class="muted">${esc(loaded ? "当时的参数：" + loaded : "当时没有自己设的参数，都用默认值。")}</p>`
     : recordHtml(r, "当时");
-  cell.innerHTML = `<td colspan="7">${body}</td>`;
+  cell.innerHTML = `<td colspan="7">${engineChangedHtml(r)}${body}</td>`;
   tr.after(cell);
   bindAdopt(cell, r);
 }

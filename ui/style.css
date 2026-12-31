@@ -455,3 +455,7 @@ button.usage-name:hover { text-decoration: underline; }
 .day-bars > div:hover i { opacity: 1; }
 .day-bars .ax { bottom: -16px; left: 50%; transform: translateX(-50%); }
 .hint { cursor: help; }
+
+/* Engine update check: the result sits on its own line under the engine */
+.engine-row .engine-update { flex-basis: 100%; gap: 10px; overflow-wrap: anywhere; }
+#engine-updates { margin: 12px 0; gap: 10px; }

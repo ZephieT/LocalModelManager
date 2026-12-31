@@ -24,6 +24,13 @@ fatal_logs = ["kIOGPUCommandBufferCallbackErrorOutOfMemory", "Insufficient Memor
 maps_model_file = true
 no_mmap_flags = ["--no-mmap"]
 
+# Where new versions are announced, for 「检查引擎更新」. Stable versions are tagged v1.2.0; every
+# build is also a prerelease tagged b13005. A program that prints only a build number is
+# compared with the builds.
+[releases]
+github = "ggml-org/llama.cpp"
+build_tag = "b"
+
 # Keep the full 1120-token image budget without allocating a larger physical batch.
 # The context ceiling is handled separately by the context auto-fit rule below.
 [model_defaults.gemma4]

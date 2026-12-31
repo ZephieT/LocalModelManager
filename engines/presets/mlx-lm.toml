@@ -14,6 +14,11 @@ api = ["openai"]
 args = ["--model", "{model_path}", "--host", "{host}", "--port", "{port}"]
 import_ignore = ["--model", "--host", "--port"]
 
+# Where new versions are announced, for 「检查引擎更新」. The server can't print its own version,
+# so the app can only show the newest one.
+[releases]
+github = "ml-explore/mlx-lm"
+
 [draft]
 args = ["--draft-model", "{draft}"]
 requires = "--draft-model"
