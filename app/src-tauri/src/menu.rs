@@ -160,12 +160,11 @@ async fn models(mgr: &Manager) -> Models {
 
     // Requests are remembered over a restart. A model loaded by hand that nobody has asked
     // anything yet is only known from this run's events.
-    let mut seen = mgr.requests.last_used().await.unwrap_or_default();
-    seen.extend(mgr.events.recent().iter().filter(|e| e.code == "model_loading").filter_map(|e| Some((e.model_id.clone()?, e.at_ms))));
-    let mut used = Vec::new();
-    for (id, at) in seen {
-        // A renamed model keeps its requests under the old id.
-        used.push((mgr.resolve_id(&id).await, at));
+    let mut used: Vec<_> = mgr.last_used().await.into_iter().collect();
+    for e in mgr.events.recent().iter().filter(|e| e.code == "model_loading") {
+        if let Some(id) = &e.model_id {
+            used.push((mgr.resolve_id(id).await, e.at_ms));
+        }
     }
     let catalog = mgr.catalog.read().await;
     let offered: HashSet<&str> = catalog.iter().filter(|m| !m.is_draft && !m.engines.is_empty()).map(|m| m.id.as_str()).collect();

@@ -709,6 +709,17 @@ impl Manager {
         self.ids.lock().unwrap().aliases_of(id)
     }
 
+    /// When each model last had a request, by its present id. A renamed model keeps its
+    /// requests under the old one.
+    pub async fn last_used(&self) -> HashMap<String, u64> {
+        let mut found = HashMap::new();
+        for (id, ms) in self.requests.last_used().await.unwrap_or_default() {
+            let newest = found.entry(self.resolve_id(&id).await).or_insert(ms);
+            *newest = ms.max(*newest);
+        }
+        found
+    }
+
     pub async fn entry(&self, id: &str) -> Option<CatalogEntry> {
         self.catalog.read().await.iter().find(|e| e.id == id).cloned()
     }

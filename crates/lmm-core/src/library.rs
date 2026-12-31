@@ -9,7 +9,7 @@
 //! Reading the library changes nothing: no engine runs, no event goes out and the load
 //! lock isn't touched.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -138,16 +138,6 @@ async fn fit_of(mgr: &Manager, entry: &CatalogEntry, file: Option<&Path>, limit:
     })
 }
 
-/// When each model last had a request, by its present id.
-async fn last_used(mgr: &Manager) -> HashMap<String, u64> {
-    let mut found = HashMap::new();
-    for (id, ms) in mgr.requests.last_used().await.unwrap_or_default() {
-        let newest = found.entry(mgr.resolve_id(&id).await).or_insert(ms);
-        *newest = ms.max(*newest);
-    }
-    found
-}
-
 async fn read(mgr: &Arc<Manager>) -> serde_json::Value {
     let catalog = mgr.catalog.read().await.clone();
     let installed: HashSet<String> = mgr.engines.read().await.iter().map(|e| e.id().to_owned()).collect();
@@ -155,7 +145,7 @@ async fn read(mgr: &Arc<Manager>) -> serde_json::Value {
     // Engines left without a manager hold their memory until the user stops them.
     let limit = mgr.memory_budget().await.saturating_sub(others).saturating_sub(mgr.stray_bytes());
     let card = live_gpu(mgr, |_| true).await.map(|(adapter, other_used)| Card { adapter, other_used });
-    let used = last_used(mgr).await;
+    let used = mgr.last_used().await;
     let mut total_bytes = 0u64;
     let mut counted = HashSet::new();
     let mut models = Vec::with_capacity(catalog.len());
