@@ -78,8 +78,16 @@ fn is_local_guest_db(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("cindy-local-"))
 }
 
+/// When the database was last written. A running Cindy writes to the `-wal` file beside it,
+/// and the database itself can stay unchanged for days.
 fn modified_ms(path: &Path) -> Option<u64> {
-    std::fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+    let time = |path: &Path| {
+        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+        Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis().min(u64::MAX as u128) as u64)
+    };
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    time(path).max(time(Path::new(&wal)))
 }
 
 fn candidate_info(path: &Path) -> Value {
@@ -478,6 +486,23 @@ mod tests {
         assert_eq!(candidate_info(&local_db)["kind"], "local");
         assert!(validate_database(&found.paths[0]).is_ok());
         assert!(validate_database(&invalid).is_err());
+    }
+
+    #[test]
+    fn the_account_in_use_is_listed_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (used, idle) = (dir.path().join("cindy-a.db"), dir.path().join("cindy-b.db"));
+        let at = |path: &Path, secs| {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        at(&used, 100);
+        at(&dir.path().join("cindy-a.db-wal"), 300);
+        at(&idle, 200);
+        let mut paths = vec![idle.clone(), used.clone()];
+        sort_candidates(&mut paths);
+        assert_eq!(paths, [used.clone(), idle]);
+        assert_eq!(candidate_info(&used)["modified_ms"], 300_000);
     }
 
     #[test]
