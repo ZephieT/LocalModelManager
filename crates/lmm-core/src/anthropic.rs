@@ -203,8 +203,7 @@ fn map_stop_reason(reason: Option<&str>, has_tools: bool) -> &'static str {
     match reason {
         Some("tool_calls" | "function_call") => "tool_use",
         Some("length") => "max_tokens",
-        Some("stop") if has_tools => "tool_use",
-        Some("stop") | None => "end_turn",
+        Some("stop") | None if has_tools => "tool_use",
         _ => "end_turn",
     }
 }
@@ -234,9 +233,9 @@ pub(crate) fn from_openai_json(v: &Value, requested_model: &str) -> Value {
     }
     let mut has_tools = false;
     if let Some(calls) = msg["tool_calls"].as_array() {
-        for (i, c) in calls.iter().enumerate() {
+        for c in calls {
             has_tools = true;
-            let id = c["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("toolu_{i}"));
+            let id = tool_id(c);
             let name = c["function"]["name"].as_str().unwrap_or("");
             let input: Value = c["function"]["arguments"]
                 .as_str()
@@ -267,7 +266,19 @@ pub(crate) fn from_openai_json(v: &Value, requested_model: &str) -> Value {
 enum BlockKind {
     Thinking,
     Text,
+    /// Position in `StreamBridge::tools`.
     Tool(usize),
+}
+
+struct ToolCall {
+    index: Option<u64>,
+    id: String,
+}
+
+/// Clients match results to calls by id across the whole conversation, so an id we make
+/// up must not come back in a later answer.
+fn tool_id(call: &Value) -> String {
+    call["id"].as_str().filter(|s| !s.is_empty()).map_or_else(|| format!("toolu_{}", uuid::Uuid::new_v4().simple()), str::to_string)
 }
 
 /// Converts an OpenAI Chat Completions SSE stream into Anthropic Messages SSE events.
@@ -281,7 +292,7 @@ pub(crate) struct StreamBridge {
     buf: Vec<u8>,
     block_index: usize,
     open_block: Option<BlockKind>,
-    has_tools: bool,
+    tools: Vec<ToolCall>,
     stop_reason: Option<String>,
     input_tokens: u64,
     cached_tokens: u64,
@@ -299,7 +310,7 @@ impl StreamBridge {
             buf: Vec::new(),
             block_index: 0,
             open_block: None,
-            has_tools: false,
+            tools: Vec::new(),
             stop_reason: None,
             input_tokens: 0,
             cached_tokens: 0,
@@ -426,15 +437,25 @@ impl StreamBridge {
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             for c in calls {
-                self.has_tools = true;
-                let idx = c["index"].as_u64().unwrap_or(0) as usize;
-                let id = c["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("toolu_{idx}"));
-                let name = c["function"]["name"].as_str().unwrap_or("");
-                self.ensure_started(out);
-                if self.open_block != Some(BlockKind::Tool(idx)) {
-                    self.open(out, BlockKind::Tool(idx), json!({"type": "tool_use", "id": id, "name": name, "input": {}}));
+                let partial = c["function"]["arguments"].as_str().filter(|s| !s.is_empty());
+                let known = self.known_tool(c);
+                let at = known.unwrap_or(self.tools.len());
+                if known.is_none() {
+                    let id = tool_id(c);
+                    let name = c["function"]["name"].as_str().unwrap_or("");
+                    self.ensure_started(out);
+                    self.open(out, BlockKind::Tool(at), json!({"type": "tool_use", "id": id, "name": name, "input": {}}));
+                    self.tools.push(ToolCall { index: c["index"].as_u64(), id });
+                } else if self.open_block != Some(BlockKind::Tool(at)) {
+                    if partial.is_none() {
+                        continue;
+                    }
+                    // Anthropic streams one block after the other, so a finished call can't be
+                    // continued. Dropping the piece would run the tool with broken arguments.
+                    self.fail_into("engine mixed the pieces of parallel tool calls", out);
+                    return;
                 }
-                if let Some(partial) = c["function"]["arguments"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(partial) = partial {
                     Self::emit(
                         out,
                         "content_block_delta",
@@ -446,6 +467,21 @@ impl StreamBridge {
         if let Some(reason) = ch["finish_reason"].as_str() {
             self.stop_reason = Some(reason.to_string());
         }
+    }
+
+    /// Which call a piece belongs to; None starts a new one. The index alone doesn't tell:
+    /// older Ollama versions send 0 for every call, older mlx-lm ones neither index nor id.
+    fn known_tool(&self, call: &Value) -> Option<usize> {
+        let index = call["index"].as_u64();
+        let id = call["id"].as_str().filter(|s| !s.is_empty());
+        let named = call["function"]["name"].as_str().is_some_and(|s| !s.is_empty());
+        let at = match (index, id) {
+            (Some(_), _) => self.tools.iter().rposition(|t| t.index == index)?,
+            (None, Some(id)) => self.tools.iter().rposition(|t| t.id == id)?,
+            (None, None) => self.tools.len().checked_sub(1)?,
+        };
+        let another = named && id.map_or(index.is_none(), |id| id != self.tools[at].id);
+        (!another).then_some(at)
     }
 
     fn finish_into(&mut self, out: &mut String) {
@@ -462,7 +498,7 @@ impl StreamBridge {
         if self.cached_tokens > 0 {
             usage["cache_read_input_tokens"] = json!(self.cached_tokens);
         }
-        let reason = map_stop_reason(self.stop_reason.as_deref(), self.has_tools);
+        let reason = map_stop_reason(self.stop_reason.as_deref(), !self.tools.is_empty());
         Self::emit(
             out,
             "message_delta",
@@ -693,5 +729,57 @@ mod tests {
         let raw = [sse(&[text]), format!("data: {}", stop("stop")).into_bytes()].concat();
         let whole = bridge(&[&raw]);
         assert_eq!(whole[whole.len() - 2]["delta"]["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn parallel_tool_calls_stay_apart_without_a_usable_index() {
+        // Every call with index 0 (older Ollama), or no index and no id (older mlx-lm).
+        let same = bridge(&[&sse(&[
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "read", "arguments": "{\"p\":1}"}})),
+            tool(json!({"index": 0, "id": "call_b", "function": {"name": "read", "arguments": "{\"p\":2}"}})),
+            stop("tool_calls"),
+        ])]);
+        let calls = tools(&same);
+        assert_eq!(
+            calls.iter().map(|c| (c.0.as_str(), c.2.as_str())).collect::<Vec<_>>(),
+            [("call_a", "{\"p\":1}"), ("call_b", "{\"p\":2}")]
+        );
+        let bare = bridge(&[&sse(&[
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"id": null, "type": "function", "function": {"name": "read", "arguments": "{\"p\":1}"}},
+                {"id": null, "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+            ]}}]}),
+            stop("tool_calls"),
+        ])]);
+        let calls = tools(&bare);
+        assert_eq!(calls.iter().map(|c| (c.1.as_str(), c.2.as_str())).collect::<Vec<_>>(), [("read", "{\"p\":1}"), ("ls", "{}")]);
+        assert_ne!(calls[0].0, calls[1].0);
+        // Repeating the id with every piece doesn't start a new call.
+        let repeated = bridge(&[&sse(&[
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "read", "arguments": "{\"p\""}})),
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "read", "arguments": ":1}"}})),
+            stop("tool_calls"),
+        ])]);
+        assert_eq!(tools(&repeated), [("call_a".into(), "read".into(), "{\"p\":1}".into())]);
+        // An empty last piece for a finished call is no new call.
+        let trailing = bridge(&[&sse(&[
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "read", "arguments": "{}"}})),
+            tool(json!({"index": 1, "id": "call_b", "function": {"name": "ls", "arguments": "{}"}})),
+            tool(json!({"index": 0, "function": {"arguments": ""}})),
+            stop("tool_calls"),
+        ])]);
+        assert_eq!(tools(&trailing).len(), 2, "{trailing:?}");
+    }
+
+    #[test]
+    fn made_up_tool_ids_differ_between_answers() {
+        let reply = json!({"choices": [{"message": {"tool_calls": [{"id": "", "function": {"name": "ls", "arguments": "{}"}}]}, "finish_reason": "stop"}]});
+        let id = || from_openai_json(&reply, "m")["content"][0]["id"].as_str().unwrap().to_string();
+        assert!(!id().is_empty());
+        assert_ne!(id(), id());
+        let stream = || {
+            tools(&bridge(&[&sse(&[tool(json!({"index": 0, "function": {"name": "ls", "arguments": "{}"}})), stop("stop")])]))[0].0.clone()
+        };
+        assert_ne!(stream(), stream());
     }
 }
