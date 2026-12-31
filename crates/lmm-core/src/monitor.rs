@@ -22,6 +22,8 @@ const MAX_BODY: usize = 8 << 20;
 /// Sustained shared GPU memory threshold (Windows WDDM spillover warning).
 const SPILL_MIN_SHARED: u64 = 1 << 30;
 const SPILL_MIN_DEDICATED: u64 = 1 << 30;
+/// The warning ends below this (768 MiB).
+const SPILL_END_SHARED: u64 = 3 << 28;
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -187,6 +189,8 @@ pub struct Monitor {
     /// Bytes of the mapped model files in memory now, and the most there have been.
     files_resident: AtomicU64,
     files_peak: AtomicU64,
+    /// See `set_vram_free`.
+    vram_free: AtomicU64,
     /// Where finished requests are recorded, and what is known about the model.
     source: Option<Source>,
 }
@@ -427,24 +431,33 @@ impl Monitor {
         self.inner.lock().unwrap().samples.back().and_then(|s| s.vram_bytes)
     }
 
+    /// Dedicated GPU memory nobody uses, 0 when unknown (from the sampler).
+    pub fn set_vram_free(&self, bytes: u64) {
+        self.vram_free.store(bytes, Ordering::Relaxed);
+    }
+
     /// Windows WDDM shared GPU memory spillover: returns `(shared_bytes, dedicated_bytes)`
-    /// when the engine holds >= 1 GiB in shared GPU memory across two consecutive recent samples.
+    /// once the engine holds 1 GiB in shared GPU memory in two samples in a row, until it
+    /// falls clearly below that, so a value around the limit doesn't blink on and off.
     pub fn vram_spilled(&self) -> Option<(u64, u64)> {
         let time = now_ms();
         let inner = self.inner.lock().unwrap();
-        let mut samples = inner.samples.iter().rev();
-        let last = samples.next()?;
-        let prev = samples.next()?;
+        let last = inner.samples.back()?;
         if time.saturating_sub(last.t) > 6000 {
             return None;
         }
-        let ok = |s: &ResourceSample| match (s.shared_vram_bytes, s.vram_bytes) {
-            (Some(shared), Some(ded)) if shared >= SPILL_MIN_SHARED && ded >= SPILL_MIN_DEDICATED => Some((shared, ded)),
-            _ => None,
-        };
-        let (shared, ded) = ok(last)?;
-        ok(prev)?;
-        Some((shared, ded))
+        // What would still fit in dedicated memory didn't spill: it is host memory the
+        // engine shares with the GPU on purpose, as with layers kept on the CPU.
+        if last.shared_vram_bytes.unwrap_or(0) <= self.vram_free.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (mut spilled, mut streak) = (false, 0);
+        for s in &inner.samples {
+            let (shared, dedicated) = (s.shared_vram_bytes.unwrap_or(0), s.vram_bytes.unwrap_or(0));
+            streak = if shared >= SPILL_MIN_SHARED && dedicated >= SPILL_MIN_DEDICATED { streak + 1 } else { 0 };
+            spilled = streak >= 2 || spilled && shared >= SPILL_END_SHARED && dedicated >= SPILL_MIN_DEDICATED;
+        }
+        spilled.then(|| (last.shared_vram_bytes.unwrap_or(0), last.vram_bytes.unwrap_or(0)))
     }
 
     /// Newest sample's mapped-file part (see `ResourceSample::mapped_bytes`).
@@ -1046,7 +1059,9 @@ pub async fn sampler(mgr: Arc<crate::Manager>) {
         let gpu = tokio::task::spawn_blocking(vram::by_pid).await.unwrap_or_default();
         #[cfg(not(windows))]
         let gpu = HashMap::new();
+        let vram_free = mgr.hardware.gpu.as_ref().map_or(0, |g| vram::free(&gpu, g.budget_bytes()));
         for (pid, mon, files) in targets {
+            mon.set_vram_free(vram_free);
             let mut usage = tree_usage(&sys, pid, t, &gpu);
             // A mapped model file's pages may be in memory without showing in the process's
             // resident size (on Apple Silicon the GPU reads them directly), so ask the
@@ -1569,6 +1584,22 @@ mod tests {
         });
         let spilled = mon.vram_spilled();
         assert_eq!(spilled, Some((3 << 30, 22 << 30)));
+        // Host memory shared with the GPU isn't a spill while the card has room for it.
+        mon.set_vram_free(3 << 30);
+        assert_eq!(mon.vram_spilled(), None);
+        mon.set_vram_free(500 << 20);
+        // It stays while the amount hovers around the limit, and ends well below it.
+        let mut later = *mon.inner.lock().unwrap().samples.back().unwrap();
+        later.shared_vram_bytes = Some(900 << 20);
+        mon.push_sample(later);
+        assert_eq!(mon.vram_spilled(), Some((900 << 20, 22 << 30)));
+        later.shared_vram_bytes = Some(700 << 20);
+        mon.push_sample(later);
+        assert_eq!(mon.vram_spilled(), None);
+        later.shared_vram_bytes = Some(900 << 20);
+        mon.push_sample(later);
+        mon.push_sample(later);
+        assert_eq!(mon.vram_spilled(), None);
 
         let heavy = RequestRecord {
             started_ms: now,
