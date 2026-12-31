@@ -41,14 +41,14 @@ function renderUsage() {
       <div class="glass card hidden" id="usage-empty"></div>
       <div class="glass card hidden" id="usage-days"><h3>每天的 token</h3><div id="usage-chart"></div></div>
       <div class="usage-tables hidden" id="usage-tables">
-        <div class="glass card"><h3>按模型</h3><div class="mon-table" id="usage-models"></div></div>
-        <div class="glass card"><h3>按设备</h3><div class="mon-table" id="usage-devices"></div></div>
+        <div class="glass card"><h3>按模型</h3><div class="mon-table" id="usage-models" role="region" aria-label="按模型统计" tabindex="0"></div></div>
+        <div class="glass card"><h3>按设备</h3><div class="mon-table" id="usage-devices" role="region" aria-label="按设备统计" tabindex="0"></div></div>
       </div>
       <div class="glass card hidden" id="usage-list">
         <div class="row"><h3>请求明细</h3><span class="spacer"></span>
           <select class="glass-input" id="usage-result" aria-label="按结果筛选">
             <option value="">全部结果</option><option value="done">完成</option><option value="failed">出错</option><option value="stopped">已停止</option></select></div>
-        <div class="mon-table" id="usage-rows"></div>
+        <div class="mon-table" id="usage-rows" role="region" aria-label="请求明细" tabindex="0"></div>
         <button type="button" class="btn small hidden" id="usage-more">更多</button>
       </div>
       <div class="glass card" id="usage-settings">
@@ -67,7 +67,7 @@ function renderUsage() {
     });
     $("#usage-models").addEventListener("click", (e) => {
       const b = e.target.closest("[data-model]");
-      if (b) openDrawer(b.dataset.model, "monitor").catch(() => { $("#d-close").click(); toast("模型已不可用。"); });
+      if (b) openDrawer(b.dataset.model, "monitor").catch(() => { $("#d-close").click(); toastError("模型已不可用。"); });
     });
     $("#usage-result").onchange = (e) => { usageView.result = e.target.value; loadRequests(); };
     $("#usage-more").onclick = () => loadRequests(true);
@@ -79,10 +79,7 @@ function renderUsage() {
 }
 
 function markUsageRange() {
-  document.querySelectorAll("#usage-range button").forEach((b) => {
-    b.classList.toggle("on", b.dataset.range === usageView.range);
-    b.setAttribute("aria-checked", String(b.dataset.range === usageView.range));
-  });
+  markChosen($("#usage-range"), (b) => b.dataset.range === usageView.range);
 }
 
 // refresh: the same range again, so pages opened with 更多 stay.
@@ -138,15 +135,15 @@ function drawUsage(d) {
     if (usageView.range !== "1") setHtml($("#usage-chart"), dayChart(d.by_day));
     const count = (n) => `<td>${tokens(n).join("")}</td>`;
     const cells = (r) => `<td>${fmtNum(r.requests)}</td>${count(r.prompt_tokens)}${count(r.completion_tokens)}<td>${fmtTps(r.gen_tps)}</td>`;
-    const head = "<th>请求</th><th>输入</th><th>输出</th><th>平均速度</th>";
-    setHtml($("#usage-models"), `<table><tr><th>模型</th>${head}</tr>${d.by_model.map((r) => {
+    const head = ["请求", "输入", "输出", "平均速度"];
+    setHtml($("#usage-models"), `<table aria-label="按模型统计"><tr>${tableHead("模型", ...head)}</tr>${d.by_model.map((r) => {
       const title = esc(r.model_id) + (r.last_ms ? `\n最近使用 ${whenText(r.last_ms)}` : "");
       const name = models.some((m) => m.id === r.model_id)
         ? `<button type="button" class="usage-name" data-model="${esc(r.model_id)}" title="${title}">${esc(r.model_id)}</button>`
         : `<span class="usage-name" title="${title}">${esc(r.model_id || "–")}</span>`;
       return `<tr><td>${name}</td>${cells(r)}</tr>`;
     }).join("")}</table>`);
-    setHtml($("#usage-devices"), `<table><tr><th>设备</th>${head}</tr>${d.by_device.map((r) =>
+    setHtml($("#usage-devices"), `<table aria-label="按设备统计"><tr>${tableHead("设备", ...head)}</tr>${d.by_device.map((r) =>
       `<tr><td><span class="usage-name" title="${esc(deviceName(r))}">${esc(deviceName(r))}</span></td>${cells(r)}</tr>`).join("")}</table>`);
   }
 
@@ -196,7 +193,10 @@ function dayChart(byDay) {
     const tip = `${d.label}\n请求 ${fmtNum(d.requests)}\n输入 ${fmtNum(d.input)} token\n输出 ${fmtNum(d.output)} token`;
     return `<div title="${tip}">${total ? `<i style="height:max(2px,${(total / top * 100).toFixed(1)}%)"></i>` : ""}${(count - 1 - i) % step ? "" : `<span class="ax">${d.label}</span>`}</div>`;
   }).join("");
-  return `<div class="day-chart" role="img" aria-label="每天的输入和输出 token 总数">${lines}<div class="day-bars">${bars}</div></div>`;
+  const sums = days.map((d) => d.input + d.output);
+  const most = sums.indexOf(Math.max(...sums));
+  const summary = `最近 ${count} 天每天的输入和输出 token：合计 ${fmtNum(sums.reduce((a, b) => a + b, 0))}，最多的一天是 ${days[most].label}，有 ${fmtNum(sums[most])}，今天 ${fmtNum(sums.at(-1))}`;
+  return `<div class="day-chart" role="img" aria-label="${summary}">${lines}<div class="day-bars">${bars}</div></div>`;
 }
 
 // The first page, or with `more` the page after the last one shown.
@@ -217,7 +217,7 @@ async function loadRequests(more = false) {
   } catch {
     if (run !== usageView.listRun) return;
     usageView.listBusy = button.disabled = false;
-    if (more) toast("暂时无法读取请求记录。");
+    if (more) toastError("暂时无法读取请求记录。");
     else if (usageView.shown !== wanted) {
       Object.assign(usageView, { rows: [], next: null, pages: 0, shown: null });
       button.classList.add("hidden");
@@ -239,7 +239,8 @@ function drawRequests() {
   setHtml($("#usage-rows"), usageView.rows.length
     ? requestTable(usageView.rows, {
       apiHead: "接口",
-      extraHead: "<th>来源设备</th><th>模型</th>",
+      label: "请求明细",
+      extraHead: ["来源设备", "模型"],
       extra: (r) => [deviceName(r), r.model_id || "–"].map((v) => `<td><span class="usage-name" title="${esc(v)}">${esc(v)}</span></td>`).join(""),
     })
     : `<div class="chart-empty">没有符合条件的请求。</div>`);
@@ -262,7 +263,7 @@ async function saveUsageDays(event) {
     toast("记录保留时间已保存");
   } catch {
     back();
-    toast("无法保存记录保留时间，请检查配置目录权限。", 5000);
+    toastError("无法保存记录保留时间，请检查配置目录权限。", 5000);
     return loadUsage();
   } finally {
     usageView.saving = false;
@@ -275,7 +276,7 @@ async function clearUsage() {
   try {
     await api("/lmm/requests", { method: "DELETE", body: {} });
     toast("请求记录已清空");
-  } catch { toast("无法清空记录，请稍后重试。", 5000); }
+  } catch { toastError("无法清空记录，请稍后重试。", 5000); }
   await loadUsage();
 }
 

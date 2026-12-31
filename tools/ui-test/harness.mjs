@@ -5,7 +5,7 @@
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -36,12 +36,43 @@ export async function addModels(dir, names) {
   for (const name of names) await copyFile(path.join(smoke, "tiny-test-Q4_K_M.gguf"), path.join(dir, `${name}-Q4_K_M.gguf`));
 }
 
-async function launch(root, base) {
+function start(root) {
   // Keep detection inside the temp directory: no real config, model caches or client settings.
-  const env = { ...process.env, HOME: root, LMM_CONFIG_DIR: root, XDG_CONFIG_HOME: root };
+  const env = { ...process.env, HOME: root, LMM_CONFIG_DIR: root, XDG_CONFIG_HOME: root, XDG_DATA_HOME: path.join(root, ".local/share") };
   env.HF_HUB_CACHE = path.join(root, "hf-cache");
   env.LLAMA_CACHE = path.join(root, "llama-cache");
-  const child = spawn(MODELD, [], { env, stdio: ["ignore", "pipe", "pipe"] });
+  return spawn(MODELD, [], { env, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+// Lets modeld create its configuration itself, as on a fresh install, then edits what a test
+// needs in the file it wrote: a free port, and nothing outside the temp directory.
+async function firstRun(root, port, enginePaths) {
+  const file = path.join(root, "config.toml");
+  const child = start(root);
+  child.stdout.resume();
+  child.stderr.resume();
+  const exited = once(child, "exit");
+  try {
+    for (let i = 0; !(await access(file).then(() => true, () => false)); i++) {
+      if (i > 150) throw new Error("modeld wrote no config.toml");
+      await sleep(100);
+    }
+  } finally {
+    child.kill("SIGKILL");
+    await exited;
+  }
+  const text = (await readFile(file, "utf8"))
+    .replace(/^gateway_port = .*$/m, `gateway_port = ${port}`)
+    .replace(/^probe_ports = \[[^\]]*\]$/m, "probe_ports = []")
+    .replace(/^\[engine_paths\]$/m, `[engine_paths]\n${enginePaths}`);
+  if (!text.includes(`gateway_port = ${port}`) || !text.includes("probe_ports = []") || !text.includes("[engine_paths]")) {
+    throw new Error("unexpected generated config.toml:\n" + text);
+  }
+  await writeFile(file, text);
+}
+
+async function launch(root, base) {
+  const child = start(root);
   child.output = "";
   child.stdout.on("data", (d) => (child.output += d));
   child.stderr.on("data", (d) => (child.output += d));
@@ -58,28 +89,35 @@ async function launch(root, base) {
   }
 }
 
-export async function startModeld({ models = ["tiny-test"] } = {}) {
+// fresh: modeld creates its own configuration, so it counts as a first install. The model
+// folder and (with engine: false) the fake engine are then there, but not configured.
+export async function startModeld({ models = ["tiny-test"], fresh = false, engine: withEngine = true } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "lmm-ui-"));
   const modelDir = path.join(root, "models");
   await mkdir(path.join(root, "engines"));
-  await copyFile(path.join(smoke, "fake.toml"), path.join(root, "engines/fake.toml"));
+  if (withEngine) await copyFile(path.join(smoke, "fake.toml"), path.join(root, "engines/fake.toml"));
   const engine = path.join(root, "fake-engine");
   await copyFile(path.join(smoke, "fake-engine"), engine);
   await chmod(engine, 0o755);
   await addModels(modelDir, models);
   const port = await freePort();
-  await writeFile(
-    path.join(root, "config.toml"),
-    `gateway_port = ${port}\nmodel_dirs = [${JSON.stringify(modelDir)}]\nprobe_ports = []\n` +
-      `open_webui_db = ${JSON.stringify(path.join(root, "missing.db"))}\n` +
-      `cindy_db = ${JSON.stringify(path.join(root, "missing-cindy.db"))}\n[engine_paths]\nfake = ${JSON.stringify(engine)}\n`,
-  );
+  const enginePaths = withEngine ? `fake = ${JSON.stringify(engine)}\n` : "";
+  if (fresh) await firstRun(root, port, enginePaths);
+  else {
+    await writeFile(
+      path.join(root, "config.toml"),
+      `gateway_port = ${port}\nmodel_dirs = [${JSON.stringify(modelDir)}]\nprobe_ports = []\n` +
+        `open_webui_db = ${JSON.stringify(path.join(root, "missing.db"))}\n` +
+        `cindy_db = ${JSON.stringify(path.join(root, "missing-cindy.db"))}\n[engine_paths]\n${enginePaths}`,
+    );
+  }
   const base = `http://127.0.0.1:${port}`;
   let child = await launch(root, base);
   return {
     base,
     root,
     modelDir,
+    engine,
     log: () => child.output,
     // Stops modeld; the engine it started goes with it. Safe to call twice.
     async stop() {
@@ -104,7 +142,8 @@ export async function startModeld({ models = ["tiny-test"] } = {}) {
 // Opens the page served by modeld. Every uncaught error, rejected promise and
 // console.error from the page is collected in `errors`.
 // `shell` stands in for the desktop app's commands: { command: (args) => result }.
-export async function openPage(base, { hash = "", storage = {}, shell = null } = {}) {
+// `stub` answers a path instead of modeld: { "/lmm/path": () => value }.
+export async function openPage(base, { hash = "", storage = {}, shell = null, stub = {} } = {}) {
   const errors = [];
   const virtualConsole = new VirtualConsole();
   virtualConsole.on("jsdomError", (e) => errors.push(e.stack || String(e)));
@@ -129,7 +168,9 @@ export async function openPage(base, { hash = "", storage = {}, shell = null } =
           init.signal.addEventListener("abort", () => controller.abort());
           opts.signal = controller.signal;
         }
-        return fetch(new URL(String(input), base), opts);
+        const url = new URL(String(input), base);
+        if (stub[url.pathname]) return Promise.resolve(Response.json(stub[url.pathname]()));
+        return fetch(url, opts);
       };
       window.navigator.clipboard = { writeText: async () => {} };
     },
@@ -159,8 +200,9 @@ export async function openPage(base, { hash = "", storage = {}, shell = null } =
       el.dispatchEvent(new window.Event("input", { bubbles: true }));
       el.dispatchEvent(new window.Event("change", { bubbles: true }));
     },
-    key(key) {
-      window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true }));
+    // `on` is the element the key goes to. Returns false when the page handled the key itself.
+    key(key, { on = window.document, ...init } = {}) {
+      return on.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }));
     },
     async go(hash) {
       window.location.hash = hash;
@@ -193,6 +235,13 @@ export async function openPage(base, { hash = "", storage = {}, shell = null } =
     },
   };
   return page;
+}
+
+// The text of an element as it is seen, without what only screen readers get.
+export function seen(el) {
+  const copy = el.cloneNode(true);
+  copy.querySelectorAll(".sr-only").forEach((extra) => extra.remove());
+  return copy.textContent.trim();
 }
 
 // Fails with the page's errors, if any.

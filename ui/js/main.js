@@ -3,12 +3,19 @@
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
 let lastTick = 0;
+let offline = false;
 async function tick() {
   lastTick = Date.now();
   try {
     await Promise.all([refreshStatus(), refreshModels()]);
     syncOpenViews();
-  } catch (e) { toast("连接不上后台服务：" + e.message); }
+    syncOnboarding();
+    offline = false;
+  } catch (e) {
+    // Shown for as long as it lasts, but spoken once.
+    (offline ? showToast : toastError)("连接不上后台服务：" + e.message);
+    offline = true;
+  }
 }
 
 // Brings what is on screen in line with the newest status and model list
@@ -17,6 +24,8 @@ function syncOpenViews() {
   const box = $("#autoload");
   if (box && !box.disabled) box.checked = !!status.auto_load;
   syncResidencySettings();
+  syncLibrary();
+  syncDesktopCard();
   if (!current || $("#drawer").classList.contains("hidden") || !detail || detail.id !== current) return;
   const m = models.find((x) => x.id === current);
   if (!m) return;

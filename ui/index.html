@@ -14,51 +14,60 @@
 <div class="backdrop" aria-hidden="true"><i></i><i></i><i></i></div>
 <div class="dragstrip" data-tauri-drag-region></div>
 <div class="app">
-  <aside class="sidebar glass">
+  <a class="skip-link" id="skip" href="#title">跳到主要内容</a>
+  <aside class="sidebar glass" aria-label="侧边栏">
     <div class="brand" data-tauri-drag-region><img class="logo" src="/logo.png" alt="" draggable="false"><b>本地模型管理器</b></div>
-    <nav>
+    <nav aria-label="主导航">
       <a href="#models" data-view="models">模型</a>
+      <a href="#library" data-view="library">模型库</a>
       <a href="#folders" data-view="folders">模型目录</a>
       <a href="#connect" data-view="connect">连接客户端</a>
       <a href="#engines" data-view="engines">推理引擎</a>
       <a href="#usage" data-view="usage">用量</a>
       <a href="#system" data-view="system">本机状态</a>
     </nav>
-    <div class="mem glass-inset">
+    <div class="mem glass-inset" role="group" aria-label="系统内存" tabindex="0">
       <div class="mem-label"><span>系统内存</span><span id="mem-percent"></span></div>
-      <div class="bar" aria-hidden="true"><div id="mem-bar"></div></div>
+      <div class="bar" id="mem-meter" role="meter" aria-label="已用内存" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="mem-bar"></div></div>
       <div id="mem-text">正在读取…</div>
     </div>
     <div class="theme-row">
       <div class="seg glass-inset" id="theme" role="radiogroup" aria-label="外观">
-        <button type="button" data-theme="light">明</button>
-        <button type="button" data-theme="dark">暗</button>
-        <button type="button" data-theme="system">跟随系统</button>
+        <button type="button" role="radio" data-theme="light">明</button>
+        <button type="button" role="radio" data-theme="dark">暗</button>
+        <button type="button" role="radio" data-theme="system">跟随系统</button>
       </div>
     </div>
   </aside>
 
   <main>
     <header class="topbar" data-tauri-drag-region>
-      <h1 id="title" data-tauri-drag-region>模型</h1>
+      <h1 id="title" tabindex="-1" data-tauri-drag-region>模型</h1>
       <div class="actions">
-        <input id="search" class="glass-input" placeholder="搜索模型" autocomplete="off">
+        <input id="search" class="glass-input" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off">
         <button id="add-engine" class="btn primary hidden">添加引擎</button>
         <button id="rescan" class="btn">重新检测</button>
       </div>
     </header>
 
     <section id="view-models" class="view">
+      <h2 class="sr-only">模型列表</h2>
       <div id="sys-warn" class="glass card warnbox hidden"></div>
-      <div id="models" class="grid"></div>
+      <div id="models" class="grid" role="list"></div>
       <div id="models-empty" class="hidden"></div>
     </section>
 
+    <section id="view-library" class="view hidden">
+      <h2 class="sr-only">模型和草稿</h2>
+      <div id="library"></div>
+    </section>
+
     <section id="view-folders" class="view hidden">
+      <h2 class="sr-only">管理目录</h2>
       <div class="glass card folder-card">
         <h3>添加模型目录</h3>
         <form id="folder-form">
-          <input class="glass-input" id="folder-path" placeholder="输入完整路径，例如 ~/模型" aria-label="模型目录路径" autocomplete="off" required>
+          <input class="glass-input" id="folder-path" placeholder="输入完整路径，例如 ~/模型" aria-label="模型目录路径" aria-describedby="folder-feedback" autocomplete="off" required>
           <button class="btn hidden" type="button" id="folder-pick">选择文件夹…</button>
           <button class="btn primary" type="submit">添加并扫描</button>
         </form>
@@ -72,25 +81,34 @@
     </section>
 
     <section id="view-connect" class="view hidden">
+      <h2 class="sr-only">共享和客户端</h2>
       <div class="cards" id="connect"></div>
     </section>
 
     <section id="view-engines" class="view hidden">
+      <h2 class="sr-only">本机引擎</h2>
       <div id="engines" class="list"></div>
+      <div class="row hidden" id="engine-updates">
+        <button type="button" class="btn small" id="check-engines">检查引擎更新</button>
+        <span class="small" id="check-engines-result" role="status">点了才会联网到 GitHub 查询，只告诉你有没有新版本，不会下载或安装。</span>
+      </div>
       <div id="discovered" class="list"></div>
-      <h3>外部服务</h3>
+      <h3 aria-level="2">外部服务</h3>
       <div id="remotes" class="list"></div>
     </section>
 
     <section id="view-usage" class="view hidden">
+      <h2 class="sr-only">用量统计</h2>
       <div id="usage"></div>
     </section>
 
     <section id="view-system" class="view hidden">
+      <h2 class="sr-only">版本和设置</h2>
       <div class="glass card row">
         <b>管理器版本</b><span id="app-version">正在读取…</span>
         <button type="button" class="btn small" id="check-update">检查更新</button>
         <span class="small muted" id="update-result" role="status"></span>
+        <span class="sr-only" id="update-progress" role="progressbar" aria-label="下载更新" aria-valuemin="0" aria-valuemax="100" hidden></span>
         <a class="btn small hidden" id="update-release" target="_blank" rel="noopener noreferrer">查看发布页</a>
         <button type="button" class="btn small primary hidden" id="update-go"></button>
         <button type="button" class="btn small hidden" id="update-cancel">取消</button>
@@ -101,21 +119,27 @@
 </div>
 
 <div id="drawer" class="drawer hidden">
-  <div class="drawer-panel glass" id="drawer-panel">
-    <header><h2 id="d-title"></h2><button class="btn ghost" id="d-close">关闭</button></header>
-    <div class="tabs"><button data-tab="monitor">监控</button><button data-tab="test">测试对话</button><button data-tab="params" class="on">调参</button><button data-tab="tune">自动调参</button><button data-tab="logs">日志</button></div>
-    <div id="d-body"></div>
+  <div class="drawer-panel glass" id="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="d-title" tabindex="-1">
+    <header><h2 id="d-title"></h2><button type="button" class="btn ghost" id="d-close">关闭</button></header>
+    <div class="tabs" role="tablist" aria-label="模型详情"><button type="button" role="tab" id="tab-monitor" aria-controls="d-body" data-tab="monitor">监控</button><button type="button" role="tab" id="tab-test" aria-controls="d-body" data-tab="test">测试对话</button><button type="button" role="tab" id="tab-params" aria-controls="d-body" data-tab="params">调参</button><button type="button" role="tab" id="tab-tune" aria-controls="d-body" data-tab="tune">自动调参</button><button type="button" role="tab" id="tab-logs" aria-controls="d-body" data-tab="logs">日志</button></div>
+    <div id="d-body" role="tabpanel" tabindex="0"></div>
   </div>
 </div>
-<div id="wizard" class="modal hidden"><div class="glass modal-box" id="wizard-box" role="dialog" aria-modal="true"></div></div>
-<div id="toast" class="toast hidden"></div>
-<div id="ask" class="ask hidden"><div class="glass card ask-box"><p id="ask-text"></p><div id="ask-buttons" class="row"></div></div></div>
+<div id="onboarding" class="modal hidden"><div class="glass modal-box" id="onboarding-box" role="dialog" aria-modal="true" aria-labelledby="onb-title onb-step" tabindex="-1"></div></div>
+<div id="wizard" class="modal hidden"><div class="glass modal-box" id="wizard-box" role="dialog" aria-modal="true" aria-labelledby="wz-title" tabindex="-1"></div></div>
+<div id="toast" class="toast hidden" aria-hidden="true"></div>
+<div id="tip" class="tip hidden" aria-hidden="true"></div>
+<!-- What screen readers are told (say() in core.js). On the page from the start, or the first message is lost. -->
+<div id="said" class="sr-only" role="status" aria-atomic="false"></div>
+<div id="said-now" class="sr-only" role="alert" aria-atomic="false"></div>
+<div id="ask" class="ask hidden"><div class="glass card ask-box" role="alertdialog" aria-modal="true" aria-labelledby="ask-text"><p id="ask-text"></p><div id="ask-buttons" class="row"></div></div></div>
 <!-- Classic scripts in this order; they share one global scope. The daemon serves the same list (server.rs UI_SCRIPTS). -->
 <script src="/js/core.js"></script>
 <script src="/js/events.js"></script>
 <script src="/js/models.js"></script>
 <script src="/js/residency.js"></script>
 <script src="/js/folders.js"></script>
+<script src="/js/library.js"></script>
 <script src="/js/drawer.js"></script>
 <script src="/js/tune.js"></script>
 <script src="/js/monitor.js"></script>
@@ -123,7 +147,9 @@
 <script src="/js/connect.js"></script>
 <script src="/js/engines.js"></script>
 <script src="/js/system.js"></script>
+<script src="/js/desktop.js"></script>
 <script src="/js/update.js"></script>
+<script src="/js/onboarding.js"></script>
 <script src="/js/main.js"></script>
 </body>
 </html>

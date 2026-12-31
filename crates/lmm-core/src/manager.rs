@@ -257,6 +257,17 @@ impl Instance {
             beside: self.side,
         }
     }
+    /// Notes what the engine came to. False once the model is being unloaded: the engine
+    /// then ends because it was told to, which is neither ready nor a failure.
+    async fn reached(&self, next: InstanceState) -> bool {
+        let mut state = self.state.write().await;
+        if *state == InstanceState::Stopping {
+            return false;
+        }
+        *state = next;
+        true
+    }
+
     pub fn touch(&self) {
         self.last_used.store(now(), Ordering::Relaxed);
         self.requests.fetch_add(1, Ordering::Relaxed);
@@ -646,7 +657,7 @@ impl Manager {
         }
         // Clients know the ids they have used, and the usage history follows a renamed file.
         published.extend(self.requests.models().await.unwrap_or_default());
-        let syncing = ["opencode-sync.json", "open-webui-sync.json"].iter().any(|f| self.config_dir.join(f).exists());
+        let syncing = crate::clients::RECORDS.iter().any(|f| self.config_dir.join(f).exists());
         let before = self.catalog.read().await.clone();
         if syncing {
             published.extend(before.iter().chain(catalog.iter()).filter(|e| !e.is_draft).map(|e| e.id.clone()));
@@ -696,6 +707,17 @@ impl Manager {
     /// Old ids that still lead to `id`.
     pub fn aliases_of(&self, id: &str) -> Vec<String> {
         self.ids.lock().unwrap().aliases_of(id)
+    }
+
+    /// When each model last had a request, by its present id. A renamed model keeps its
+    /// requests under the old one.
+    pub async fn last_used(&self) -> HashMap<String, u64> {
+        let mut found = HashMap::new();
+        for (id, ms) in self.requests.last_used().await.unwrap_or_default() {
+            let newest = found.entry(self.resolve_id(&id).await).or_insert(ms);
+            *newest = ms.max(*newest);
+        }
+        found
     }
 
     pub async fn entry(&self, id: &str) -> Option<CatalogEntry> {
@@ -1070,7 +1092,11 @@ impl Manager {
     /// The plan as if the whole budget were free and nothing else ran. The same parameters
     /// always give the same command, whatever the machine's memory looks like right now.
     pub(crate) async fn plan_alone(&self, id: &str, params: &LoadParams) -> Result<LaunchSpec> {
-        let budget = self.memory_budget().await;
+        self.plan_within(id, params, self.memory_budget().await).await
+    }
+
+    /// `plan_alone` with `budget` to use instead of the whole one.
+    pub(crate) async fn plan_within(&self, id: &str, params: &LoadParams, budget: u64) -> Result<LaunchSpec> {
         Ok(self.plan_in_room(id, params, 1, budget, None).await?.0)
     }
 
@@ -1374,18 +1400,24 @@ impl Manager {
                     }
                     // The idle time starts now, not when the load began.
                     watch.residency.restart();
-                    *watch.state.write().await = InstanceState::Ready;
+                    if !watch.reached(InstanceState::Ready).await {
+                        return;
+                    }
                     if !remote {
                         me.clients_changed.notify_one();
                     }
                     tracing::info!("{} is ready on port {}", watch.model_id, spec.port);
                     me.events.emit(Draft::new("model_ready", format!("{} is ready", watch.model_id)).model(&watch.model_id));
                 }
+                // Unloaded before it was ready: the engine ended because it was told to.
+                Err(_) if *watch.state.read().await == InstanceState::Stopping => return,
                 Err(e) => {
                     tracing::warn!("{} failed to load: {e}", watch.model_id);
                     watch.failed.store(true, Ordering::Relaxed);
                     me.stop_engine(&proc_, Duration::from_secs(5)).await;
-                    *watch.state.write().await = InstanceState::Failed(e.to_string());
+                    if !watch.reached(InstanceState::Failed(e.to_string())).await {
+                        return;
+                    }
                     if !remote {
                         me.clients_changed.notify_one();
                     }
@@ -1406,8 +1438,10 @@ impl Manager {
                 seen = next;
                 if let Some(line) = fatal {
                     tracing::warn!("{} reported a fatal error: {line}", watch.model_id);
+                    if !watch.reached(InstanceState::Failed(format!("engine reported an error: {line}"))).await {
+                        return;
+                    }
                     watch.failed.store(true, Ordering::Relaxed);
-                    *watch.state.write().await = InstanceState::Failed(format!("engine reported an error: {line}"));
                     if !remote {
                         me.clients_changed.notify_one();
                     }
@@ -1420,9 +1454,11 @@ impl Manager {
                     return;
                 }
                 if let Some(status) = proc_.exited().await {
-                    let tail = proc_.logs.tail(10).join("\n");
+                    let tail = proc_.last_lines(10).await;
+                    if !watch.reached(InstanceState::Failed(format!("engine exited ({status}):\n{tail}"))).await {
+                        return;
+                    }
                     watch.failed.store(true, Ordering::Relaxed);
-                    *watch.state.write().await = InstanceState::Failed(format!("engine exited ({status}):\n{tail}"));
                     if !remote {
                         me.clients_changed.notify_one();
                     }
@@ -1839,7 +1875,7 @@ impl Manager {
         Some(eng.manifest.api.iter().any(|a| a == api))
     }
 
-    async fn by_upstream_name(&self, name: &str) -> Option<Arc<Instance>> {
+    pub(crate) async fn by_upstream_name(&self, name: &str) -> Option<Arc<Instance>> {
         for i in self.instances.read().await.values() {
             if *i.upstream_model.read().await == name {
                 return Some(i.clone());
@@ -2017,6 +2053,8 @@ pub(crate) mod tests {
         let mut hardware = detect::detect_hardware();
         hardware.total_memory_bytes = total;
         hardware.unified_memory = false;
+        // This computer's own card would cap the automatic context.
+        hardware.gpu = None;
         Arc::new(Manager {
             settings_lock: Mutex::new(()),
             sharing: Mutex::new(Sharing::read(dir)),
@@ -2089,7 +2127,7 @@ pub(crate) mod tests {
         })
     }
 
-    pub(super) fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
+    pub(crate) fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
         let inst = Instance {
             model_id: id.into(),
             engine_id: "llamacpp".into(),
@@ -2133,6 +2171,18 @@ pub(crate) mod tests {
             cpu_percent: 0.0,
         });
         Arc::new(inst)
+    }
+
+    #[tokio::test]
+    async fn an_unload_is_not_overtaken_by_what_the_engine_does() {
+        let inst = loaded("m", 0, 0, 0, 0);
+        *inst.state.write().await = InstanceState::Loading;
+        assert!(inst.reached(InstanceState::Ready).await);
+        *inst.state.write().await = InstanceState::Stopping;
+        for next in [InstanceState::Ready, InstanceState::Failed("exited".into())] {
+            assert!(!inst.reached(next).await);
+            assert_eq!(*inst.state.read().await, InstanceState::Stopping);
+        }
     }
 
     #[tokio::test]
@@ -2353,6 +2403,25 @@ pub(crate) mod tests {
         mgr.requests.add(Entry::new(Kind::Request, None, "big-renamed", "llamacpp", Default::default()));
         let rows = crate::requests::recent(&mgr, "big-renamed", 10).await;
         assert_eq!(rows.iter().map(|r| r.model_id.as_str()).collect::<Vec<_>>(), ["big-renamed", "big"]);
+    }
+
+    #[tokio::test]
+    async fn every_client_sync_keeps_model_ids_stable() {
+        for record in crate::clients::RECORDS {
+            let dir = tempfile::tempdir().unwrap();
+            let mgr = test_manager(dir.path(), 32 * GIB_BYTES);
+            let gguf = Some(crate::detect::gguf::GgufInfo { name: Some("Big".into()), ..Default::default() });
+            mgr.catalog.write().await[0].gguf.clone_from(&gguf);
+            // The client has the id in its own config, though nothing was ever asked of the model.
+            std::fs::write(dir.path().join(record), r#"{"path":"/tmp/client","url":"http://127.0.0.1:11500/v1"}"#).unwrap();
+            let mut next = mgr.catalog.read().await.clone();
+            next[0].id = "big-renamed".into();
+            next[0].path = Some(dir.path().join("big-renamed.gguf"));
+            let settled = mgr.settle_ids(&mut next).await;
+            *mgr.catalog.write().await = next;
+            mgr.commit_ids(settled).await;
+            assert_eq!(mgr.resolve_id("big").await, "big-renamed", "{record}");
+        }
     }
 
     #[tokio::test]

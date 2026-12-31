@@ -57,6 +57,8 @@ pub struct ProcHandle {
     job: Option<crate::job::Job>,
     /// Set once what was left of the engine's process group (Windows: its job) after it ended has been stopped.
     group_done: AtomicBool,
+    /// The tasks that copy the engine's output into `logs`; they end with the output.
+    readers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// Copies an engine's output into the log, one line at a time. Bytes that aren't
@@ -106,11 +108,12 @@ pub fn spawn(spec: &LaunchSpec) -> Result<Arc<ProcHandle>> {
     let job = start_in_job(&child).map_err(|e| anyhow!("failed to start {}: {e}", spec.program.display()))?;
     let logs = LogBuffer::default();
     logs.push(format!("$ {}", spec.command_line()));
+    let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
-        tokio::spawn(copy_lines(BufReader::new(out), logs.clone()));
+        readers.push(tokio::spawn(copy_lines(BufReader::new(out), logs.clone())));
     }
     if let Some(err) = child.stderr.take() {
-        tokio::spawn(copy_lines(BufReader::new(err), logs.clone()));
+        readers.push(tokio::spawn(copy_lines(BufReader::new(err), logs.clone())));
     }
     Ok(Arc::new(ProcHandle {
         pid: child.id(),
@@ -121,6 +124,7 @@ pub fn spawn(spec: &LaunchSpec) -> Result<Arc<ProcHandle>> {
         #[cfg(windows)]
         job,
         group_done: AtomicBool::new(false),
+        readers: Mutex::new(readers),
     }))
 }
 
@@ -162,6 +166,15 @@ impl ProcHandle {
                 _ => None,
             },
         }
+    }
+
+    /// The last lines of an engine that has ended. Its end can be noticed before its output
+    /// has been read, and the reason it gave would be missing. Something it started that
+    /// still holds the output open is not waited for long.
+    pub async fn last_lines(&self, n: usize) -> String {
+        let readers = std::mem::take(&mut *self.readers.lock().await);
+        let _ = tokio::time::timeout(Duration::from_secs(1), futures_util::future::join_all(readers)).await;
+        self.logs.tail(n).join("\n")
     }
 
     /// The engine ended by itself: stop helper processes it left in its group, once,
@@ -281,7 +294,7 @@ pub async fn wait_ready(http: &reqwest::Client, spec: &LaunchSpec, proc_: &ProcH
     let mut seen = 0;
     loop {
         if let Some(status) = proc_.exited().await {
-            let tail = proc_.logs.tail(15).join("\n");
+            let tail = proc_.last_lines(15).await;
             bail!("engine exited ({status}) before it was ready:\n{tail}");
         }
         // An engine that stays up after a fatal error would otherwise hold the load
@@ -367,6 +380,17 @@ pub(crate) mod tests {
             stop_path: None,
             embedding: false,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_that_ends_at_once_still_says_why() {
+        let spec = shell("echo loading; echo 'no such model' >&2; exit 3", &[]);
+        let p = spawn(&spec).unwrap();
+        // Blocks this test's only thread, so nothing has read the output yet.
+        std::thread::sleep(Duration::from_millis(300));
+        let e = wait_ready(&reqwest::Client::new(), &spec, &p, Duration::from_secs(5)).await.unwrap_err().to_string();
+        assert!(e.contains("exit status: 3") && e.lines().any(|l| l == "no such model"), "{e}");
     }
 
     #[cfg(unix)]

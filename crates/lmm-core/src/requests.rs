@@ -762,6 +762,17 @@ impl RequestLog {
         .await
     }
 
+    /// When each model last had a request, by the id it had then.
+    pub async fn last_used(&self) -> Result<Vec<(String, u64)>> {
+        self.run(|s| {
+            let sql = format!("SELECT model_id, MAX(started_ms) FROM requests WHERE {USAGE_KINDS} GROUP BY model_id");
+            let mut query = s.db.prepare_cached(&sql)?;
+            let rows = query.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     pub async fn retention(&self) -> Result<Retention> {
         self.run(|s| Ok(s.retention()?)).await
     }
@@ -1070,6 +1081,8 @@ mod tests {
         assert_eq!(log.usage(None, None, 0).await.unwrap().by_day.len(), 1);
         assert_eq!(log.usage(Some(late + 1), Some(late + 3_700_000), 540).await.unwrap().totals.requests, 1);
 
+        assert_eq!(log.last_used().await.unwrap().len(), log.usage(None, None, 0).await.unwrap().by_model.len());
+
         let run = log.list(Filter { run_id: Some("run-1".into()), ..Default::default() }, 10).await.unwrap();
         assert_eq!((run.len(), run[0].kind), (1, Kind::Tune));
     }
@@ -1085,6 +1098,7 @@ mod tests {
             log.add(e);
         }
         assert_eq!(all(&log).await.len(), 4);
+        assert_eq!(log.last_used().await.unwrap(), [("m".to_owned(), now)]);
         log.set_days(30).await.unwrap();
         let kept = |rows: Vec<Entry>| rows.iter().map(|e| e.kind).collect::<Vec<_>>();
         assert_eq!(kept(all(&log).await), [Kind::Request, Kind::Request, Kind::Tune]);
@@ -1238,5 +1252,36 @@ mod tests {
         );
         assert_eq!(rows[1].model_id, "old");
         assert_eq!(rows[1].record.anatomy, None);
+    }
+
+    /// 1.2.0-beta.1 only knows the first version of the table. After a downgrade it must
+    /// still write to the file, and a later upgrade must read what it wrote.
+    #[tokio::test]
+    async fn an_older_version_can_go_on_with_an_upgraded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let log = RequestLog::open(dir.path());
+        log.add(entry("new", now - 1000));
+        assert_eq!(all(&log).await.len(), 1);
+        drop(log);
+        {
+            let db = Connection::open(dir.path().join(FILE)).unwrap();
+            // The columns beta.1 names in its INSERT and SELECT.
+            let first = "kind, run_id, model_id, engine_id, origin, device_id, device, started_ms, duration_ms, api, path, stream, status,
+                 result, prompt_tokens, cached_tokens, completion_tokens, approx_prompt, approx_tokens, ttft_ms, prompt_tps, gen_tps";
+            db.execute(
+                &format!(
+                    "INSERT INTO requests ({first}) VALUES ('request', NULL, 'older', 'llamacpp', 'local', NULL, NULL, ?1, 5, 'openai',
+                     '/v1/chat/completions', 1, 200, 'done', 10, 4, 3, 0, 0, NULL, NULL, 20.0)"
+                ),
+                [now as i64],
+            )
+            .unwrap();
+            let rows: i64 = db.query_row(&format!("SELECT COUNT(*) FROM (SELECT id, {first} FROM requests)"), [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 2);
+        }
+        let rows = all(&RequestLog::open(dir.path())).await;
+        assert_eq!(rows.iter().map(|e| e.model_id.as_str()).collect::<Vec<_>>(), ["older", "new"]);
+        assert_eq!((rows[0].record.prompt_tokens, &rows[0].record.anatomy), (Some(10), &None));
     }
 }

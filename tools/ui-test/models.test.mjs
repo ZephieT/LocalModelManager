@@ -177,6 +177,10 @@ test("the monitor shows a running model's request", async () => {
     page.click(page.card(A).querySelector('[data-act="monitor"]'));
     await page.waitFor(() => page.$('.tabs [data-tab="monitor"]').classList.contains("on"));
     await page.waitFor(() => /tok\/s/.test(page.text("#d-body")), { message: "speed in the monitor" });
+    // A height in the style sheet would win over each bar's own and draw them all alike.
+    const bar = page.$("svg.chart rect");
+    assert.ok(Number(bar.getAttribute("height")) > 0, "speed bar");
+    assert.doesNotMatch(page.window.getComputedStyle(bar).height, /px/, "no fixed height from the style sheet");
     page.click('.tabs [data-tab="logs"]');
     await page.waitFor(() => /fake engine args/.test(page.text("#logbox")), { message: "engine log" });
     assertNoErrors(assert, page);

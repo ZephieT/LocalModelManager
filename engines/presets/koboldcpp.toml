@@ -15,6 +15,10 @@ import_ignore = ["--model", "--host", "--port"]
 maps_model_file = true
 no_mmap_flags = ["--nommap"]
 
+# Where new versions are announced, for 「检查引擎更新」. Tags look like v1.123.1.
+[releases]
+github = "LostRuins/koboldcpp"
+
 # Windows only: Ctrl+C can't reach an engine without a console, so ask it to exit first.
 # KoboldCpp accepts this request from the same computer, and only with --singleinstance.
 [http_stop]

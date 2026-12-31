@@ -26,6 +26,8 @@ cd app/src-tauri && cargo tauri build --bundles app,dmg   # 打包（只能在 M
 
 改了应用内更新或桌面外壳的退出流程就跑 `tools/smoke/updater.py`：它在 Linux 上用临时密钥把真的桌面程序更新一遍，约 1 分钟。
 
+改了托盘、系统通知、登录启动或退出流程就跑 `tools/smoke/desktop.py`：它在 Linux 的虚拟屏幕上运行真的桌面程序，约半分钟，先 `cargo build -p local-model-manager-app`。
+
 改了配置文件格式就跑 `tools/smoke/upgrade.sh`：它用真的 v1.1.1 modeld 检查升级再降级后配置还能用（第一次会构建旧版本，之后有缓存）。
 
 不用真模型也能测加载流程：`tools/smoke/run.sh` 用一个假引擎（Python 写的，模拟 OpenAI 和 Anthropic 接口）和一个 4 KB 的小 GGUF，在临时配置目录里启动 modeld（端口 11599），脚本开头有 `curl` 示例。不要用开发机上的真实配置目录做实验。

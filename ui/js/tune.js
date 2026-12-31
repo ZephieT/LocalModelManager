@@ -21,13 +21,13 @@ function renderTune() {
       <button class="btn" id="bench">开始测速</button>
       <span class="muted" id="bench-hint">测速需加载模型</span>
     </div>
-    <h4>调参目标</h4>
+    <h4 aria-level="3">调参目标</h4>
     <div class="row">
       <select class="glass-input" id="goal" aria-label="调参目标">${Object.entries(GOALS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
       <span class="tune-count"><label for="trials">最多尝试</label>
         <input class="glass-input" type="number" id="trials" value="10" min="2" max="40" style="width:80px"><span>组</span></span>
       <span class="tune-count"><label for="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。">每组最多测</label>
-      <input class="glass-input" type="number" id="repeats" value="3" min="1" max="5" style="width:70px"><span>次</span></span>
+      <input class="glass-input" type="number" id="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。" value="3" min="1" max="5" style="width:70px"><span>次</span></span>
       <button class="btn primary" id="tune" title="反复加载模型并测速，手动采用结果">开始调参</button>
     </div>
     <p class="muted" id="tune-hint">调参前请卸载模型</p>
@@ -123,14 +123,16 @@ async function followJob(id, model, run) {
   if (mine) {
     $("#job").innerHTML = `<div class="glass-inset panel" id="tune-progress">
         <div class="row between tune-now"><span id="tune-step">开始…</span><button class="btn small" id="tune-cancel">取消</button></div>
-        <div class="bar" style="margin-top:10px"><div id="tune-bar"></div></div>
+        <div class="bar" id="tune-meter" role="progressbar" aria-label="调参进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="margin-top:10px"><div id="tune-bar"></div></div>
       </div><div id="tune-trials"></div>`;
+    // Starting disabled the button that had the focus.
+    if (adrift() && ["bench", "tune"].includes(lastFocus?.id)) $("#tune-cancel").focus();
     $("#tune-cancel").addEventListener("click", async (e) => {
       const button = e.currentTarget;
       button.disabled = true;
       button.textContent = "正在取消…";
       try { await api(`/lmm/jobs/${id}/cancel`, { body: {} }); }
-      catch (err) { if (err.code !== "job_not_running") { toast(err.message, 5000); button.disabled = false; button.textContent = "取消"; } }
+      catch (err) { if (err.code !== "job_not_running") { toastError(err.message, 5000); button.disabled = false; button.textContent = "取消"; } }
     });
   }
   let failures = 0;
@@ -178,17 +180,19 @@ function showJobProgress(j) {
   // Loading counts as one step of a combination, each run as another.
   const step = d.phase === "loading" ? 0 : d.phase === "warmup" ? 1 : d.run + 0.5;
   const part = Math.min(step / (d.repeats + 1.5), 1);
-  $("#tune-bar").style.width = (100 * (d.trial ? (d.trial - 1 + part) / d.planned : part)).toFixed(0) + "%";
-  if (d.trials?.length) $("#tune-trials").innerHTML = trialTable(d, "现在的参数");
+  const percent = (100 * (d.trial ? (d.trial - 1 + part) / d.planned : part)).toFixed(0);
+  $("#tune-bar").style.width = percent + "%";
+  $("#tune-meter").setAttribute("aria-valuenow", percent);
+  if (d.trials?.length) setHtml($("#tune-trials"), trialTable(d, "现在的参数"));
 }
 
 function tuneSay(text) {
   const said = $("#tune-said");
-  if (said && said.textContent !== text) said.textContent = text;
+  if (said) setText(said, text);
 }
 
 function showJobResult(j) {
-  drawJobResult(j);
+  keepFocus($("#job"), () => drawJobResult(j), () => [$("#tune"), $("#bench")].find(usable));
   tuneSay($("#job .tune-headline, #job > p, #job dl")?.textContent || "");
 }
 
@@ -196,7 +200,7 @@ function drawJobResult(j) {
   const box = $("#job");
   if (j.status === "failed") {
     const lines = logText(j.error).split("\n").filter((l) => l.trim());
-    const more = lines.length > 1 ? `<details class="small fail"><summary>引擎输出</summary><pre class="fail-log">${esc(lines.slice(-20).join("\n"))}</pre></details>` : "";
+    const more = lines.length > 1 ? `<details class="small fail"><summary>引擎输出</summary><pre class="fail-log" tabindex="0" role="group" aria-label="引擎输出">${esc(lines.slice(-20).join("\n"))}</pre></details>` : "";
     box.innerHTML = `<p class="bad-text">${esc(jobError(j.error).split("\n")[0])}</p>${more}`;
     return;
   }
@@ -234,20 +238,20 @@ function trialTable(r, baseName) {
     const b = t.bench;
     if (!b) {
       const why = esc(jobError(t.error || "没有结果").split("\n")[0]);
-      const more = String(t.error || "").includes("\n") ? `<details class="small"><summary>${why}</summary><pre class="fail-log">${esc(logText(t.error))}</pre></details>` : why;
+      const more = String(t.error || "").includes("\n") ? `<details class="small"><summary>${why}</summary><pre class="fail-log" tabindex="0" role="group" aria-label="引擎输出">${esc(logText(t.error))}</pre></details>` : why;
       return `<tr><td>${name}</td><td colspan="${vram ? 4 : 3}" class="muted tune-error">${more}</td></tr>`;
     }
     const diff = (text) => (base && i > 0 ? ` <span class="muted">${text}</span>` : "");
     const runs = (b.runs || []).map((x) => fmtTps(x.decode_tps)).join("、");
     const spill = b.peak_shared_vram_bytes >= 1024 ** 3
-      ? ` <span class="pill bad" title="超过专用显存，溢出到 Windows 共享显存">溢出 ${gb(b.peak_shared_vram_bytes)}</span>`
+      ? ` <span class="pill bad" title="超过专用显存，溢出到 Windows 共享显存">溢出 ${gb(b.peak_shared_vram_bytes)}<span class="sr-only">，超过专用显存，溢出到 Windows 共享显存</span></span>`
       : "";
     return `<tr${i === r.best_index ? ' class="live"' : ""}><td>${name}</td>
-      <td title="各次：${runs} token/秒">${fmtTps(b.decode_tps)}${diff(faster(times(b.decode_tps, base?.decode_tps)))}</td>
+      <td title="各次：${runs} token/秒">${fmtTps(b.decode_tps)}${(b.runs || []).length > 1 ? `<span class="sr-only">（各次：${runs}）</span>` : ""}${diff(faster(times(b.decode_tps, base?.decode_tps)))}</td>
       <td>${fmtMs(b.ttft_ms)}${diff(shorter(times(b.ttft_ms, base?.ttft_ms)))}</td>
       <td>${gb(b.peak_memory_bytes)}</td>${vram ? `<td>${gb(b.peak_vram_bytes)}${spill}</td>` : ""}</tr>`;
   }).join("");
-  return `<div class="mon-table tune-table"><table><thead><tr><th>参数</th><th>生成速度（token/秒）</th><th>首个 token</th><th>峰值内存</th>${vram ? "<th>峰值显存</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  return `<div class="mon-table tune-table"><table aria-label="各组参数的测速结果"><thead><tr><th scope="col">参数</th><th scope="col">生成速度（token/秒）</th><th scope="col">首个 token</th><th scope="col">峰值内存</th>${vram ? '<th scope="col">峰值显存</th>' : ""}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 // The outcome in one sentence. `now` is "现在" for a fresh result, "当时" for an old one.
@@ -304,7 +308,7 @@ function bindAdopt(box, r) {
       }
       toast("已采用，下次加载时生效");
     } catch (err) {
-      toast(err.message, 5000);
+      toastError(err.message, 5000);
       button.disabled = false;
     }
   });
@@ -327,11 +331,22 @@ async function loadTuneHistory() {
     const gain = r.best_index > 0 && r.gain ? ` <span class="muted">${r.goal === "ttft" ? shorter(1 / r.gain) : faster(r.gain)}</span>` : "";
     return `<tr><td>${when}</td><td>${esc(goal)}${{ cancelled: "（已取消）", interrupted: "（提前结束）" }[r.status] || ""}${gain}</td><td>${fmtTps(best?.decode_tps)}</td><td>${fmtMs(best?.ttft_ms)}</td>
       <td>${gb(best?.peak_memory_bytes)}</td><td title="${esc(engine)}" class="tune-engine">${esc(r.engine?.version || r.engine?.name || "–")}</td>
-      <td><button class="btn small" data-rec="${i}" aria-expanded="false">详情</button></td></tr>`;
+      <td><button type="button" class="btn small" data-rec="${i}" data-when="${when}" aria-label="详情：${when}" aria-expanded="false">详情</button></td></tr>`;
   };
-  box.innerHTML = `<h4>历史</h4><div class="mon-table"><table><thead><tr><th>时间</th><th>内容</th><th>生成速度（token/秒）</th><th>首个 token</th><th>峰值内存</th><th>引擎版本</th><th></th></tr></thead>
+  const head = ["时间", "内容", "生成速度（token/秒）", "首个 token", "峰值内存", "引擎版本"].map((name) => `<th scope="col">${name}</th>`).join("");
+  keepFocus(box, () => {
+    box.innerHTML = `<h4 aria-level="3">历史</h4><div class="mon-table"><table aria-label="测速和调参的历史"><thead><tr>${head}<th scope="col"><span class="sr-only">操作</span></th></tr></thead>
     <tbody>${records.map(row).join("")}</tbody></table></div>`;
+  });
   box.querySelectorAll("[data-rec]").forEach((b) => b.addEventListener("click", () => toggleRecord(b, tuneRecords[b.dataset.rec])));
+}
+
+// Speeds measured on another version of the engine may not hold any more.
+function engineChangedHtml(r) {
+  const now = status?.engines?.find((e) => e.id === r.engine?.id)?.version;
+  if (!now || !r.engine.version || now === r.engine.version) return "";
+  const short = (v) => v.replace(/^version:\s*/i, "");
+  return `<p class="muted">这次结果是用 ${esc(short(r.engine.version))} 测的，现在是 ${esc(short(now))}，速度可能不一样了。</p>`;
 }
 
 // Opens a saved record under its row, or folds it away.
@@ -340,6 +355,7 @@ function toggleRecord(button, r) {
   const open = tr.nextElementSibling?.classList.contains("tune-record");
   button.setAttribute("aria-expanded", String(!open));
   button.textContent = open ? "详情" : "收起";
+  button.setAttribute("aria-label", `${button.textContent}：${button.dataset.when}`);
   if (open) { tr.nextElementSibling.remove(); return; }
   const cell = document.createElement("tr");
   cell.className = "tune-record";
@@ -348,7 +364,7 @@ function toggleRecord(button, r) {
   const body = r.kind === "bench"
     ? `<p class="muted">${esc(loaded ? "当时的参数：" + loaded : "当时没有自己设的参数，都用默认值。")}</p>`
     : recordHtml(r, "当时");
-  cell.innerHTML = `<td colspan="7">${body}</td>`;
+  cell.innerHTML = `<td colspan="7">${engineChangedHtml(r)}${body}</td>`;
   tr.after(cell);
   bindAdopt(cell, r);
 }

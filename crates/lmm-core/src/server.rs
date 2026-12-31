@@ -138,8 +138,11 @@ pub fn router(mgr: Shared) -> Router {
         .route("/lmm/clients/opencode/open", post(opencode_open))
         .route("/lmm/clients/open-webui/database", put(webui_database))
         .route("/lmm/clients/cindy/database", put(cindy_database))
+        .route("/lmm/clients/cindy/remove", post(|s, b| cindy_entry(s, clients::CindyEntry::Remove, b)))
+        .route("/lmm/clients/cindy/restore", post(|s, b| cindy_entry(s, clients::CindyEntry::Restore, b)))
         .route("/lmm/clients/{client}", get(client_get).put(client_put))
         .route("/lmm/engines", get(engines_list).post(engine_install))
+        .route("/lmm/engines/check-updates", post(engines_check_updates))
         .route("/lmm/engines/validate", post(engine_validate))
         .route("/lmm/engines/presets", get(engine_presets))
         .route("/lmm/engines/compose", post(engine_compose))
@@ -185,6 +188,7 @@ pub fn router(mgr: Shared) -> Router {
         .merge(manage)
         .merge(tune::api::routes())
         .merge(crate::requests::routes())
+        .merge(crate::library::routes())
         .merge(ui)
         .layer(middleware::from_fn_with_state(mgr.clone(), crate::drain::gate))
         .layer(middleware::from_fn_with_state(mgr.clone(), guard))
@@ -198,6 +202,7 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("models.js", include_str!("../../../ui/js/models.js")),
     ("residency.js", include_str!("../../../ui/js/residency.js")),
     ("folders.js", include_str!("../../../ui/js/folders.js")),
+    ("library.js", include_str!("../../../ui/js/library.js")),
     ("drawer.js", include_str!("../../../ui/js/drawer.js")),
     ("tune.js", include_str!("../../../ui/js/tune.js")),
     ("monitor.js", include_str!("../../../ui/js/monitor.js")),
@@ -205,7 +210,9 @@ const UI_SCRIPTS: &[(&str, &str)] = &[
     ("connect.js", include_str!("../../../ui/js/connect.js")),
     ("engines.js", include_str!("../../../ui/js/engines.js")),
     ("system.js", include_str!("../../../ui/js/system.js")),
+    ("desktop.js", include_str!("../../../ui/js/desktop.js")),
     ("update.js", include_str!("../../../ui/js/update.js")),
+    ("onboarding.js", include_str!("../../../ui/js/onboarding.js")),
     ("main.js", include_str!("../../../ui/js/main.js")),
 ];
 
@@ -230,7 +237,7 @@ pub(crate) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 /// An error with a stable code the page and other managers can tell apart.
-fn coded(status: StatusCode, code: &str, msg: &str) -> Response {
+pub(crate) fn coded(status: StatusCode, code: &str, msg: &str) -> Response {
     (status, Json(json!({"error": {"message": msg, "type": "lmm_error", "code": code}}))).into_response()
 }
 
@@ -960,7 +967,7 @@ async fn test_chat(State(mgr): State<Shared>, Path(id): Path<String>, Json(test)
     tracker.mark_test(test_id.clone());
     tracker.estimate_prompt(&body);
     tracker.set_log_mark(inst.logs.total());
-    let mut response = relay(req, tracker, inst, false, Duration::from_secs(300)).await;
+    let mut response = relay(req, tracker, inst, false, Duration::from_secs(300), false).await;
     response.headers_mut().insert("x-lmm-test-id", test_id.parse().unwrap());
     response.headers_mut().insert("x-lmm-load-ms", load_ms.to_string().parse().unwrap());
     response
@@ -978,7 +985,29 @@ async fn forward(
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")),
     };
-    forward_json(mgr, remote, headers, v, suffix, sampling).await
+    let resp = forward_json(mgr, remote, headers, v, suffix, sampling).await;
+    if suffix.starts_with("/messages") {
+        return anthropic_error(resp).await;
+    }
+    resp
+}
+
+/// Anthropic clients expect `{"type":"error","error":{…}}`, which the gateway's own refusals
+/// and OpenAI-style engines don't send.
+async fn anthropic_error(resp: Response) -> Response {
+    if resp.status().is_success() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap_or_default();
+    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+    let error = match parsed.as_ref().map(|v| &v["error"]).filter(|e| e.is_object()) {
+        Some(error) => error.clone(),
+        None => json!({"type": "api_error", "message": monitor::error_text(parsed.as_ref(), &bytes)}),
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    Response::from_parts(parts, Body::from(json!({"type": "error", "error": error}).to_string()))
 }
 
 async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Value, suffix: &'static str, sampling: bool) -> Response {
@@ -1044,17 +1073,18 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     if let Some(options) = &reasoning {
         apply_anthropic_reasoning(&mut v, options, &inst.engine_id);
     }
+    let mut hide_usage = false;
     if let Some(obj) = v.as_object_mut() {
         if sampling && !anthropic {
             mgr.profile(&inst.model_id).await.sampling.apply(obj);
         }
         // Ask built-in engines for final usage & cached token counts on OpenAI streams
         // when the client did not explicitly configure stream_options.
-        if chat
+        hide_usage = chat
             && obj.get("stream").and_then(Value::as_bool) == Some(true)
             && !obj.contains_key("stream_options")
-            && matches!(inst.engine_id.as_str(), "llamacpp" | "splash")
-        {
+            && matches!(inst.engine_id.as_str(), "llamacpp" | "splash");
+        if hide_usage {
             obj.insert("stream_options".into(), json!({"include_usage": true}));
         }
         obj.insert("model".into(), Value::String(inst.upstream_model.read().await.clone()));
@@ -1073,7 +1103,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     tracker.estimate_prompt(&v);
     tracker.set_log_mark(inst.logs.total());
     let idle = mgr.stream_idle_timeout().await;
-    relay(req, tracker, inst, remote, idle).await
+    relay(req, tracker, inst, remote, idle, hide_usage).await
 }
 
 /// Counts tokens for `/v1/messages/count_tokens`. Forwards to the upstream engine only when
@@ -1081,29 +1111,32 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
 /// the gateway's prompt analyzer without waking or swapping models.
 async fn count_tokens(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Value, model: &str) -> Response {
     let resolved = mgr.resolve_id(model).await;
-    if remote && sharing::approved(&mgr, &resolved).await.is_none() {
+    let shared = if remote { sharing::approved(&mgr, &resolved).await } else { None };
+    if remote && shared.is_none() {
         return err(StatusCode::NOT_FOUND, "model not available");
     }
-    let ready_anthropic = {
-        let instances = mgr.instances.read().await;
-        match instances.get(&resolved) {
-            Some(i) if i.api.iter().any(|a| a == "anthropic") => {
-                matches!(*i.state.read().await, crate::manager::InstanceState::Ready)
-            }
-            _ => false,
-        }
-    };
-    let estimated = monitor::analyze_prompt(&v).total();
-    let estimate = || Json(json!({"input_tokens": estimated})).into_response();
-    if !ready_anthropic {
-        if !remote && !mgr.servable_models().await.iter().any(|(id, _)| id == &resolved) {
-            return err(StatusCode::NOT_FOUND, format!("unknown model {model}"));
-        }
-        return estimate();
+    let mut found = mgr.instances.read().await.get(&resolved).cloned();
+    // Only local clients may use an upstream alias.
+    if !remote && found.is_none() {
+        found = mgr.by_upstream_name(&resolved).await;
     }
-    let Ok(inst) = mgr.instance_for(model, remote).await else {
-        return estimate();
-    };
+    if !remote && found.is_none() && !mgr.servable_models().await.iter().any(|(id, _)| id == &resolved) {
+        return err(StatusCode::NOT_FOUND, format!("unknown model {model}"));
+    }
+    let estimate = json!({"input_tokens": monitor::analyze_prompt(&v).total()});
+    let mut native = found.filter(|i| i.api.iter().any(|a| a == "anthropic"));
+    if let Some((approved, _)) = &shared {
+        native = native.filter(|i| i.shared_model.as_ref() == Some(approved));
+    }
+    if let Some(inst) = &native {
+        if *inst.state.read().await != InstanceState::Ready {
+            native = None;
+        }
+    }
+    // No lease: counting isn't use. A lease would restart the model's idle time, hold up a
+    // switch, and make the model this device's. An engine that stops meanwhile only costs
+    // the exact count.
+    let Some(inst) = native else { return Json(estimate).into_response() };
     if let Some(obj) = v.as_object_mut() {
         obj.insert("model".into(), Value::String(inst.upstream_model.read().await.clone()));
     }
@@ -1117,19 +1150,18 @@ async fn count_tokens(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
         req = req.bearer_auth(k);
     }
     let Ok(up) = send_within(req).await else {
-        return estimate();
+        return Json(estimate).into_response();
     };
     let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED) {
-        return estimate();
+        return Json(estimate).into_response();
     }
-    let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_string();
     let bytes = tokio::time::timeout(FIRST_RESPONSE, up.bytes()).await.ok().and_then(Result::ok).unwrap_or_default();
+    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
     if !status.is_success() {
-        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
         return if remote { remote_rejection(status, parsed.as_ref()) } else { (status, bytes).into_response() };
     }
-    (status, [(header::CONTENT_TYPE, ct)], bytes).into_response()
+    Json(parsed.filter(|v| v["input_tokens"].is_u64()).unwrap_or(estimate)).into_response()
 }
 
 /// Bridges `/v1/messages` to an OpenAI-only engine's `/v1/chat/completions` endpoint.
@@ -1173,11 +1205,17 @@ async fn relay_anthropic_via_openai(
     let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     tracker.set_status(status.as_u16());
     if !status.is_success() {
+        // Another manager says when to come back, for one while it updates.
+        let retry = up.headers().get(header::RETRY_AFTER).cloned();
         let bytes = tokio::time::timeout(FIRST_RESPONSE, up.bytes()).await.ok().and_then(Result::ok).unwrap_or_default();
         let parsed = serde_json::from_slice::<Value>(&bytes).ok();
         tracker.fail(monitor::error_text(parsed.as_ref(), &bytes));
         tracker.finish();
-        return if remote { remote_rejection(status, parsed.as_ref()) } else { (status, bytes).into_response() };
+        let mut resp = if remote { remote_rejection(status, parsed.as_ref()) } else { (status, bytes).into_response() };
+        if let Some(v) = retry {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
     }
     if !stream {
         let bytes = match tokio::time::timeout(FIRST_RESPONSE, up.bytes()).await {
@@ -1199,6 +1237,17 @@ async fn relay_anthropic_via_openai(
             return err(StatusCode::BAD_GATEWAY, "engine returned invalid JSON");
         };
         tracker.observe(&parsed);
+        // LM Studio reports some errors with status 200.
+        if engine_error(&parsed) {
+            let message = monitor::error_text(Some(&parsed), &bytes);
+            tracker.fail(message.clone());
+            tracker.finish();
+            return if remote {
+                err(StatusCode::SERVICE_UNAVAILABLE, "inference request failed")
+            } else {
+                err(StatusCode::BAD_GATEWAY, message)
+            };
+        }
         tracker.finish();
         let out = crate::anthropic::from_openai_json(&parsed, requested_model);
         return (StatusCode::OK, Json(out)).into_response();
@@ -1206,7 +1255,7 @@ async fn relay_anthropic_via_openai(
     let model_name = requested_model.to_string();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     tokio::spawn(async move {
-        let mut bridge = crate::anthropic::StreamBridge::new(model_name);
+        let mut bridge = crate::anthropic::StreamBridge::new(model_name, remote);
         let mut bytes_stream = up.bytes_stream();
         loop {
             let part = tokio::select! {
@@ -1235,7 +1284,7 @@ async fn relay_anthropic_via_openai(
                 }
             }
         }
-        let tail = bridge.end();
+        let tail = bridge.end(&mut tracker);
         if !tail.is_empty() {
             let _ = tx.send(Ok(Bytes::from(tail))).await;
         }
@@ -1301,6 +1350,67 @@ fn public_event(line: &[u8], output: &mut Vec<u8>) {
     }
 }
 
+/// Takes the usage chunk out of a chat stream for a client that didn't ask for one. Its
+/// `choices` are empty, which breaks clients that read `choices[0]` of every chunk.
+/// llama.cpp moves its `timings` from the finish chunk there, so they go back to it.
+#[derive(Default)]
+struct HideUsage {
+    line: Vec<u8>,
+    /// The finish chunk, until the next one shows whether it gets the timings.
+    held: Vec<u8>,
+    /// The blank line that ends a hidden chunk is hidden too.
+    skip_blank: bool,
+}
+
+impl HideUsage {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                let line = std::mem::take(&mut self.line);
+                self.pass(line, &mut out);
+            }
+        }
+        out
+    }
+
+    fn pass(&mut self, line: Vec<u8>, out: &mut Vec<u8>) {
+        let skip = std::mem::take(&mut self.skip_blank);
+        let Some(data) = line.strip_prefix(b"data:") else {
+            if !(skip && line.trim_ascii().is_empty()) {
+                let to = if self.held.is_empty() { out } else { &mut self.held };
+                to.extend_from_slice(&line);
+            }
+            return;
+        };
+        let v = serde_json::from_slice::<Value>(data.trim_ascii()).unwrap_or_default();
+        if v["usage"].is_object() && v["choices"].as_array().is_some_and(Vec::is_empty) {
+            if v["timings"].is_object() {
+                self.add_timings(&v["timings"]);
+            }
+            self.skip_blank = true;
+            return;
+        }
+        out.append(&mut self.held);
+        let to = if v["choices"][0]["finish_reason"].is_string() { &mut self.held } else { out };
+        to.extend_from_slice(&line);
+    }
+
+    fn add_timings(&mut self, timings: &Value) {
+        let Some(end) = self.held.iter().position(|b| *b == b'\n') else { return };
+        let Ok(mut v) = serde_json::from_slice::<Value>(&self.held[b"data:".len()..end]) else { return };
+        v["timings"] = timings.clone();
+        self.held.splice(..end, format!("data: {v}").into_bytes());
+    }
+
+    fn end(&mut self) -> Vec<u8> {
+        let mut out = std::mem::take(&mut self.held);
+        out.append(&mut self.line);
+        out
+    }
+}
+
 /// How long the engine may take to start answering: reading a long prompt, or the
 /// whole answer of a request that doesn't stream. The same as the old total limit.
 const FIRST_RESPONSE: Duration = Duration::from_secs(3600);
@@ -1320,7 +1430,15 @@ fn idle_message(idle: Duration) -> String {
 
 /// Passes the engine's answer through while the tracker reads speed and token counts from it.
 /// A stream may run for hours; once it has started, it stops when the engine sends nothing for `idle`.
-async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: RequestLease, remote: bool, idle: Duration) -> Response {
+/// With `hide_usage` the client doesn't get the usage chunk that only we asked for.
+async fn relay(
+    req: reqwest::RequestBuilder,
+    mut t: monitor::Tracker,
+    lease: RequestLease,
+    remote: bool,
+    idle: Duration,
+    hide_usage: bool,
+) -> Response {
     match send_within(req).await {
         Err(e) => {
             t.fail(format!("engine did not answer: {e}"));
@@ -1369,6 +1487,7 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
                 return (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response();
             }
             let mut tap = monitor::BodyTap::new(content_type);
+            let mut filter = (hide_usage && content_type.contains("event-stream")).then(HideUsage::default);
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
             tokio::spawn(async move {
                 let mut s = up.bytes_stream();
@@ -1399,13 +1518,17 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
                                         pending.clear();
                                     }
                                 }
-                                if output.is_empty() {
-                                    continue;
-                                }
                                 Bytes::from(output)
                             } else {
                                 b
                             };
+                            let b = match &mut filter {
+                                Some(filter) => Bytes::from(filter.feed(&b)),
+                                None => b,
+                            };
+                            if b.is_empty() {
+                                continue;
+                            }
                             // The client went away: dropping the tracker records the request as stopped.
                             if tx.send(Ok(b)).await.is_err() {
                                 return;
@@ -1418,10 +1541,16 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
                         }
                     }
                 }
+                let mut rest = Vec::new();
                 if !pending.is_empty() {
-                    let mut output = Vec::new();
-                    public_event(&pending, &mut output);
-                    let _ = tx.send(Ok(output.into())).await;
+                    public_event(&pending, &mut rest);
+                }
+                if let Some(mut filter) = filter {
+                    rest = filter.feed(&rest);
+                    rest.extend(filter.end());
+                }
+                if !rest.is_empty() {
+                    let _ = tx.send(Ok(rest.into())).await;
                 }
                 tap.end(&mut t);
                 t.finish();
@@ -1975,6 +2104,24 @@ async fn cindy_database(State(mgr): State<Shared>, Json(body): Json<DatabaseBody
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CindyTarget {
+    /// The database the user confirmed.
+    target: std::path::PathBuf,
+}
+
+async fn cindy_entry(State(mgr): State<Shared>, change: clients::CindyEntry, Json(body): Json<CindyTarget>) -> Response {
+    match clients::cindy_entry(&mgr, change, body.target).await {
+        Ok(data) => Json(data).into_response(),
+        Err(e) if clients::is_busy(&e) => coded(StatusCode::CONFLICT, "client_busy", "Cindy is writing to its database; try again"),
+        Err(e) => match e.downcast_ref::<crate::cindy::Refused>() {
+            Some(refused) => coded(StatusCode::CONFLICT, refused.code(), &refused.to_string()),
+            None => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+    }
+}
+
 // The sidebar polls this more often than the full status and model catalog.
 async fn system_memory(State(mgr): State<Shared>) -> impl IntoResponse {
     let total = mgr.hardware.total_memory_bytes;
@@ -2221,6 +2368,7 @@ async fn status(State(mgr): State<Shared>) -> Response {
         "config_issues": config::issues(&mgr.config_dir),
         "config_schema": {"version": config::CONFIG_SCHEMA_VERSION, "newer": config::written_by_newer(&mgr.config_dir, &cfg)},
         "ui": cfg.ui,
+        "desktop": {"notify_failures": cfg.desktop.failures(), "notify_tuning": cfg.desktop.tuning()},
         "legacy_bind": !matches!(cfg.bind.as_str(),"127.0.0.1"|"localhost"|"::1"|"[::1]") && !mgr.config_dir.join("sharing.json").exists(),
     }))
     .into_response()
@@ -2350,6 +2498,23 @@ async fn engines_list(State(mgr): State<Shared>) -> Response {
         "discovered": *mgr.discovered.read().await,
     }))
     .into_response()
+}
+
+/// Goes online, so only when the user asks for it.
+async fn engines_check_updates(State(mgr): State<Shared>) -> Response {
+    let installed: Vec<_> = mgr
+        .engines
+        .read()
+        .await
+        .iter()
+        .filter_map(|e| {
+            let releases = e.manifest.releases.clone()?;
+            Some(crate::engine_updates::Installed { id: e.id().to_owned(), version: e.version.clone(), releases })
+        })
+        .collect();
+    let engines = crate::engine_updates::check(&installed).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    Json(json!({ "engines": engines, "checked_at_ms": now })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2869,6 +3034,7 @@ struct SettingsBody {
     auto_load: Option<bool>,
     residency: Option<residency::Patch>,
     ui: Option<UiPatch>,
+    desktop: Option<DesktopPatch>,
 }
 
 #[derive(Deserialize)]
@@ -2876,6 +3042,14 @@ struct SettingsBody {
 struct UiPatch {
     theme: Option<String>,
     lan_migrated: Option<bool>,
+    onboarding: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopPatch {
+    notify_failures: Option<bool>,
+    notify_tuning: Option<bool>,
 }
 
 /// Settings the app can change; saved to settings.json beside config.toml.
@@ -2906,6 +3080,16 @@ async fn settings_put(State(mgr): State<Shared>, Json(b): Json<SettingsBody>) ->
         if let Some(done) = ui.lan_migrated {
             s.ui.lan_migrated = done;
         }
+        if let Some(onboarding) = ui.onboarding {
+            if !matches!(onboarding.as_str(), "pending" | "done") {
+                return err(StatusCode::BAD_REQUEST, "onboarding must be pending or done");
+            }
+            s.ui.onboarding = Some(onboarding);
+        }
+    }
+    if let Some(desktop) = b.desktop {
+        s.desktop.notify_failures = desktop.notify_failures.or(s.desktop.notify_failures);
+        s.desktop.notify_tuning = desktop.notify_tuning.or(s.desktop.notify_tuning);
     }
     if let Err(e) = crate::config::save_settings(&mgr.config_dir, &s) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -3034,7 +3218,9 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
     let v = i.monitor.view();
     // Includes requests from before this load.
     let recent = crate::requests::recent(&mgr, &id, q.recent.unwrap_or(30).min(60)).await;
-    let model_ctx = mgr.entry(&id).await.and_then(|e| e.gguf.and_then(|g| g.context_length));
+    let gguf = mgr.entry(&id).await.and_then(|e| e.gguf);
+    let embedding = gguf.as_ref().is_some_and(|g| g.is_embedding());
+    let model_ctx = gguf.and_then(|g| g.context_length);
     let engine_ctx = engine_context(&mgr, &i).await;
     let context_size = engine_ctx.or(i.context).or(model_ctx);
     let last_tokens = v.last.as_ref().map(|r| r.prompt_tokens.unwrap_or(0) + r.completion_tokens.unwrap_or(0)).filter(|n| *n > 0);
@@ -3062,8 +3248,9 @@ async fn model_monitor(State(mgr): State<Shared>, Path(id): Path<String>, Query(
         .collect();
     let paged = i.monitor.paged_out();
     let spilled = i.monitor.vram_spilled();
-    let recent_records: Vec<crate::monitor::RequestRecord> = recent.iter().map(|e| e.record.clone()).collect();
-    let diagnostics = crate::monitor::diagnose(spilled, &live, &recent_records, context_size);
+    // An embedding model has no conversation to look at.
+    let chats: &[crate::monitor::LiveView] = if embedding { &[] } else { &live };
+    let diagnostics = crate::monitor::diagnose(spilled, chats, &recent, i.started_at * 1000, context_size);
     let mut out = json!({
         "model_id": id,
         "engine": i.engine_id,
@@ -3346,6 +3533,38 @@ async fn model_import(State(mgr): State<Shared>, Path(id): Path<String>, Json(b)
     }
 }
 
+/// The GPU layers a planned launch asks for, if it names a number.
+pub(crate) fn gpu_layers(manifest: &engine::EngineManifest, spec: &engine::LaunchSpec) -> Option<u64> {
+    engine::params_from_args(manifest, &spec.args).values.get("gpu_layers").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+}
+
+/// The graphics card with memory of its own, and how much of that other programs hold right
+/// now. What the loaded models matched by `leaving` hold counts as free.
+pub(crate) async fn live_gpu(
+    mgr: &Manager,
+    leaving: impl Fn(&crate::manager::Instance) -> bool,
+) -> Option<(crate::detect::gpu::Adapter, Option<u64>)> {
+    mgr.hardware.gpu.as_ref()?;
+    let gpu = tokio::task::spawn_blocking(crate::detect::gpu::adapter).await.ok()??;
+    #[cfg(windows)]
+    let other_used = {
+        let luid = gpu.luid;
+        let used = tokio::task::spawn_blocking(crate::monitor::vram::adapter_dedicated_by_luid)
+            .await
+            .ok()
+            .and_then(|map| luid.and_then(|k| map.get(&k).copied()));
+        let instances = mgr.instances.read().await;
+        let reclaim: u64 = instances.values().filter(|i| i.managed && leaving(i)).filter_map(|i| i.monitor.vram_bytes()).sum();
+        used.map(|u| u.saturating_sub(reclaim))
+    };
+    #[cfg(not(windows))]
+    let other_used: Option<u64> = {
+        let _ = leaving;
+        None
+    };
+    Some((gpu, other_used))
+}
+
 async fn gpu_preview(
     mgr: &Manager,
     id: &str,
@@ -3356,7 +3575,7 @@ async fn gpu_preview(
     mgr.hardware.gpu.as_ref()?;
     let entry = mgr.entry(id).await?;
     let layers = entry.gguf.as_ref()?.block_count?;
-    let (parsed, ctx_steps, supports_q8_kv) = {
+    let (count, ctx_steps, supports_q8_kv) = {
         let engines = mgr.engines.read().await;
         let engine = engines.iter().find(|e| e.id() == spec.engine_id)?;
         if !engine.manifest.params.iter().any(|p| p.key == "gpu_layers") {
@@ -3365,35 +3584,12 @@ async fn gpu_preview(
         let steps =
             engine.manifest.params.iter().find(|p| p.tune_role.as_deref() == Some("context")).map(|p| p.tune.clone()).unwrap_or_default();
         let has_q8 = engine.manifest.params.iter().find(|p| p.key == "cache_type").is_some_and(|p| p.choices.iter().any(|c| c == "q8_0"));
-        (engine::params_from_args(&engine.manifest, &spec.args), steps, has_q8)
+        (gpu_layers(&engine.manifest, spec), steps, has_q8)
     };
-    let count = parsed.values.get("gpu_layers").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
     if count == Some(0) {
         return None;
     }
-    let gpu = tokio::task::spawn_blocking(crate::detect::gpu::adapter).await.ok()??;
-    #[cfg(windows)]
-    let other_used = {
-        let luid = gpu.luid;
-        let used = tokio::task::spawn_blocking(crate::monitor::vram::adapter_dedicated_by_luid)
-            .await
-            .ok()
-            .and_then(|map| luid.and_then(|k| map.get(&k).copied()));
-        let reclaim: u64 = mgr
-            .instances
-            .read()
-            .await
-            .values()
-            .filter(|i| i.managed && (i.model_id == id || leaving.contains(&i.model_id)))
-            .filter_map(|i| i.monitor.vram_bytes())
-            .sum();
-        used.map(|u| u.saturating_sub(reclaim))
-    };
-    #[cfg(not(windows))]
-    let other_used: Option<u64> = {
-        let _ = leaving;
-        None
-    };
+    let (gpu, other_used) = live_gpu(mgr, |i| i.model_id == id || leaving.contains(&i.model_id)).await?;
     let limit = other_used.map(|u| gpu.budget_bytes().saturating_sub(u)).unwrap_or_else(|| gpu.budget_bytes());
     let suggested_ctx =
         spec.context.and_then(|ctx| engine::fit_context_for_vram(&entry, params, &ctx_steps, spec.weights_bytes, limit, ctx));
@@ -3422,6 +3618,7 @@ async fn model_preview(State(mgr): State<Shared>, Path(id): Path<String>, body: 
     match mgr.arrange(&id, &params, 0, budget).await {
         Ok(crate::manager::side::Arrangement { spec, est, leaving, note, .. }) => Json(json!({
             "engine": spec.engine_id, "command_line": spec.command_line(),
+            "context": spec.context,
             "est_memory_bytes": est, "required_bytes": spec.required_bytes(), "budget_bytes": budget,
             "pressure_limited": admission.pressure_limited,
             "other_programs": admission.others, "other_programs_bytes": admission.other_bytes,
@@ -3713,7 +3910,19 @@ mod tests {
                 assert_eq!(knock(&mgr, network, local, peer, get("wrong"), "").await.status(), expected, "{peer} to {local}");
             }
             // Nothing of the management API, whatever the network.
-            for path in ["/lmm/status", "/lmm/sharing/pairing", "/lmm/sharing/key/reveal", "/lmm/remotes/pair", "/"] {
+            for path in [
+                "/lmm/status",
+                "/lmm/sharing/pairing",
+                "/lmm/sharing/key/reveal",
+                "/lmm/remotes/pair",
+                "/lmm/clients/cindy",
+                "/lmm/clients/cindy/database",
+                "/lmm/clients/cindy/remove",
+                "/lmm/clients/cindy/restore",
+                "/lmm/library",
+                "/lmm/models/big/reveal",
+                "/",
+            ] {
                 let req = axum::http::Request::post(path).header("x-api-key", &common);
                 assert_eq!(
                     knock(&mgr, network, local, doors[network as usize].2, req, "{}").await.status(),
@@ -3909,6 +4118,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_first_run_guide_is_finished_through_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("settings.json"), r#"{"ui":{"onboarding":"pending","accent":"teal"}}"#).unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let app = router(mgr.clone());
+        let put = |ui: Value| {
+            axum::http::Request::put("/lmm/settings")
+                .header("host", format!("127.0.0.1:{}", crate::config::DEFAULT_GATEWAY_PORT))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "ui": ui }).to_string()))
+                .unwrap()
+        };
+        assert_eq!(local_call(&app, put(json!({"onboarding": "later"}))).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(config::load_settings(temp.path()).unwrap().ui.onboarding.as_deref(), Some("pending"));
+        let (status, v) = body(local_call(&app, put(json!({"onboarding": "done"}))).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["ui"]["onboarding"], "done");
+        let saved = config::load_settings(temp.path()).unwrap();
+        assert_eq!(saved.ui.onboarding.as_deref(), Some("done"));
+        assert_eq!(saved.ui.extra["accent"], "teal", "fields from a newer version stay");
+    }
+
+    #[tokio::test]
     async fn local_variants_and_count_tokens_work_without_loading_models() {
         let temp = tempfile::tempdir().unwrap();
         let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
@@ -4075,5 +4307,213 @@ mod tests {
         assert_eq!((last.prompt_tokens, last.cached_tokens, last.completion_tokens), (Some(60), Some(40), Some(12)));
 
         server_task.abort();
+    }
+
+    /// A model served by a stub engine outside the app; its answer depends on the request body.
+    async fn stub_model(
+        mgr: &Shared,
+        engine: &str,
+        api: &[&str],
+        path: &str,
+        answer: fn(Value) -> Response,
+    ) -> Arc<crate::manager::Instance> {
+        let stub = Router::new().route(path, post(move |Json(v): Json<Value>| async move { answer(v) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, stub).await });
+        let inst = crate::manager::tests::test_external_instance("stub", engine, &base, api.iter().map(|a| a.to_string()).collect());
+        mgr.instances.write().await.insert("stub".into(), inst.clone());
+        inst
+    }
+
+    async fn local_post(mgr: &Shared, path: &str, v: Value) -> (StatusCode, String) {
+        let req = axum::http::Request::post(path).header(header::CONTENT_TYPE, "application/json").body(Body::from(v.to_string())).unwrap();
+        let resp = local_call(&router(mgr.clone()), req).await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn event_stream(text: String) -> Response {
+        ([(header::CONTENT_TYPE, "text/event-stream")], text).into_response()
+    }
+
+    #[tokio::test]
+    async fn only_clients_that_ask_get_the_usage_chunk() {
+        // llama-server puts its timings into the last chunk, which is the usage one when asked for it.
+        fn engine(v: Value) -> Response {
+            let timings = json!({"prompt_n": 4, "predicted_n": 2, "predicted_per_second": 50.0});
+            let mut end = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+            let mut chunks = vec![json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]})];
+            if v["stream_options"]["include_usage"] == true {
+                let usage = json!({"prompt_tokens": 9, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 5}});
+                chunks.extend([end, json!({"choices": [], "usage": usage, "timings": timings})]);
+            } else {
+                end["timings"] = timings;
+                chunks.push(end);
+            }
+            event_stream(chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n")
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let inst = stub_model(&mgr, "llamacpp", &["openai"], "/v1/chat/completions", engine).await;
+        let ask = json!({"model": "stub", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+        let chunks = |text: &str| -> Vec<Value> {
+            assert!(text.ends_with("}\n\ndata: [DONE]\n\n"), "{text:?}");
+            text.split("\n\n").filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok()).collect()
+        };
+
+        let (_, text) = local_post(&mgr, "/v1/chat/completions", ask.clone()).await;
+        let got = chunks(&text);
+        assert!(got.iter().all(|c| c["choices"][0].is_object()), "{text}");
+        assert_eq!(got.len(), 2, "{text}");
+        assert_eq!((got[1]["choices"][0]["finish_reason"].as_str(), got[1]["timings"]["predicted_n"].as_u64()), (Some("stop"), Some(2)));
+        assert!(got.iter().all(|c| c.get("usage").is_none()), "{text}");
+        // The monitor still knows what the engine counted.
+        while inst.monitor.view().last.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let last = inst.monitor.view().last.unwrap();
+        assert_eq!((last.prompt_tokens, last.cached_tokens, last.completion_tokens), (Some(9), Some(5), Some(2)));
+
+        let mut asked = ask.clone();
+        asked["stream_options"] = json!({"include_usage": true});
+        let (_, text) = local_post(&mgr, "/v1/chat/completions", asked).await;
+        assert_eq!(chunks(&text).last().unwrap()["usage"]["prompt_tokens"], 9, "{text}");
+        let mut declined = ask;
+        declined["stream_options"] = json!({"include_usage": false});
+        let (_, text) = local_post(&mgr, "/v1/chat/completions", declined).await;
+        assert_eq!(chunks(&text).len(), 2, "{text}");
+    }
+
+    #[test]
+    fn hiding_the_usage_chunk_changes_nothing_else() {
+        let hide = |text: &str, size: usize| {
+            let mut filter = HideUsage::default();
+            let mut out: Vec<u8> = text.as_bytes().chunks(size).flat_map(|c| filter.feed(c)).collect();
+            out.extend(filter.end());
+            String::from_utf8(out).unwrap()
+        };
+        let same = concat!(
+            ": ping\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"the \\\"usage\\\" 字\"},\"finish_reason\":null}],\"usage\":null}\r\n\r\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1}}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"error\":{\"message\":\"x\"}}\n\ndata: broken",
+        );
+        let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1}}\n\n";
+        for size in [1, 7, 4096] {
+            assert_eq!(hide(same, size), same);
+            assert_eq!(hide(&format!("{usage}{same}"), size), same);
+        }
+        // Azure's first chunk has no choices either, but no usage: not ours to hide.
+        let filters = "data: {\"choices\":[],\"prompt_filter_results\":[]}\n\n";
+        assert_eq!(hide(filters, 4096), filters);
+    }
+
+    #[tokio::test]
+    async fn bridged_messages_report_engine_errors_the_anthropic_way() {
+        fn engine(v: Value) -> Response {
+            match v["messages"][0]["content"].as_str().unwrap() {
+                // LM Studio answers 200 with an error for some requests.
+                "ok" => Json(json!({"error": "Unexpected endpoint"})).into_response(),
+                "late" => event_stream(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"error\":{\"message\":\"boom\"}}\n\n".into(),
+                ),
+                "busy" => (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "7")], Json(json!({"error":{"message":"updating"}})))
+                    .into_response(),
+                _ => (StatusCode::BAD_REQUEST, "plain text").into_response(),
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let inst = stub_model(&mgr, "external:lmstudio", &["openai"], "/v1/chat/completions", engine).await;
+        let ask = |text: &str, stream: bool| json!({"model": "stub", "max_tokens": 8, "stream": stream, "messages": [{"role": "user", "content": text}]});
+        let (status, text) = local_post(&mgr, "/v1/messages", ask("ok", false)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((v["type"].as_str(), v["error"]["message"].as_str()), (Some("error"), Some("Unexpected endpoint")));
+        assert_eq!(inst.monitor.view().last.unwrap().result(), "failed");
+        let (status, text) = local_post(&mgr, "/v1/messages", ask("late", true)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("event: error") && text.contains("boom") && !text.contains("message_stop"), "{text}");
+        let (status, text) = local_post(&mgr, "/v1/messages", ask("other", true)).await;
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (status, v["type"].as_str(), v["error"]["message"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("error"), Some("plain text"))
+        );
+        let req = axum::http::Request::post("/v1/messages").body(Body::from(ask("busy", true).to_string())).unwrap();
+        let resp = local_call(&router(mgr.clone()), req).await;
+        assert_eq!((resp.status(), resp.headers()[header::RETRY_AFTER].to_str().unwrap()), (StatusCode::SERVICE_UNAVAILABLE, "7"));
+        // The gateway's own refusals have the same form.
+        let (status, text) = local_post(&mgr, "/v1/messages", json!({"model": "missing", "messages": []})).await;
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((status, v["type"].as_str()), (StatusCode::NOT_FOUND, Some("error")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn counting_tokens_does_not_count_as_using_the_model() {
+        fn engine(v: Value) -> Response {
+            match v["messages"][0]["content"].as_str().unwrap() {
+                "odd" => Json(json!({"error": "no"})).into_response(),
+                _ => Json(json!({"input_tokens": 77})).into_response(),
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let inst = stub_model(&mgr, "llamacpp", &["openai", "anthropic"], "/v1/messages/count_tokens", engine).await;
+        *inst.upstream_model.write().await = "Upstream/Name".into();
+        let ask = |model: &str, text: &str| json!({"model": model, "messages": [{"role": "user", "content": text}]});
+        // A local client may use the engine's own name for the model, as with /v1/messages.
+        for model in ["stub", "Upstream/Name"] {
+            let (status, text) = local_post(&mgr, "/v1/messages/count_tokens", ask(model, "hello")).await;
+            assert_eq!((status, text.as_str()), (StatusCode::OK, "{\"input_tokens\":77}"), "{model}");
+        }
+        let (status, text) = local_post(&mgr, "/v1/messages/count_tokens", ask("stub", "odd")).await;
+        assert!(status == StatusCode::OK && text.contains("input_tokens"), "{text}");
+        // Idle unloading goes by these, and Claude Code counts before every message.
+        assert_eq!(inst.last_used.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(inst.requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_leave_out_requests_from_before_this_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let inst = crate::manager::tests::test_external_instance("stub", "llamacpp", "http://127.0.0.1:1/v1", vec!["openai".into()]);
+        let mut inst = Arc::into_inner(inst).unwrap();
+        inst.started_at = crate::manager::now();
+        let loaded = inst.started_at * 1000;
+        mgr.instances.write().await.insert("stub".into(), Arc::new(inst));
+        let used = |started_ms: u64| crate::requests::Entry {
+            id: 0,
+            kind: Default::default(),
+            run_id: None,
+            model_id: "stub".into(),
+            engine_id: "llamacpp".into(),
+            caller: Default::default(),
+            result: "done",
+            record: monitor::RequestRecord {
+                started_ms,
+                status: 200,
+                prompt_tokens: Some(40_000),
+                cached_tokens: Some(0),
+                ..Default::default()
+            },
+        };
+        let codes = || async {
+            let req =
+                axum::http::Request::get("/lmm/models/stub/monitor").header(header::HOST, "127.0.0.1:11500").body(Body::empty()).unwrap();
+            let (_, v) = body(local_call(&router(mgr.clone()), req).await).await;
+            let codes: Vec<String> = v["diagnostics"].as_array().unwrap().iter().map(|d| d["code"].as_str().unwrap().to_owned()).collect();
+            (v["recent"].as_array().unwrap().len(), codes)
+        };
+        // Loaded with 32768 tokens now. An earlier load had room for this conversation.
+        mgr.requests.add(used(loaded - 60_000));
+        assert_eq!(codes().await, (1, vec![]));
+        // The first request after a load always finds an empty cache.
+        mgr.requests.add(used(loaded + 1));
+        assert_eq!(codes().await, (2, vec!["context_near_full".to_string()]));
     }
 }

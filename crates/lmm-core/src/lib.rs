@@ -8,12 +8,14 @@ pub mod config;
 pub mod detect;
 pub mod drain;
 pub mod engine;
+pub mod engine_updates;
 pub mod events;
 mod firewall;
 mod ids;
 #[cfg(windows)]
 mod job;
 pub mod jobs;
+mod library;
 pub mod manager;
 pub mod monitor;
 mod network;

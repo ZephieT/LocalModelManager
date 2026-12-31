@@ -22,6 +22,23 @@ pub enum Client {
     Cindy,
 }
 
+/// Every client's opt-in record. Whatever treats these files as a group (damage checks,
+/// keeping model ids stable) goes by this list, so a new client can't be left out.
+pub(crate) const RECORDS: [&str; 3] = ["opencode-sync.json", "open-webui-sync.json", "cindy-sync.json"];
+
+/// Entries of Cindy's that were changed by hand before this app replaced or removed them.
+const CINDY_ENTRIES: &str = "cindy-entries.json";
+
+impl Client {
+    fn record(self) -> &'static str {
+        match self {
+            Self::OpenCode => RECORDS[0],
+            Self::OpenWebUi => RECORDS[1],
+            Self::Cindy => RECORDS[2],
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub enum Action {
     Preview,
@@ -221,15 +238,36 @@ pub async fn select_cindy_database(mgr: &Manager, path: Option<PathBuf>) -> Resu
     mgr.reload_config().await
 }
 
+/// What the user can do with this app's entry in Cindy besides syncing it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CindyEntry {
+    Remove,
+    Restore,
+}
+
+/// Removes the entry or puts back the one from before, then stops syncing: the next sync
+/// would add or replace it again. Returns the card's new state.
+pub async fn cindy_entry(mgr: &Manager, change: CindyEntry, target: PathBuf) -> Result<Value> {
+    let _guard = mgr.client_lock.lock().await;
+    anyhow::ensure!(config::issues(&mgr.config_dir).is_empty(), "repair the local configuration before changing client settings");
+    let record = mgr.config_dir.join(Client::Cindy.record());
+    let previous: Option<Link> = if record.try_exists()? { Some(serde_json::from_slice(&std::fs::read(&record)?)?) } else { None };
+    let cfg = mgr.config.read().await.clone();
+    let entries = mgr.config_dir.join(CINDY_ENTRIES);
+    tokio::task::spawn_blocking(move || match change {
+        CindyEntry::Remove => cindy::remove(&cfg, &target, previous.as_ref(), &entries),
+        CindyEntry::Restore => cindy::restore(&cfg, &target, previous.as_ref(), &entries),
+    })
+    .await??;
+    // Until the record is gone a background sync finds an entry it didn't write and pauses.
+    configure_locked(mgr, Client::Cindy, Action::Disable).await
+}
+
 async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Result<Value> {
     if action.writes_client() && !config::issues(&mgr.config_dir).is_empty() {
         anyhow::bail!("repair the local configuration before changing client settings");
     }
-    let record = mgr.config_dir.join(match client {
-        Client::OpenCode => "opencode-sync.json",
-        Client::OpenWebUi => "open-webui-sync.json",
-        Client::Cindy => "cindy-sync.json",
-    });
+    let record = mgr.config_dir.join(client.record());
     let mut previous: Option<Link> = if record.try_exists()? { Some(serde_json::from_slice(&std::fs::read(&record)?)?) } else { None };
     // Opting out is local and remains possible if another file needs repair.
     // Parse the record first so we never delete a damaged configuration.
@@ -262,7 +300,8 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
                 shared_models: link.shared_models,
                 web: link.web.clone(),
             });
-            tokio::task::spawn_blocking(move || cindy::configure(models, &cfg, &action, prev.as_ref())).await?
+            let entries = mgr.config_dir.join(CINDY_ENTRIES);
+            tokio::task::spawn_blocking(move || cindy::configure(models, &cfg, &action, prev.as_ref(), &entries)).await?
         }
         Client::OpenWebUi => {
             let old = previous.as_ref().map(|link| (link.path.clone(), link.url.clone()));
@@ -349,7 +388,7 @@ pub async fn watch(mgr: Arc<Manager>) {
     }
 }
 
-fn is_busy(err: &anyhow::Error) -> bool {
+pub(crate) fn is_busy(err: &anyhow::Error) -> bool {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     matches!(err.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()), Some(DatabaseBusy | DatabaseLocked))
 }
@@ -430,6 +469,26 @@ mod tests {
 
         let disabled = configure(&mgr, Client::Cindy, Action::Disable).await.unwrap();
         assert_eq!(disabled["auto_sync"], false);
+
+        // Removing also stops the sync, so the entry doesn't come back by itself.
+        let enable = Action::Apply { target: Some(path.clone()), enable: true };
+        assert_eq!(configure(&mgr, Client::Cindy, enable).await.unwrap()["auto_sync"], true);
+        let removed = cindy_entry(&mgr, CindyEntry::Remove, path.clone()).await.unwrap();
+        assert_eq!((&removed["state"], &removed["auto_sync"]), (&json!("missing"), &json!(false)));
+        assert!(configure(&mgr, Client::Cindy, Action::Refresh).await.unwrap().is_null());
+        let left: i64 = db.query_row("SELECT count(*) FROM custom_providers", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
         assert!(select_cindy_database(&mgr, None).await.is_ok());
+    }
+
+    // The device test runs on a copy of the user's configuration, on another port. A record
+    // copied as it is would make that copy rewrite the real client's settings.
+    #[test]
+    fn the_device_test_leaves_every_sync_record_behind() {
+        let script = include_str!("../../../tools/smoke/device_test.py");
+        let skip = script.lines().find(|l| l.trim_start().starts_with("skip = {")).unwrap();
+        for record in RECORDS {
+            assert!(skip.contains(&format!("\"{record}\"")), "{record}");
+        }
     }
 }

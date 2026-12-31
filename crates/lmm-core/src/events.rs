@@ -1,5 +1,5 @@
-//! Event stream: what the manager did and why, for the built-in UI and, later,
-//! the tray and notifications.
+//! Event stream: what the manager did and why, for the built-in UI and the desktop
+//! app's tray menu and notifications.
 //!
 //! Every event has an id that grows by one, a stable `code` clients can match on
 //! and an English `message`. The last [`KEEP`] events stay in memory so a client

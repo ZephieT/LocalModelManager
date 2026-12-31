@@ -7,7 +7,7 @@ function renderConnect() {
   const g = status.gateway;
   $("#connect").innerHTML = `
     <label class="switch-row glass" title="关闭后仅列出已加载的模型">
-      <input type="checkbox" id="autoload" ${status.auto_load ? "checked" : ""}>
+      <input type="checkbox" id="autoload" title="关闭后仅列出已加载的模型" ${status.auto_load ? "checked" : ""}>
       列出所有模型，首次请求时自动加载
     </label>
     <div class="glass card" id="sharing"></div>
@@ -17,7 +17,7 @@ function renderConnect() {
     <div class="glass card endpoints"><h3>本机接口地址</h3>
       <dl class="kv">
         <dt>OpenAI</dt><dd><code>${esc(g.openai_base_url)}</code></dd>
-        <dt title="需引擎支持 /v1/messages">Anthropic</dt><dd><code>${esc(g.openai_base_url.replace(/\/v1$/, ""))}</code></dd>
+        <dt title="需引擎支持 /v1/messages">Anthropic<span class="sr-only">（需引擎支持 /v1/messages）</span></dt><dd><code>${esc(g.openai_base_url.replace(/\/v1$/, ""))}</code></dd>
         <dt title="/api/chat、/api/generate、/api/tags">Ollama</dt><dd><code>${esc(g.ollama_base_url)}</code></dd>
         <dt title="docs/API.md">管理接口</dt><dd><code>${esc(g.ollama_base_url)}/lmm/…</code></dd>
       </dl></div>`;
@@ -45,10 +45,10 @@ async function refreshVisits() {
   try {
     const rows = await api("/lmm/sharing/recent");
     if (!rows.length) {
-      list.textContent = "尚未收到请求。如果其他设备无法连接，请核对局域网地址和防火墙设置。";
+      setHtml(list, "尚未收到请求。如果其他设备无法连接，请核对局域网地址和防火墙设置。");
       return;
     }
-    list.innerHTML = rows.map(r => {
+    setHtml(list, rows.map(r => {
       const result = { pending: "正在处理", running: "生成中", stopped: "已停止", done: r.inference ? "调用完成" : "查询成功" };
       const pairing = r.api === "Pairing" && { done: "配对成功", failed: r.status === 403 ? "配对码不对、已过期或已经用过" : "配对没有成功" }[r.result];
       const text = pairing || result[r.result] || `${r.status || ""} ${accessError(r.status)}`;
@@ -56,12 +56,12 @@ async function refreshVisits() {
         <span>${r.device ? `${esc(r.device)} · ` : ""}${esc(r.address)} · ${r.api === "Pairing" ? "配对" : esc(r.api)}</span>
         ${r.model ? `<button class="btn small" data-model="${esc(r.model)}" data-tab="${r.result === "failed" ? "logs" : "monitor"}">${esc(r.model)} ${esc(r.effort || "")}</button>` : ""}
         <span class="${r.result === "failed" ? "warn-line" : "muted"}">${esc(text)}</span></div>`;
-    }).join("");
+    }).join(""));
     list.onclick = e => {
       const b = e.target.closest("button");
-      if (b) openDrawer(b.dataset.model, b.dataset.tab).catch(() => { $("#d-close").click(); toast("模型已不可用。"); });
+      if (b) openDrawer(b.dataset.model, b.dataset.tab).catch(() => { $("#d-close").click(); toastError("模型已不可用。"); });
     };
-  } catch { list.textContent = "暂时无法读取访问记录。"; }
+  } catch { setHtml(list, "暂时无法读取访问记录。"); }
   finally { list.busy = false; }
 }
 
@@ -70,6 +70,17 @@ const NETWORK_NAMES = { lan: "局域网", tailscale: "Tailscale", ipv6: "IPv6 �
 function sharedAddresses(state) {
   const network = url => NETWORK_NAMES[state?.listening?.find(l => l.url === url)?.network] || "";
   return (state?.addresses || []).map(url => ({ url, network: network(url) }));
+}
+
+// A <dialog> opened with showModal() keeps Tab, Escape and the page behind in order by itself.
+// It needs its heading as the name, and as the place for the focus when its content is replaced.
+function drawDialog(dialog, html) {
+  dialog.innerHTML = html;
+  const head = $("h3", dialog);
+  head.id = "device-title";
+  head.tabIndex = -1;
+  dialog.setAttribute("aria-labelledby", head.id);
+  if (dialog.open) head.focus();
 }
 
 // Shows a pairing code until the other computer uses it. The code appears only in this dialog,
@@ -81,14 +92,14 @@ async function pairDevice(dialog, body) {
   let waiting = true;
   let deadline = Date.now() + secs * 1000;
   const urls = sharedAddresses($("#sharing")?.sharing);
-  dialog.innerHTML = `<h3>用配对码连接“${esc(body.name)}”</h3>
+  drawDialog(dialog, `<h3>用配对码连接“${esc(body.name)}”</h3>
     <code class="pair-code">${esc(String(code).replace(/(\d{4})(?=\d)/g, "$1 "))}</code>
     <p class="small muted pair-left"><span data-left></span><span data-tries class="warn-line"></span></p>
     <p>在另一台电脑的「推理引擎 → 添加引擎 → 外部服务」里选「用配对码连接」，填写这台电脑的地址和上面的配对码。${urls.length > 1 ? "地址选一个对方能连上的就行。" : ""}</p>
     ${urls.map(a => `<div class="pair-address">${a.network ? `<span class="small muted">${a.network}</span>` : ""}<code>${esc(a.url)}</code></div>`).join("")
       || '<p class="warn-line">现在没有可用的网络地址，请先连接网络。</p>'}
     <p class="small muted">配对成功后这里会自动更新。关闭窗口会取消配对。</p>
-    <div class="row"><span class="spacer"></span><button type="button" class="btn ghost">取消</button></div>`;
+    <div class="row"><span class="spacer"></span><button type="button" class="btn ghost">取消</button></div>`);
   dialog.querySelector(".ghost").onclick = () => dialog.close();
 
   const showLeft = () => {
@@ -116,10 +127,10 @@ async function pairDevice(dialog, body) {
       failed: ["没能添加设备", "配对码是对的，但设备没有存下来。请检查名称是否和已有设备重复、设备是否已满 64 台，以及配置目录权限。"],
       blocked: ["配对码已作废", "输错的次数太多，这个配对码不能再用了，请重新生成一个。"],
     }[state] || ["配对已取消", "这个配对码不能再用了。可能是共享模型有变动、共享已关闭，或者在别处生成了新的配对码。"];
-    dialog.innerHTML = `<h3>${title}</h3><p>${esc(text)}</p><p role="status" class="small warn-line"></p>
+    drawDialog(dialog, `<h3>${title}</h3><p>${esc(text)}</p><p role="status" class="small warn-line"></p>
       <div class="row"><span class="spacer"></span>
       <button type="button" class="btn ${state === "done" ? "primary" : "ghost"}">关闭</button>
-      ${state === "done" ? "" : '<button type="button" class="btn primary" data-again>重新生成</button>'}</div>`;
+      ${state === "done" ? "" : '<button type="button" class="btn primary" data-again>重新生成</button>'}</div>`);
     dialog.querySelector(".btn").onclick = () => dialog.close();
     const again = dialog.querySelector("[data-again]");
     if (again) again.onclick = async () => {
@@ -157,17 +168,17 @@ async function pairDevice(dialog, body) {
 function editDevice(models, device) {
   const dialog = document.createElement("dialog");
   dialog.className = "device-dialog";
-  dialog.innerHTML = `<form>
+  drawDialog(dialog, `<form>
     <h3>${device ? "管理设备" : "添加设备"}</h3>
-    <label>设备名称 <input class="glass-input" name="label" maxlength="48" required value="${esc(device?.name || "")}"></label>
-    <h4>允许使用的模型</h4>
-    ${models.map(id => `<label class="switch-row"><input type="checkbox" name="model" value="${esc(id)}" ${device?.models.includes(id) ? "checked" : ""}>${esc(id)}</label>`).join("")}
+    <label>设备名称 <input class="glass-input" name="label" maxlength="48" required autofocus value="${esc(device?.name || "")}"></label>
+    <h4 id="device-models">允许使用的模型</h4>
+    <div role="group" aria-labelledby="device-models">${models.map(id => `<label class="switch-row"><input type="checkbox" name="model" value="${esc(id)}" ${device?.models.includes(id) ? "checked" : ""}>${esc(id)}</label>`).join("")}</div>
     ${device ? "" : '<p class="small muted">对方也运行 Local Model Manager 时用配对码，不用复制长密钥。其他客户端请用设备密钥。</p>'}
     <p role="status" class="small warn-line"></p>
     <div class="row"><span class="spacer"></span><button type="button" class="btn ghost">取消</button>
       ${device ? "" : '<button type="button" class="btn" data-key>生成设备密钥</button>'}
       <button type="submit" class="btn primary">${device ? "保存" : "生成配对码"}</button></div>
-    </form>`;
+    </form>`);
   document.body.append(dialog);
   dialog.onclose = () => { dialog.remove(); refreshSharing(); };
   const form = dialog.querySelector("form");
@@ -189,6 +200,7 @@ function editDevice(models, device) {
     const body = { name: data.get("label").trim(), models: data.getAll("model") };
     if (!body.name || !body.models.length) {
       notice.textContent = "请输入设备名称并勾选模型。";
+      (body.name ? form.querySelector("[name=model]") : form.elements.label)?.focus();
       return;
     }
     setBusy(true);
@@ -198,9 +210,9 @@ function editDevice(models, device) {
         method: device ? "PUT" : "POST", body,
       });
       if (device) return dialog.close();
-      dialog.innerHTML = `<h3>设备密钥已生成</h3><p>密钥只显示这一次，请复制到设备的 API key 输入框。</p>
+      drawDialog(dialog, `<h3>设备密钥已生成</h3><p>密钥只显示这一次，请复制到设备的 API key 输入框。</p>
         <code>${esc(result.key)}</code><div class="row"><span class="spacer"></span>
-        <button class="btn ghost">关闭</button><button class="btn primary">复制密钥</button></div>`;
+        <button class="btn ghost">关闭</button><button class="btn primary">复制密钥</button></div>`);
       dialog.querySelector(".ghost").onclick = () => dialog.close();
       const copy = dialog.querySelector(".primary");
       copy.onclick = async () => {
@@ -213,6 +225,11 @@ function editDevice(models, device) {
     }
   };
   dialog.showModal();
+}
+
+async function copyAddress(text) {
+  try { await navigator.clipboard.writeText(text); toast("地址已复制"); }
+  catch { toastError("无法使用剪贴板，请手动复制地址。"); }
 }
 
 async function refreshSharing() {
@@ -280,7 +297,7 @@ function renderSharing(panel, state, choosing = false) {
     return `<label class="switch-row"><input type="checkbox" value="${esc(id)}" ${selected.includes(id) ? "checked" : ""}>
       <span>${esc(id)}<br><span class="small muted">${context}${info?.vision ? "，支持图片" : ""}${levels}</span></span></label>`;
   };
-  panel.innerHTML = `
+  const html = `
     <div class="row"><h3>家庭局域网</h3><span class="spacer"></span>
       <label class="switch-row">
         <span class="state"><i class="dot ${active ? "ready" : enabled ? "loading" : ""}"></i>
@@ -301,11 +318,11 @@ function renderSharing(panel, state, choosing = false) {
       ${enabled ? `<dl class="kv">
         ${active ? rows.map(([name, suffix]) => `<dt>${name}</dt><dd class="row">
           <code data-suffix="${suffix}">${esc(address + suffix)}</code>
-          <button class="btn small copy-url">复制</button></dd>`).join("") : ""}
-        <dt>通用密钥</dt><dd class="row"><code id="lan-key">••••••••••••</code>
-          <button class="btn small" id="show-key">显示</button>
-          <button class="btn small" id="copy-key">复制</button>
-          <button class="btn small ghost" id="rotate-key">重新生成</button></dd>
+          <button class="btn small copy-url" aria-label="复制 ${name} 地址">复制</button></dd>`).join("") : ""}
+        <dt id="lan-key-name">通用密钥</dt><dd class="row"><code id="lan-key">••••••••••••</code>
+          <button class="btn small" id="show-key" aria-describedby="lan-key-name">显示</button>
+          <button class="btn small" id="copy-key" aria-describedby="lan-key-name">复制</button>
+          <button class="btn small ghost" id="rotate-key" aria-describedby="lan-key-name">重新生成</button></dd>
       </dl>` : ""}
       ${active ? `<p class="small muted">OpenAI 兼容客户端可以直接读取模型能力。如果客户端只能选模型，请使用「按档位选模型」地址，选择带 <code>:high</code> 等后缀的模型。原始模型 ID 沿用引擎默认设置。</p>` : ""}
       ${enabled ? `<details id="lan-opencode" ${guideOpen ? "open" : ""}>
@@ -324,17 +341,18 @@ function renderSharing(panel, state, choosing = false) {
         <div class="small muted">设备密钥只能使用分配的模型。通用密钥可以使用全部共享模型。已分发通用密钥时，请重新生成后再按设备授权。</div>
         ${state.devices.map((device, i) => `<div class="row device-row">
           <div><b>${esc(device.name)}</b><div class="small muted">${esc(device.models.join("、") || "未分配模型")}</div></div>
-          <span class="spacer"></span><button class="btn small" data-manage="${i}">管理</button>
-          <button class="btn small ghost" data-revoke="${i}">撤销</button></div>`).join("")}
+          <span class="spacer"></span><button class="btn small" data-manage="${i}" aria-label="管理 ${esc(device.name)}">管理</button>
+          <button class="btn small ghost" data-revoke="${i}" aria-label="撤销 ${esc(device.name)}">撤销</button></div>`).join("")}
         <h4>最近访问</h4><div id="lan-recent" class="small"></div>` : ""}
-      <h4>共享模型</h4>
+      <h4 id="lan-models-name">共享模型</h4>
       <p class="small muted">家庭设备可按需加载勾选的本地模型。取消共享会同时移除该模型的设备授权。正在生成回复时不会自动切换模型。</p>
       ${state.unavailable_count ? '<p class="warn-line">部分原有模型或引擎已变更，请重新选择。</p>' : ""}
-      <div class="lan-models">${available.map(modelOption).join("") ||
+      <div class="lan-models" role="group" aria-labelledby="lan-models-name">${available.map(modelOption).join("") ||
         '<span class="muted">未找到可共享模型。请先添加可离线运行的内置引擎和本地模型。</span>'}</div>
       <div class="row"><button class="btn primary small" id="share-save">${enabled ? "保存选择" : "开启共享"}</button>
         <button class="btn ghost small" id="share-cancel">取消</button></div>
     `}`;
+  keepFocus(panel, () => { panel.innerHTML = html; }, () => $("#lan-toggle", panel));
   const find = selector => $(selector, panel);
   const ids = () => Array.from(panel.querySelectorAll(".lan-models input:checked"), input => input.value);
   const save = async body => {
@@ -352,7 +370,7 @@ function renderSharing(panel, state, choosing = false) {
       panel.busy = false;
       panel.snapshot = "";
       await refreshSharing();
-      toast("无法保存共享设置，请检查模型、密钥和配置目录权限。", 5000);
+      toastError("无法保存共享设置，请检查模型、密钥和配置目录权限。", 5000);
     }
   };
   find("#lan-toggle").onchange = event => {
@@ -390,7 +408,7 @@ function renderSharing(panel, state, choosing = false) {
     try {
       await api("/lmm/sharing/key/rotate", { body: {} });
       toast("已生成新的通用密钥");
-    } catch { toast("密钥生成失败，共享已暂停。"); }
+    } catch { toastError("密钥生成失败，共享已暂停。"); }
     panel.editing = false;
     panel.busy = false;
     panel.snapshot = "";
@@ -408,8 +426,9 @@ function renderSharing(panel, state, choosing = false) {
       try {
         await api(`/lmm/sharing/devices/${encodeURIComponent(device.id)}`, { method: "DELETE", body: {} });
         button.closest(".device-row").remove();
+        if (adrift()) find("#device-add").focus();
         toast("设备密钥已撤销");
-      } catch { toast("撤销失败，请检查共享和配置文件。"); }
+      } catch { toastError("撤销失败，请检查共享和配置文件。"); }
     };
   });
   refreshVisits();
@@ -417,10 +436,7 @@ function renderSharing(panel, state, choosing = false) {
     panel.querySelectorAll("[data-suffix]").forEach(el => { el.textContent = e.target.value + el.dataset.suffix; });
   };
   panel.querySelectorAll(".copy-url").forEach(button => {
-    button.onclick = async () => {
-      try { await navigator.clipboard.writeText(button.previousElementSibling.textContent); toast("地址已复制"); }
-      catch { toast("无法使用剪贴板，请手动复制地址。"); }
-    };
+    button.onclick = () => copyAddress(button.previousElementSibling.textContent);
   });
   const reveal = async () => (await api("/lmm/sharing/key/reveal", { body: {} })).key;
   find("#show-key").onclick = async event => {
@@ -432,7 +448,7 @@ function renderSharing(panel, state, choosing = false) {
       find("#lan-key").textContent = key;
       button.textContent = "隐藏";
       setTimeout(() => { if (button.isConnected) hide(); }, 15000);
-    } catch { toast("无法读取密钥，请检查共享状态。"); }
+    } catch { toastError("无法读取密钥，请检查共享状态。"); }
   };
   find("#copy-key").onclick = async () => {
     try {
@@ -440,7 +456,7 @@ function renderSharing(panel, state, choosing = false) {
       const text = reveal().then(key => new Blob([key], { type: "text/plain" }));
       await navigator.clipboard.write([new ClipboardItem({ "text/plain": text })]);
       toast("密钥已复制");
-    } catch { toast("请点击「显示」后手动复制密钥。"); }
+    } catch { toastError("请点击「显示」后手动复制密钥。"); }
   };
 }
 
@@ -459,14 +475,19 @@ function webuiDetails(data) {
     </details>`;
 }
 
+// "12-31 14:05"
+function shortTime(ms) {
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function cindyCandidateLabel(path, info) {
   const file = String(path).split(/[\\/]/).pop() || "";
   const kind = info?.kind || (file.startsWith("cindy-local-") ? "local" : "account");
   const base = kind === "local" ? "离线访客库" : "登录账号库";
   if (!info?.modified_ms) return base;
-  const d = new Date(info.modified_ms);
-  const pad = n => String(n).padStart(2, "0");
-  return `${base}（最近使用 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}）`;
+  return `${base}（最近使用 ${shortTime(info.modified_ms)}）`;
 }
 
 function databaseControls(data, isCindy = false) {
@@ -481,11 +502,11 @@ function databaseControls(data, isCindy = false) {
       ? `<strong>${esc(cindyCandidateLabel(candidate, data.candidate_info?.[i]))}</strong><br><span class="mono small muted">${esc(candidate)}</span>`
       : esc(candidate)}</button>`).join("")}
     <div class="row">
-      ${native ? `<button class="btn small" id="db-browse">${label}…</button>` : ""}
-      ${data.database_selected ? '<button class="btn small" id="db-reset">恢复默认位置</button>' : ""}
+      ${native ? `<button class="btn small db-browse">${label}…</button>` : ""}
+      ${data.database_selected ? '<button class="btn small db-reset">恢复默认位置</button>' : ""}
     </div>
     ${native ? "" : `<details><summary>${label}</summary>
-      <form id="db-form" class="row">
+      <form class="row db-form">
         <input class="glass-input" required aria-label="数据库绝对路径" placeholder="${placeholder}">
         <button class="btn small">使用此路径</button>
       </form></details>`}`;
@@ -505,28 +526,28 @@ function bindDatabaseControls(card, data, isCindy = false) {
       await api(endpoint, { method: "PUT", body: { path } });
       await renderClient(card);
     } catch {
-      toast(failText, 6000);
+      toastError(failText, 6000);
     }
   };
   for (const button of card.querySelectorAll(".db-candidate")) {
     button.onclick = () => select(data.candidates[button.dataset.index]);
   }
-  const browse = $("#db-browse", card);
+  const browse = $(".db-browse", card);
   if (browse) browse.onclick = async () => {
     try {
       const path = await pickPath(false, pickTitle);
       if (path) await select(path);
     } catch {
-      toast("无法打开文件选择器，请重试。");
+      toastError("无法打开文件选择器，请重试。");
     }
   };
-  const form = $("#db-form", card);
+  const form = $(".db-form", card);
   if (form) form.onsubmit = e => {
     e.preventDefault();
     const path = $("input", form).value.trim();
     if (path) select(path);
   };
-  const reset = $("#db-reset", card);
+  const reset = $(".db-reset", card);
   if (reset) reset.onclick = () => select("");
 }
 
@@ -580,21 +601,59 @@ function openCodeDetails(provider, entries) {
     ${provider?.env ? '<p class="warn-line">请将 <code>LMM_API_KEY</code> 设为管理器密钥。</p>' : ""}`;
 }
 
+const CINDY_REFUSED = {
+  client_busy: "Cindy 正在写入数据库，请过一会儿再试。",
+  client_changed: "要改的数据库和刚才显示的不一样了，请核对后再试。",
+  not_ours: "这个服务商不是管理器写的，请在 Cindy 里处理。",
+  no_entry: "Cindy 里已经没有管理器写的服务商了。",
+  nothing_kept: "没有可以恢复的配置。",
+};
+
+// Removing our entry from Cindy, and putting back one the user had changed there.
+function bindCindyEntry(card, data) {
+  const syncNote = data.auto_sync ? "，并关闭自动同步" : "";
+  const editedNote = data.edited ? "你在 Cindy 里改过它，改过的那份会先备份，之后可以恢复。" : "";
+  const change = async (action, text, label, done) => {
+    if (!await ask(`${text}\n\n${data.path}`, [label])) return;
+    card.querySelectorAll("input, button").forEach(el => { el.disabled = true; });
+    try {
+      await api("/lmm/clients/cindy/" + action, { body: { target: data.path } });
+      toast(done);
+    } catch (err) {
+      toastError(CINDY_REFUSED[err.code] || "没有改成，请检查数据库文件的权限。", 5500);
+    }
+    await renderClient(card);
+  };
+  const remove = $(".cindy-remove", card);
+  if (remove) remove.onclick = () => change("remove",
+    `从 Cindy 里删除「Local Model Manager」这个服务商${syncNote}。其他服务商和对话记录保持不变。${editedNote}`,
+    { label: "移除", value: true, danger: true }, "已从 Cindy 移除。请重启 Cindy，让模型列表更新。");
+  const restore = $(".cindy-restore", card);
+  if (restore) restore.onclick = () => change("restore",
+    `把 Cindy 里的「Local Model Manager」换回 ${shortTime(data.kept.kept_ms)} 备份的那份${syncNote}。${editedNote}其他服务商和对话记录保持不变。`,
+    { label: "恢复", value: true, primary: true }, "已恢复。请重启 Cindy，让改动生效。");
+}
+
+// Draws one client's card with its actions. Which client is the card's id, or data-client
+// where another view shows the same card (the first-run guide).
 async function renderClient(card, body = null, recheck = true) {
-  const isCode = card.id === "opencode";
-  const isCindy = card.id === "cindy";
+  const client = card.dataset.client || card.id;
+  const isCode = client === "opencode";
+  const isCindy = client === "cindy";
   const isDb = !isCode;
   const name = isCode ? "OpenCode" : isCindy ? "Cindy" : "Open WebUI";
+  card.setAttribute("role", "group");
+  card.setAttribute("aria-label", name);
   let data;
   try {
-    data = await api("/lmm/clients/" + card.id, body ? { method: "PUT", body } : {});
+    data = await api("/lmm/clients/" + client, body ? { method: "PUT", body } : {});
   } catch {
     if (body) {
-      toast(body.takeover ? "未能接管，请重新核对配置和模型列表，并检查备份目录权限。" : `未能更新 ${name}，请检查配置和文件权限。`, 5500);
+      toastError(body.takeover ? "未能接管，请重新核对配置和模型列表，并检查备份目录权限。" : `未能更新 ${name}，请检查配置和文件权限。`, 5500);
       return renderClient(card);
     }
     card.innerHTML = `<h3>${name}</h3><p>无法读取配置，请检查文件权限。</p>
-      ${isCode ? "" : isCindy ? cindyDetails({}, null) : webuiDetails({})}<button class="btn small">重试</button>`;
+      ${isCode ? "" : isCindy ? cindyDetails({}, null) : webuiDetails({})}<button class="btn small" aria-label="重试 ${name}">重试</button>`;
     $("button", card).onclick = () => renderClient(card);
     return;
   }
@@ -610,7 +669,7 @@ async function renderClient(card, body = null, recheck = true) {
   };
   const reasons = {
     provider_conflict: isCindy
-      ? ["已有手动配置", `Cindy 中已有 ID 为 lmm 的自定义服务商，包含 ${data.existing_models?.length || 0} 个模型。请在 Cindy 中改名或移除后再自动连接。`]
+      ? ["已有手动配置", `Cindy 中已有 ID 为 lmm 的自定义服务商，包含 ${data.existing_models?.length || 0} 个模型。请在 Cindy 中移除它，再回来连接。只改名称没有用，ID 不会变。`]
       : ["已有手动配置", `已有 providers.lmm，包含 ${data.existing_models?.length} 个模型。接管前可以核对变更。`],
     invalid_json: ["配置解析失败", `请检查第 ${data.line} 行、第 ${data.column} 列附近的 JSON 语法。`],
     invalid_utf8: ["无法识别文件编码", "请将配置文件保存为 UTF-8。"],
@@ -632,33 +691,41 @@ async function renderClient(card, body = null, recheck = true) {
       : isCindy ? "安装并打开过一次本机 Cindy 后可重新检测，或手动选择 cindy-*.db。"
       : "如果只用浏览器访问其他电脑上的 Open WebUI，请在那台电脑上配置连接。",
     not_found: isCindy ? "请先启动一次本机 Cindy，或选择已有的 cindy-*.db。" : "请先启动本机 Open WebUI，或选择已有的 webui.db。",
-    multiple: isCindy ? "检测到多个 Cindy 账号或本地数据库，请选择要连接的一个。" : "请选择要连接的 Open WebUI 数据库。",
+    // While auto-sync is on the choices below are hidden, so say how to get to them.
+    multiple: enabled ? "现在找到了多个数据库，自动同步已暂停。请先关闭自动同步，再选择要连接的一个。"
+      : isCindy ? "检测到多个 Cindy 账号或本地数据库，请选择要连接的一个。" : "请选择要连接的 Open WebUI 数据库。",
     disabled: "请在 Open WebUI 中启用 OpenAI 连接。",
   };
   const canSave = state === "missing" || state === "outdated" || (isCode && state === "not_detected" && entries.length > 0);
-  const saveId = isCode ? "oc-save" : isCindy ? "cindy-save" : "webui-save";
+  const saveLabel = state === "not_detected" ? "创建配置" : state === "missing" ? "连接" : "更新配置";
+  const saveClass = isCode ? "oc-save" : isCindy ? "cindy-save" : "webui-save";
   const scope = isCode ? "网关地址、模型列表、推理档位和上下文容量"
     : isCindy ? "网关地址、模型列表、推理档位、多模态和上下文容量"
     : "网关地址和推理档位";
-  card.innerHTML = `
+  const html = `
     <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : ""}" title="${state === "current" ? "本机配置一致，尚未测试推理" : ""}">${reason?.[0] || labels[state]}</span></div>
     ${reason || hint[state] ? `<p>${esc(reason?.[1] || hint[state])}</p>` : ""}
     ${data.backup ? `<p class="small">原配置已备份至 <span class="mono">${esc(data.backup)}</span></p>` : ""}
+    ${isCindy && data.kept ? `<p class="small muted cindy-kept">你在 Cindy 里改过的配置有一份备份（${esc(shortTime(data.kept.kept_ms))}，${data.kept.models} 个模型），可以恢复。</p>` : ""}
     ${isDb ? databaseControls(data, isCindy) : ""}
     ${enabled || canSave || state === "current" ? `<label class="switch-row" title="同步${scope}，关闭后保留配置">
-      <input class="sync" type="checkbox" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
+      <input class="sync" type="checkbox" aria-label="自动同步 ${name}" title="同步${scope}，关闭后保留配置" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
     <div class="row client-actions">
-      ${canSave ? `<button class="btn primary" id="${saveId}">${state === "not_detected" ? "创建配置" : state === "missing" ? "连接" : "更新配置"}</button>` : ""}
-      ${data.takeover ? '<button class="btn primary" id="oc-takeover">预览并接管…</button>' : ""}
-      ${entries.length ? '<button class="btn" id="oc-copy">复制配置</button>' : ""}
-      ${isCode && (reason || state === "unavailable") ? '<button class="btn small" id="oc-open">打开配置目录</button>' : ""}
-      ${(!canSave && state !== "current") || state === "not_detected" ? '<button class="btn small" id="client-retry">重新检测</button>' : ""}
+      ${canSave ? `<button class="btn primary ${saveClass}" aria-label="${saveLabel} ${name}">${saveLabel}</button>` : ""}
+      ${data.takeover ? '<button class="btn primary oc-takeover">预览并接管…</button>' : ""}
+      ${entries.length ? '<button class="btn oc-copy">复制配置</button>' : ""}
+      ${isCode && (reason || state === "unavailable") ? '<button class="btn small oc-open">打开配置目录</button>' : ""}
+      ${(!canSave && state !== "current") || state === "not_detected" ? `<button class="btn small client-retry" aria-label="重新检测 ${name}">重新检测</button>` : ""}
+      ${isCindy && data.kept ? '<button class="btn small cindy-restore">恢复改过的配置</button>' : ""}
+      ${isCindy && data.removable ? '<button class="btn small danger cindy-remove">从 Cindy 移除</button>' : ""}
     </div>
     ${isCode ? openCodeDetails(provider, entries) : isCindy ? cindyDetails(data, provider) : webuiDetails(data)}
     ${isCode && (entries.length || path) ? `<details class="oc-config"><summary>查看配置</summary>
       ${path ? `<p class="mono muted">${esc(path)}</p>` : ""}
-      ${entries.length ? `<pre class="code">${esc(JSON.stringify(config, null, 2))}</pre>` : ""}
+      ${entries.length ? `<pre class="code" tabindex="0" role="group" aria-label="OpenCode 配置">${esc(JSON.stringify(config, null, 2))}</pre>` : ""}
     </details>` : ""}`;
+  // Saving disabled the controls, and the one used may be gone now.
+  keepFocus(card, () => { card.innerHTML = html; }, () => [...card.querySelectorAll(CONTROLS)].find(usable));
   if (body) {
     if (body.auto_sync === false) toast(`${name} 已关闭自动同步，保留现有配置`);
     else {
@@ -674,7 +741,7 @@ async function renderClient(card, body = null, recheck = true) {
       if (!await ask(takeoverPreview(data), [{ label: "备份并接管", value: true, primary: true }])) return;
     } else if (payload.auto_sync !== false) {
       const target = isCode ? `更新 providers.lmm，包含 ${entries.length} 个模型及可识别的推理档位。其他服务商和默认模型保持不变。`
-        : isCindy ? `写入 Cindy 的自定义服务商「Local Model Manager」（Pi、Codex、Claude Code），包含 ${cindyModels.length} 个模型。其他服务商和对话记录保持不变。`
+        : isCindy ? `写入 Cindy 的自定义服务商「Local Model Manager」（Pi、Codex、Claude Code），包含 ${cindyModels.length} 个模型。${data.edited ? "你在 Cindy 里改过这个服务商，改过的那份会先备份，之后可以恢复。" : ""}其他服务商和对话记录保持不变。`
         : `配置管理器连接 ${data.url}，为可识别的模型补充推理档位，保留手动设置。${status.gateway.auth_required ? "管理器密钥将保存在 Open WebUI 数据库中。" : ""}`;
       const message = (canSave ? target : "") + (payload.auto_sync ? `允许管理器自动同步 ${name} 的${scope}。` : "");
       const ok = await ask(`${message}\n\n${path}`, [{ label: payload.auto_sync ? "开启自动同步" : "写入配置", value: true, primary: true }]);
@@ -685,21 +752,22 @@ async function renderClient(card, body = null, recheck = true) {
     await renderClient(card, payload);
   };
   if (isDb) bindDatabaseControls(card, data, isCindy);
-  const retry = $("#client-retry", card);
+  if (isCindy) bindCindyEntry(card, data);
+  const retry = $(".client-retry", card);
   if (retry) retry.onclick = () => renderClient(card);
-  const open = $("#oc-open", card);
+  const open = $(".oc-open", card);
   if (open) open.onclick = async () => {
     try { await api("/lmm/clients/opencode/open", { body: {} }); }
-    catch { toast("无法打开 OpenCode 配置目录，请检查路径和权限。"); }
+    catch { toastError("无法打开 OpenCode 配置目录，请检查路径和权限。"); }
   };
-  if (data.takeover) $("#oc-takeover", card).onclick = () => write({ takeover: data.takeover });
+  if (data.takeover) $(".oc-takeover", card).onclick = () => write({ takeover: data.takeover });
   const toggle = $(".sync", card);
   if (toggle) toggle.onchange = () => {
     toggle.checked = enabled;
     write({ auto_sync: !enabled });
   };
-  if (canSave) $("#" + saveId, card).onclick = () => write({});
-  if (entries.length) $("#oc-copy", card).onclick = async () => {
+  if (canSave) $("." + saveClass, card).onclick = () => write({});
+  if (entries.length) $(".oc-copy", card).onclick = async () => {
     try {
       await navigator.clipboard.writeText(JSON.stringify(config, null, 2));
       toast("已复制 OpenCode 配置");
@@ -721,6 +789,6 @@ document.addEventListener("change", async (e) => {
     status = await api("/lmm/settings", { method: "PUT", body: { auto_load: box.checked } });
     toast(box.checked ? "已开启自动加载" : "仅显示已加载的模型");
     for (const card of [$("#open-webui"), $("#opencode"), $("#cindy")]) if (card) renderClient(card);
-  } catch (err) { toast(err.message); box.checked = !box.checked; }
+  } catch (err) { toastError(err.message); box.checked = !box.checked; }
   finally { box.disabled = false; }
 });

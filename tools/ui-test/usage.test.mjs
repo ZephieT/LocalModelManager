@@ -1,7 +1,7 @@
 // The usage view: totals, the request list, clearing and how long records are kept.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { assertNoErrors, openPage, startModeld } from "./harness.mjs";
+import { assertNoErrors, openPage, seen, startModeld } from "./harness.mjs";
 
 const A = "tiny-test-q4_k_m";
 const LOAD = { timeout: 20000 };
@@ -31,7 +31,7 @@ const load = async () => {
 
 const tiles = (page) => Object.fromEntries(page.$$("#usage-stats .stat").map((t) =>
   [t.querySelector(".stat-label").textContent, { value: t.querySelector(".stat-value").textContent.trim(), sub: t.querySelector(".stat-sub").textContent }]));
-const cells = (page, selector) => page.$$(`${selector} tr`).slice(1).map((tr) => [...tr.children].map((td) => td.textContent.trim()));
+const cells = (page, selector) => page.$$(`${selector} tr`).slice(1).map((tr) => [...tr.children].map(seen));
 const rows = (page) => cells(page, "#usage-rows");
 const press = (page, label) => page.click(page.$$("#ask-buttons button").find((b) => b.textContent === label));
 

@@ -39,6 +39,10 @@ path_args = ["--model-dir", "{model_dir_or_file}"]
 import_ignore = ["--served-model-name", "--announce-served-name"]
 fatal_logs = ["runtime bootstrap failed", "not enough free memory to start"]
 
+# Where new versions are announced, for 「检查引擎更新」. Tags look like 1.9.3.
+[releases]
+github = "incoai/splash"
+
 # Bundled runtimes, e.g. one shipped inside another app's data folder. Newest version wins.
 [[runtimes]]
 glob = "~/Library/Application Support/*/runtime/splash/splash-*"
