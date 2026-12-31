@@ -291,14 +291,12 @@ function drawOnbCandidates() {
     return;
   }
   const labelled = list.some((m) => onb.fits[m.id]);
-  const label = (fit) => (fit?.level === "fits" ? '<span class="tag green" title="按现在的内存估算，可以加载">装得下</span>'
-    : fit?.level === "uncertain" ? '<span class="tag" title="估算比较保守。可以试，加载前会再核对内存">不确定</span>' : "");
   onbDraw("candidates", `<p>选一个模型，管理器会加载它，再问它一句话。${labelled ? "装得下的排在前面。" : "第一次可以先选小一点的。"}</p>
     ${list.map((m) => {
       const fit = onb.fits[m.id];
-      const specs = [m.quant, m.size_bytes && gb(m.size_bytes), fit?.needed_bytes && `大约需要 ${gb(fit.needed_bytes)} 内存`, STATE[m.instance?.state]].filter(Boolean);
+      const specs = [m.quant, m.size_bytes && gb(m.size_bytes), fit?.needed_bytes && `大约需要 ${gb(fit.needed_bytes)} ${fit.code === "gpu_partial" ? "显存" : "内存"}`, STATE[m.instance?.state]].filter(Boolean);
       return `<div class="glass-inset onb-row" data-model="${esc(m.id)}">
-        <div class="onb-main"><b>${esc(m.display_name || m.id)}</b> ${label(fit)}<div class="small muted">${esc(specs.join("，"))}</div></div>
+        <div class="onb-main"><b>${esc(m.display_name || m.id)}</b> ${fitTag(fit)}<div class="small muted">${esc(specs.join("，"))}</div></div>
         <button type="button" class="btn small" data-onb="try" data-id="${esc(m.id)}" aria-label="试一下 ${esc(m.display_name || m.id)}" ${running ? "disabled" : ""}>试一下</button></div>`;
     }).join("")}
     ${all.length > list.length ? `<p class="small muted">还有 ${all.length - list.length} 个模型，可以在「模型」页加载。</p>` : ""}`);

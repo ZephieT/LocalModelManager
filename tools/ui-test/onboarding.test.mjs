@@ -292,6 +292,19 @@ test("candidates are ordered by fit, and a failed load lets the user pick anothe
   });
 });
 
+test("a model that only fits partly on the graphics card says it needs video memory", async () => {
+  await withModeld({ fresh: true }, async (lmm) => {
+    await addFolder(lmm, lmm.modelDir);
+    const fit = { level: "uncertain", code: "gpu_partial", needed_bytes: 20 * 1024 ** 3, limit_bytes: 14 * 1024 ** 3, ctx_size: 32768 };
+    const [{ id }] = (await (await fetch(lmm.base + "/lmm/models")).json()).models;
+    await withPage(lmm, { stub: { "/lmm/library": () => ({ models: [{ id, fit }] }) }, storage: { "onboarding-step": "3" } }, async (page) => {
+      const tag = await page.waitFor(() => page.$("#onboarding-box [data-model] .tag"), { message: "label" });
+      assert.match(page.text("#onboarding-box [data-model]"), /大约需要 20\.0 GiB 显存/);
+      assert.match(tag.title, /可用显存约 14\.0 GiB/, "the same explanation as in the library");
+    });
+  });
+});
+
 test("cancelling a load stops the model", async () => {
   await withModeld({ fresh: true }, async (lmm) => {
     await addFolder(lmm, lmm.modelDir);

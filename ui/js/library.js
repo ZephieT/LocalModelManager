@@ -75,6 +75,10 @@ function fitText(fit) {
   }
 }
 
+// The label on its own; hovering it gives the sentence.
+const fitTag = (fit) => (fit
+  ? `<span class="tag ${fit.level === "fits" ? "green" : ""}" title="${esc(fitText(fit))}">${fit.level === "fits" ? "装得下" : "不确定"}</span>` : "");
+
 function libraryRow(m) {
   const live = models.find((x) => x.id === m.id);
   const fmt = m.format === "remote" ? "自定义" : (m.format || "").toUpperCase();
@@ -97,8 +101,7 @@ function libraryRow(m) {
   ].filter(Boolean).join("");
   const inst = live?.instance;
   const state = inst ? `<span class="state"><span class="dot ${esc(inst.state)}"></span>${esc(STATE[inst.state] || inst.state)}</span>` : "";
-  const fits = m.fit?.level === "fits";
-  const fit = m.fit ? `<span class="tag ${fits ? "green" : ""}">${fits ? "装得下" : "不确定"}</span><span class="small">${esc(fitText(m.fit))}</span>` : "";
+  const fit = m.fit ? `${fitTag(m.fit)}<span class="small">${esc(fitText(m.fit))}</span>` : "";
   const button = (act, label) => `<button type="button" class="btn small ghost" data-act="${act}" data-id="${esc(m.id)}" aria-label="${label}：${esc(libraryName(m))}">${label}</button>`;
   return `<div class="library-row" role="listitem">
     <div class="row library-name"><strong title="${esc(m.path || m.id)}">${esc(libraryName(m))}</strong>${tags}${state}</div>
