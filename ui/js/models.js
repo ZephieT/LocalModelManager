@@ -2,18 +2,19 @@
 // The model list: routing, system memory, status and warnings, model cards, loading and unloading.
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
-const TITLES = { models: "模型", folders: "模型目录", connect: "连接客户端", engines: "推理引擎", usage: "用量", system: "本机状态" };
+const TITLES = { models: "模型", library: "模型库", folders: "模型目录", connect: "连接客户端", engines: "推理引擎", usage: "用量", system: "本机状态" };
 function route() {
   const v = (location.hash || "#models").slice(1);
   const view = TITLES[v] ? v : "models";
   document.querySelectorAll(".view").forEach((el) => el.classList.toggle("hidden", el.id !== "view-" + view));
   document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("on", a.dataset.view === view));
   $("#title").textContent = TITLES[view];
-  $("#search").classList.toggle("hidden", view !== "models");
+  $("#search").classList.toggle("hidden", view !== "models" && view !== "library");
   $("#add-engine").classList.toggle("hidden", view !== "engines");
   if (view === "connect") renderConnect();
   else $("#sharing")?.replaceChildren();
   if (view === "engines") renderEngines();
+  if (view === "library") renderLibrary();
   if (view === "folders") refreshFolders();
   if (view === "usage") renderUsage();
   if (view === "system") renderSystem();
@@ -303,6 +304,7 @@ $("#rescan").addEventListener("click", async () => {
     await api("/lmm/rescan", { body: {} });
     await tick();
     if (location.hash === "#connect") renderConnect();
+    if (location.hash === "#library") await loadLibrary();
     if (location.hash === "#folders") await refreshFolders();
     if (location.hash === "#engines") await renderEngines();
     toast("检测完成");
