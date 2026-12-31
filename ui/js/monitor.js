@@ -143,7 +143,7 @@ function speedChart(recent) {
     const x = pad + i * slot + (slot - bw) / 2;
     const cls = r.error ? "bad" : r.aborted ? "stopped" : r.gen_tps == null ? "none" : "ok";
     const tip = `${whenText(r.started_ms)} ${API_NAME[r.api] || r.api}\n${r.error ? "出错：" + r.error : r.aborted ? "已停止" : "完成"}\n生成 ${fmtTps(r.gen_tps)} tok/s\n输出 ${fmtNum(r.completion_tokens)} token`;
-    return `<rect class="bar ${cls}" x="${x.toFixed(1)}" y="${(H - 16 - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(5, bw / 2)}"><title>${esc(tip)}</title></rect>`;
+    return `<rect class="column ${cls}" x="${x.toFixed(1)}" y="${(H - 16 - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(5, bw / 2)}"><title>${esc(tip)}</title></rect>`;
   }).join("");
   return `<div class="chart-wrap yaxis"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${ticks}${bars}</svg>
     ${labels}<div class="xlabels">${axLabel("较早", 0.5, H - 12)}${axLabel("最新", 99.5, H - 12, "end")}</div></div>`;

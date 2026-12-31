@@ -234,11 +234,11 @@ details[open] > summary.panel-title::before { transform: rotate(90deg); }
 .chart-wrap.yaxis { padding-left: 36px; }
 .chart-wrap .ax.y { left: 0; width: 30px; text-align: right; }
 .chart-wrap .xlabels { position: absolute; left: 36px; right: 0; top: 0; bottom: 0; pointer-events: none; }
-.chart .bar { transition: height .4s ease, y .4s ease; }
-.chart .bar.ok { fill: var(--ok); opacity: .85; }
-.chart .bar.ok:hover { opacity: 1; }
-.chart .bar.stopped, .chart .bar.none { fill: var(--muted); opacity: .45; }
-.chart .bar.bad { fill: var(--bad); opacity: .85; }
+.chart .column { transition: height .4s ease, y .4s ease; }
+.chart .column.ok { fill: var(--ok); opacity: .85; }
+.chart .column.ok:hover { opacity: 1; }
+.chart .column.stopped, .chart .column.none { fill: var(--muted); opacity: .45; }
+.chart .column.bad { fill: var(--bad); opacity: .85; }
 .chart .line { fill: none; stroke-width: 2; }
 .chart .line.ram { stroke: var(--accent); }
 .chart .line.vram { stroke: var(--ok); }
@@ -277,7 +277,7 @@ details[open] > summary.panel-title::before { transform: rotate(90deg); }
 .mon-logs { min-height: 0; height: 200px; }
 .mon-empty { padding: 40px 24px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px; }
 .mon-wait { padding: 30px; text-align: center; }
-@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } .chart .bar { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } .chart .column { transition: none; } }
 
 /* Settings */
 .switch-row { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border-radius: 12px; margin: 10px 0; cursor: pointer; }
