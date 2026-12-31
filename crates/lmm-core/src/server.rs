@@ -960,7 +960,7 @@ async fn test_chat(State(mgr): State<Shared>, Path(id): Path<String>, Json(test)
     tracker.mark_test(test_id.clone());
     tracker.estimate_prompt(&body);
     tracker.set_log_mark(inst.logs.total());
-    let mut response = relay(req, tracker, inst, false, Duration::from_secs(300)).await;
+    let mut response = relay(req, tracker, inst, false, Duration::from_secs(300), false).await;
     response.headers_mut().insert("x-lmm-test-id", test_id.parse().unwrap());
     response.headers_mut().insert("x-lmm-load-ms", load_ms.to_string().parse().unwrap());
     response
@@ -1044,17 +1044,18 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     if let Some(options) = &reasoning {
         apply_anthropic_reasoning(&mut v, options, &inst.engine_id);
     }
+    let mut hide_usage = false;
     if let Some(obj) = v.as_object_mut() {
         if sampling && !anthropic {
             mgr.profile(&inst.model_id).await.sampling.apply(obj);
         }
         // Ask built-in engines for final usage & cached token counts on OpenAI streams
         // when the client did not explicitly configure stream_options.
-        if chat
+        hide_usage = chat
             && obj.get("stream").and_then(Value::as_bool) == Some(true)
             && !obj.contains_key("stream_options")
-            && matches!(inst.engine_id.as_str(), "llamacpp" | "splash")
-        {
+            && matches!(inst.engine_id.as_str(), "llamacpp" | "splash");
+        if hide_usage {
             obj.insert("stream_options".into(), json!({"include_usage": true}));
         }
         obj.insert("model".into(), Value::String(inst.upstream_model.read().await.clone()));
@@ -1073,7 +1074,7 @@ async fn forward_json(mgr: Shared, remote: bool, headers: HeaderMap, mut v: Valu
     tracker.estimate_prompt(&v);
     tracker.set_log_mark(inst.logs.total());
     let idle = mgr.stream_idle_timeout().await;
-    relay(req, tracker, inst, remote, idle).await
+    relay(req, tracker, inst, remote, idle, hide_usage).await
 }
 
 /// Counts tokens for `/v1/messages/count_tokens`. Forwards to the upstream engine only when
@@ -1301,6 +1302,67 @@ fn public_event(line: &[u8], output: &mut Vec<u8>) {
     }
 }
 
+/// Takes the usage chunk out of a chat stream for a client that didn't ask for one. Its
+/// `choices` are empty, which breaks clients that read `choices[0]` of every chunk.
+/// llama.cpp moves its `timings` from the finish chunk there, so they go back to it.
+#[derive(Default)]
+struct HideUsage {
+    line: Vec<u8>,
+    /// The finish chunk, until the next one shows whether it gets the timings.
+    held: Vec<u8>,
+    /// The blank line that ends a hidden chunk is hidden too.
+    skip_blank: bool,
+}
+
+impl HideUsage {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                let line = std::mem::take(&mut self.line);
+                self.pass(line, &mut out);
+            }
+        }
+        out
+    }
+
+    fn pass(&mut self, line: Vec<u8>, out: &mut Vec<u8>) {
+        let skip = std::mem::take(&mut self.skip_blank);
+        let Some(data) = line.strip_prefix(b"data:") else {
+            if !(skip && line.trim_ascii().is_empty()) {
+                let to = if self.held.is_empty() { out } else { &mut self.held };
+                to.extend_from_slice(&line);
+            }
+            return;
+        };
+        let v = serde_json::from_slice::<Value>(data.trim_ascii()).unwrap_or_default();
+        if v["usage"].is_object() && v["choices"].as_array().is_some_and(Vec::is_empty) {
+            if v["timings"].is_object() {
+                self.add_timings(&v["timings"]);
+            }
+            self.skip_blank = true;
+            return;
+        }
+        out.append(&mut self.held);
+        let to = if v["choices"][0]["finish_reason"].is_string() { &mut self.held } else { out };
+        to.extend_from_slice(&line);
+    }
+
+    fn add_timings(&mut self, timings: &Value) {
+        let Some(end) = self.held.iter().position(|b| *b == b'\n') else { return };
+        let Ok(mut v) = serde_json::from_slice::<Value>(&self.held[b"data:".len()..end]) else { return };
+        v["timings"] = timings.clone();
+        self.held.splice(..end, format!("data: {v}").into_bytes());
+    }
+
+    fn end(&mut self) -> Vec<u8> {
+        let mut out = std::mem::take(&mut self.held);
+        out.append(&mut self.line);
+        out
+    }
+}
+
 /// How long the engine may take to start answering: reading a long prompt, or the
 /// whole answer of a request that doesn't stream. The same as the old total limit.
 const FIRST_RESPONSE: Duration = Duration::from_secs(3600);
@@ -1320,7 +1382,15 @@ fn idle_message(idle: Duration) -> String {
 
 /// Passes the engine's answer through while the tracker reads speed and token counts from it.
 /// A stream may run for hours; once it has started, it stops when the engine sends nothing for `idle`.
-async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: RequestLease, remote: bool, idle: Duration) -> Response {
+/// With `hide_usage` the client doesn't get the usage chunk that only we asked for.
+async fn relay(
+    req: reqwest::RequestBuilder,
+    mut t: monitor::Tracker,
+    lease: RequestLease,
+    remote: bool,
+    idle: Duration,
+    hide_usage: bool,
+) -> Response {
     match send_within(req).await {
         Err(e) => {
             t.fail(format!("engine did not answer: {e}"));
@@ -1369,6 +1439,7 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
                 return (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response();
             }
             let mut tap = monitor::BodyTap::new(content_type);
+            let mut filter = (hide_usage && content_type.contains("event-stream")).then(HideUsage::default);
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
             tokio::spawn(async move {
                 let mut s = up.bytes_stream();
@@ -1399,13 +1470,17 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
                                         pending.clear();
                                     }
                                 }
-                                if output.is_empty() {
-                                    continue;
-                                }
                                 Bytes::from(output)
                             } else {
                                 b
                             };
+                            let b = match &mut filter {
+                                Some(filter) => Bytes::from(filter.feed(&b)),
+                                None => b,
+                            };
+                            if b.is_empty() {
+                                continue;
+                            }
                             // The client went away: dropping the tracker records the request as stopped.
                             if tx.send(Ok(b)).await.is_err() {
                                 return;
@@ -1418,10 +1493,16 @@ async fn relay(req: reqwest::RequestBuilder, mut t: monitor::Tracker, lease: Req
                         }
                     }
                 }
+                let mut rest = Vec::new();
                 if !pending.is_empty() {
-                    let mut output = Vec::new();
-                    public_event(&pending, &mut output);
-                    let _ = tx.send(Ok(output.into())).await;
+                    public_event(&pending, &mut rest);
+                }
+                if let Some(mut filter) = filter {
+                    rest = filter.feed(&rest);
+                    rest.extend(filter.end());
+                }
+                if !rest.is_empty() {
+                    let _ = tx.send(Ok(rest.into())).await;
                 }
                 tap.end(&mut t);
                 t.finish();
@@ -4075,5 +4156,107 @@ mod tests {
         assert_eq!((last.prompt_tokens, last.cached_tokens, last.completion_tokens), (Some(60), Some(40), Some(12)));
 
         server_task.abort();
+    }
+
+    /// A model served by a stub engine outside the app; its answer depends on the request body.
+    async fn stub_model(
+        mgr: &Shared,
+        engine: &str,
+        api: &[&str],
+        path: &str,
+        answer: fn(Value) -> Response,
+    ) -> Arc<crate::manager::Instance> {
+        let stub = Router::new().route(path, post(move |Json(v): Json<Value>| async move { answer(v) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, stub).await });
+        let inst = crate::manager::tests::test_external_instance("stub", engine, &base, api.iter().map(|a| a.to_string()).collect());
+        mgr.instances.write().await.insert("stub".into(), inst.clone());
+        inst
+    }
+
+    async fn local_post(mgr: &Shared, path: &str, v: Value) -> (StatusCode, String) {
+        let req = axum::http::Request::post(path).header(header::CONTENT_TYPE, "application/json").body(Body::from(v.to_string())).unwrap();
+        let resp = local_call(&router(mgr.clone()), req).await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn event_stream(text: String) -> Response {
+        ([(header::CONTENT_TYPE, "text/event-stream")], text).into_response()
+    }
+
+    #[tokio::test]
+    async fn only_clients_that_ask_get_the_usage_chunk() {
+        // llama-server puts its timings into the last chunk, which is the usage one when asked for it.
+        fn engine(v: Value) -> Response {
+            let timings = json!({"prompt_n": 4, "predicted_n": 2, "predicted_per_second": 50.0});
+            let mut end = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+            let mut chunks = vec![json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]})];
+            if v["stream_options"]["include_usage"] == true {
+                let usage = json!({"prompt_tokens": 9, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 5}});
+                chunks.extend([end, json!({"choices": [], "usage": usage, "timings": timings})]);
+            } else {
+                end["timings"] = timings;
+                chunks.push(end);
+            }
+            event_stream(chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n")
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = crate::manager::tests::test_manager(temp.path(), 64 << 30);
+        let inst = stub_model(&mgr, "llamacpp", &["openai"], "/v1/chat/completions", engine).await;
+        let ask = json!({"model": "stub", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+        let chunks = |text: &str| -> Vec<Value> {
+            assert!(text.ends_with("}\n\ndata: [DONE]\n\n"), "{text:?}");
+            text.split("\n\n").filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok()).collect()
+        };
+
+        let (_, text) = local_post(&mgr, "/v1/chat/completions", ask.clone()).await;
+        let got = chunks(&text);
+        assert!(got.iter().all(|c| c["choices"][0].is_object()), "{text}");
+        assert_eq!(got.len(), 2, "{text}");
+        assert_eq!((got[1]["choices"][0]["finish_reason"].as_str(), got[1]["timings"]["predicted_n"].as_u64()), (Some("stop"), Some(2)));
+        assert!(got.iter().all(|c| c.get("usage").is_none()), "{text}");
+        // The monitor still knows what the engine counted.
+        while inst.monitor.view().last.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let last = inst.monitor.view().last.unwrap();
+        assert_eq!((last.prompt_tokens, last.cached_tokens, last.completion_tokens), (Some(9), Some(5), Some(2)));
+
+        let mut asked = ask.clone();
+        asked["stream_options"] = json!({"include_usage": true});
+        let (_, text) = local_post(&mgr, "/v1/chat/completions", asked).await;
+        assert_eq!(chunks(&text).last().unwrap()["usage"]["prompt_tokens"], 9, "{text}");
+        let mut declined = ask;
+        declined["stream_options"] = json!({"include_usage": false});
+        let (_, text) = local_post(&mgr, "/v1/chat/completions", declined).await;
+        assert_eq!(chunks(&text).len(), 2, "{text}");
+    }
+
+    #[test]
+    fn hiding_the_usage_chunk_changes_nothing_else() {
+        let hide = |text: &str, size: usize| {
+            let mut filter = HideUsage::default();
+            let mut out: Vec<u8> = text.as_bytes().chunks(size).flat_map(|c| filter.feed(c)).collect();
+            out.extend(filter.end());
+            String::from_utf8(out).unwrap()
+        };
+        let same = concat!(
+            ": ping\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"the \\\"usage\\\" 字\"},\"finish_reason\":null}],\"usage\":null}\r\n\r\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1}}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"error\":{\"message\":\"x\"}}\n\ndata: broken",
+        );
+        let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1}}\n\n";
+        for size in [1, 7, 4096] {
+            assert_eq!(hide(same, size), same);
+            assert_eq!(hide(&format!("{usage}{same}"), size), same);
+        }
+        // Azure's first chunk has no choices either, but no usage: not ours to hide.
+        let filters = "data: {\"choices\":[],\"prompt_filter_results\":[]}\n\n";
+        assert_eq!(hide(filters, 4096), filters);
     }
 }

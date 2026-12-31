@@ -165,7 +165,7 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 
 模型对应的引擎既没有 `anthropic` 也没有 `openai` 时，接口在加载前返回 400，不会为此卸载别的模型。共享设备请求未授权的模型仍返回 404。
 
-此外，`/v1/responses`（Codex CLI、Open WebUI 等）也会按同一套 `lmm.reasoning` 规则把 `reasoning.effort` 映射成 `chat_template_kwargs` 与引擎可接受的档位，并放行 `prompt_cache_key`、`prompt_cache_retention`、`safety_identifier`、`verbosity` 和 `cache_control` 等现代客户端请求字段；对内置 `llama.cpp` / `splash` 的 OpenAI 流式聊天请求，客户端未显式指定 `stream_options` 时网关会自动补齐 `include_usage: true` 以精确统计 token 与缓存命中。
+此外，`/v1/responses`（Codex CLI、Open WebUI 等）也会按同一套 `lmm.reasoning` 规则把 `reasoning.effort` 映射成 `chat_template_kwargs` 与引擎可接受的档位，并放行 `prompt_cache_key`、`prompt_cache_retention`、`safety_identifier`、`verbosity` 和 `cache_control` 等现代客户端请求字段；对内置 `llama.cpp` / `splash` 的 OpenAI 流式聊天请求，客户端未显式指定 `stream_options` 时网关会自动补齐 `include_usage: true` 以精确统计 token 与缓存命中，引擎因此多发的用量块（`choices` 为空）只留给监控，不会发给没有要求它的客户端。
 
 Claude Code 发送的 `context_management`（让服务端清理旧的思考内容）引擎不支持，网关直接去掉，不转发也不拒绝。
 
