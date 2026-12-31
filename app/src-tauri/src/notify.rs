@@ -65,6 +65,16 @@ fn note(e: &Event, prefs: &DesktopPrefs) -> Option<Note> {
     }
 }
 
+/// Whether a load that was under way is over. Loading a model that had failed first clears
+/// what is left of the earlier try, which says nothing about this one.
+fn ends_load(e: &Event) -> bool {
+    match e.code {
+        "model_ready" | "model_failed" => true,
+        "model_unloaded" => e.reason != Some("cleared"),
+        _ => false,
+    }
+}
+
 /// Which models' failures were just told.
 #[derive(Default)]
 struct Told(HashMap<String, Instant>);
@@ -113,7 +123,7 @@ async fn follow(app: AppHandle, mgr: Arc<Manager>) {
         if crate::quitting(&app) {
             return;
         }
-        if let (Some(id), "model_ready" | "model_failed" | "model_unloaded") = (&e.model_id, e.code) {
+        if let Some(id) = e.model_id.as_ref().filter(|_| ends_load(&e)) {
             // Loaded from the tray menu: the user waits for this one.
             if app.state::<menu::Clicked>().done(id) && e.code == "model_failed" {
                 let why = failure(&mgr, id).await;
@@ -184,6 +194,15 @@ mod tests {
         assert_eq!(note(&event("job_finished", "engine_test", Some("done")), &prefs), None);
         assert_eq!(note(&event("model_failed", "load", None), &prefs), None);
         assert_eq!(note(&event("model_ready", "", None), &prefs), None);
+    }
+
+    #[test]
+    fn clearing_an_earlier_failure_does_not_end_the_new_load() {
+        assert!(!ends_load(&event("model_unloaded", "cleared", None)));
+        assert!(!ends_load(&event("model_loading", "request", None)));
+        for (code, reason) in [("model_failed", "load"), ("model_ready", ""), ("model_unloaded", "user"), ("model_unloaded", "replaced")] {
+            assert!(ends_load(&event(code, reason, None)), "{code} {reason}");
+        }
     }
 
     #[test]

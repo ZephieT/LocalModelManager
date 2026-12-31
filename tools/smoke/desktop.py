@@ -206,7 +206,8 @@ def run(work, children):
     app.api(f"/lmm/models/{TWO}/load", {})
     time.sleep(1.5)
     check("a failed load is told once", told() == ["模型没有加载成功"] and "engine words" not in heard.read_text(), told())
-    app.click(ONE)
+    # The failed engine of an earlier try is cleared first, which must not count as the end of this one.
+    app.click(TWO)
     wait("the dialog about the failed load", lambda: any("没有加载成功" in t for t in windows()))
     check("a failed load from the menu gets a dialog instead", len(told()) == 1, told())
     subprocess.run([APP], timeout=20, check=False, stdout=app.log, stderr=app.log)
