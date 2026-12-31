@@ -53,10 +53,20 @@ impl Discovery {
                 continue;
             }
             let path = entry.path();
-            if open_database(&path, false).and_then(|db| Ok(supported_schema(&db)?)).unwrap_or(false) {
+            if may_be_cindy(&path) {
                 self.paths.push(path);
             }
         }
+    }
+}
+
+/// Only a database that was read and turned out to be something else is left out. One that is
+/// locked or unreadable right now still counts: without it, another account's database would
+/// look like the only one, and a sync that only has to wait would report a missing database.
+fn may_be_cindy(path: &Path) -> bool {
+    match open_database(path, false).and_then(|db| Ok(supported_schema(&db)?)) {
+        Ok(supported) => supported,
+        Err(e) => e.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()) != Some(rusqlite::ErrorCode::NotADatabase),
     }
 }
 
@@ -468,6 +478,29 @@ mod tests {
         assert_eq!(candidate_info(&local_db)["kind"], "local");
         assert!(validate_database(&found.paths[0]).is_ok());
         assert!(validate_database(&invalid).is_err());
+    }
+
+    #[test]
+    fn a_locked_database_stays_a_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cindy = dir.path().join("Cindy");
+        std::fs::create_dir_all(&cindy).unwrap();
+        let (local, user) = (cindy.join("cindy-local-v1.db"), cindy.join("cindy-user123.db"));
+        create_cindy_db(&local);
+        let held = create_cindy_db(&user);
+        std::fs::write(cindy.join("cindy-notes.db"), "not a database, but long enough to have a header".repeat(20)).unwrap();
+        held.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
+
+        let mut found = Discovery::default();
+        found.scan_user_data(dir.path());
+        sort_candidates(&mut found.paths);
+        assert_eq!(found.paths, [user.clone(), local], "the locked account database must not leave the guest one as the only choice");
+
+        // Busy is reported as such, so the background sync tries again.
+        let cfg = AppConfig { cindy_db: Some(user), ..Default::default() };
+        let models = BTreeMap::from([("chat".into(), ClientModel { name: "Chat".into(), ..Default::default() })]);
+        let busy = configure(models, &cfg, &ENABLE, None).unwrap_err();
+        assert_eq!(busy.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()), Some(rusqlite::ErrorCode::DatabaseBusy));
     }
 
     #[test]
