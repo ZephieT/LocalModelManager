@@ -22,6 +22,20 @@ pub enum Client {
     Cindy,
 }
 
+/// Every client's opt-in record. Whatever treats these files as a group (damage checks,
+/// keeping model ids stable) goes by this list, so a new client can't be left out.
+pub(crate) const RECORDS: [&str; 3] = ["opencode-sync.json", "open-webui-sync.json", "cindy-sync.json"];
+
+impl Client {
+    fn record(self) -> &'static str {
+        match self {
+            Self::OpenCode => RECORDS[0],
+            Self::OpenWebUi => RECORDS[1],
+            Self::Cindy => RECORDS[2],
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub enum Action {
     Preview,
@@ -225,11 +239,7 @@ async fn configure_locked(mgr: &Manager, client: Client, action: Action) -> Resu
     if action.writes_client() && !config::issues(&mgr.config_dir).is_empty() {
         anyhow::bail!("repair the local configuration before changing client settings");
     }
-    let record = mgr.config_dir.join(match client {
-        Client::OpenCode => "opencode-sync.json",
-        Client::OpenWebUi => "open-webui-sync.json",
-        Client::Cindy => "cindy-sync.json",
-    });
+    let record = mgr.config_dir.join(client.record());
     let mut previous: Option<Link> = if record.try_exists()? { Some(serde_json::from_slice(&std::fs::read(&record)?)?) } else { None };
     // Opting out is local and remains possible if another file needs repair.
     // Parse the record first so we never delete a damaged configuration.
