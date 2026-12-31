@@ -1,0 +1,20 @@
+/* A. Quiet: Apple's rule taken literally. Edge-to-edge sidebar, solid content, glass on the toolbar and floating panels only. */
+.app { padding: 0; gap: 0; grid-template-columns: 228px 1fr; }
+body.native .app { padding-top: 0; }
+.sidebar { border-radius: 0; position: relative; padding: 18px 12px 14px; background: light-dark(#e9eaf0, #212126); border-right: .5px solid light-dark(rgba(0,0,0,.1), rgba(0,0,0,.6)); }
+body.native .sidebar { background: transparent; padding-top: 44px; }
+.view { padding-left: 24px; padding-right: 24px; }
+#models.grid { display: block; }
+.sec { font-size: 12.5px; font-weight: 600; color: var(--muted); margin: 18px 12px 7px; }
+.sec:first-child { margin-top: 2px; }
+.rows { background: var(--group); border-radius: 16px; overflow: hidden; box-shadow: 0 0 0 .5px var(--line); }
+.mrow { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto auto; gap: 14px; align-items: center; padding: 11px 14px; position: relative; }
+.mrow + .mrow::before { content: ""; position: absolute; left: 68px; right: 0; top: 0; border-top: .5px solid var(--line); }
+.mrow .art { width: 40px; height: 40px; border-radius: 10px; }
+.mrow h3 { margin: 0 0 1px; font-size: 14.5px; font-weight: 600; }
+.mrow .meta { color: var(--muted); font-size: 12.5px; display: flex; gap: 4px 12px; flex-wrap: wrap; }
+.mrow .side { color: var(--muted); font-size: 12.5px; text-align: right; font-variant-numeric: tabular-nums; }
+.mrow .side b { color: var(--text); font-size: 15px; font-weight: 650; }
+.mrow .acts { display: flex; gap: 6px; align-items: center; }
+.mrow .round { width: 30px; height: 30px; padding: 0; display: grid; place-items: center; border-radius: 50%; }
+.mrow .round svg { width: 16px; height: 16px; }
