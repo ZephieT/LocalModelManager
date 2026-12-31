@@ -41,7 +41,7 @@ function warnText(w) {
     case "stray_engine": return `未托管的 ${w.model_id || "引擎"}（进程 ${w.pid}${w.detail ? "，" + w.detail : ""}）占用约 ${gb(w.bytes)}。`;
     case "stale_engines_stopped": return `已停止上次异常退出后残留的${w.detail || "引擎"}。`;
     case "model_paged_out": return `${w.model_id} 可能在频繁换页，模型文件驻留 ${gb(w.bytes)}，峰值 ${gb(w.limit_bytes)}。建议释放内存后重新加载，或调小上下文。`;
-    case "vram_spilled": return `${w.model_id} 有 ${gb(w.bytes)} 溢出到共享显存（专用显存 ${gb(w.limit_bytes)}），可能大幅降速。建议调小上下文、开启 KV 量化，或减少客户端工具数量。`;
+    case "vram_spilled": return `${w.model_id} 有 ${gb(w.bytes)} 溢出到共享显存（专用显存 ${gb(w.limit_bytes)}），可能大幅降速。建议调小上下文、量化 KV 缓存或减少 GPU 层数，然后重新加载。`;
     default: return w.message;
   }
 }
