@@ -762,6 +762,17 @@ impl RequestLog {
         .await
     }
 
+    /// When each model last had a request, by the id it had then.
+    pub async fn last_used(&self) -> Result<Vec<(String, u64)>> {
+        self.run(|s| {
+            let sql = format!("SELECT model_id, MAX(started_ms) FROM requests WHERE {USAGE_KINDS} GROUP BY model_id");
+            let mut query = s.db.prepare_cached(&sql)?;
+            let rows = query.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     pub async fn retention(&self) -> Result<Retention> {
         self.run(|s| Ok(s.retention()?)).await
     }

@@ -14,6 +14,7 @@ mod ids;
 #[cfg(windows)]
 mod job;
 pub mod jobs;
+mod library;
 pub mod manager;
 pub mod monitor;
 mod network;

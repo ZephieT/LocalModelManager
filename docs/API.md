@@ -240,6 +240,8 @@ Open WebUI 的 `database_selected` 表示界面是否覆盖默认位置；`multi
 | POST | `/lmm/rescan` | 重新检测引擎、模型和外部服务 |
 | GET | `/lmm/model-dirs` | 返回最近一次扫描的 `folders`，每项含 `path`、`source`、`state` 和去重后的主模型数 `models`、草稿数 `drafts` |
 | POST | `/lmm/model-dirs` | `{"action":"add","path":"~/Models"}` 添加目录并返回最新扫描结果。对来源为 `app` 的目录可用 `remove`，对 `folder` 可用 `pause` 或 `resume`，路径取自查询结果 |
+| GET | `/lmm/library` | 模型库：这台电脑上的全部模型和草稿，大小、能不能装下、上次使用时间，见[模型库](#模型库) |
+| POST | `/lmm/models/{id}/reveal` | `{}` 在访达、资源管理器或文件管理器里打开模型文件所在的文件夹，macOS 和 Windows 上会选中文件。只能打开目录里已有的模型，不接受路径。`error.code`：`unknown_model`（404）、`file_missing`（404，文件不在了）、`no_local_file`（409，没有本机文件）、`cannot_open`（500） |
 | GET | `/lmm/models` | 全部模型及其运行状态。`pinned` 表示是否钉住，`embedding` 表示文件里写明是嵌入模型，`instance.beside` 表示它占着[嵌入模型的位置](#嵌入模型的位置)。本程序启动的模型带 `residency`：`loaded_by`（`user`、`client` 或 `remote`）、`idle_limit`（`secs` 和来源 `source`：`model`、`default`、`request`；不会自动卸载时为 null）、`unload_at`（没人再用时的卸载时间，Unix 秒；加载中、回答中或没有时限时为 null）。来自另一台管理器的模型带有 `remote_capabilities`，包含 `context`、`efforts`、`vision`。未提供能力的外部模型该字段为 `null` |
 | GET | `/lmm/models/{id}` | 单个模型，包括保存的参数、可用引擎的参数表、`effective`（下次加载实际会传的参数，`sources` 标出每项是 `saved`、`script`（来自记住的启动脚本）还是 `auto`；`script_path` 是记住的脚本；`context_source` 是上下文长度的来源：`set` 你设的、`script` 启动脚本、`fit` 按内存自动、`auto` 固定默认、`engine` 没传由引擎决定）和 `running`（正在运行的进程用的参数，没运行时是 null） |
 | POST | `/lmm/models/{id}/load` | `{"params": {...}, "make_room": false, "force": false, "replace_pinned": false}`；params 可省略，省略时用保存的参数。要换掉钉住的模型时返回 409 `model_pinned`，用户确认后带 `replace_pinned: true` 重试。对已加载的模型调用等于由用户接手，客户端的时限不再生效。返回实例信息，`unloaded` 列出为它卸载的模型，`warnings` 列出 `over_budget`、`memory_capped`、`memory_pressure_risk` 等提示 |
@@ -328,6 +330,35 @@ Apple 芯片的 Mac 在 `/lmm/status` 中返回 `hardware.unified_memory = true`
 
 `draft_model` 可以是 `auto`（用检测到的同系列草稿模型）、`none`、草稿模型的 id，或一个路径或 Hugging Face 引用。
 其余键对应引擎描述文件里 `[[params]]` 的 `key`。
+
+### 模型库
+
+`GET /lmm/library` 仅限本机，只读，不启动引擎，不占加载锁，也不发事件。返回 `models` 和 `total_bytes`（同一个文件只算一次）。外部服务上的模型不在里面。每个模型的字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id`、`display_name`、`format`、`quant`、`size_bytes`、`source` | 和 `GET /lmm/models` 相同 |
+| `repo`、`path` | Hugging Face 仓库名和本机上的文件或文件夹，没有时为 null |
+| `is_draft`、`embedding`、`vision`、`arch` | 是否草稿、是否嵌入模型、有没有视觉投影、模型架构 |
+| `engines`、`runnable` | 能运行它的引擎；其中至少有一个已安装时 `runnable` 为 true，草稿总是 false |
+| `fit` | 能不能装下，草稿为 null |
+| `last_used_ms` | 最近一次请求的时间，含改名以前的，来自[请求记录](#请求记录)；测速和调参不算；没有记录时为 null |
+
+`fit` 用加载时的同一套计算和已保存的参数，按只运行这一个模型来估：上限是内存预算减去别的程序里的模型（`count_other_programs` 打开时）和没人管的引擎，本程序已加载的模型不扣，因为加载时可以换下来。`level` 只有 `fits` 和 `uncertain` 两种。估算偏保守，所以不会说一定装不下。`needed_bytes`、`limit_bytes` 和 `ctx_size`（估算用的上下文长度，由引擎决定时为 null）在估不出来时为 null。`code` 是原因，有好几个时取表里靠前的：
+
+| `code` | 含义 |
+| --- | --- |
+| `no_engine` | 没有已安装的引擎能运行它，或者保存的设置指定的引擎不在了 |
+| `remote_reference` | 只有名称，文件由引擎自己管理 |
+| `file_missing` | 文件不在了，例如外接磁盘没连上 |
+| `estimate_failed` | 按保存的参数拼不出启动命令，例如参数无效、草稿或视觉投影不见了 |
+| `over_budget` | 需要的内存超过上限 |
+| `no_metadata` | 读不到模型结构，`needed_bytes` 只含文件大小和固定开销 |
+| `memory_capped` | 引擎的内存上限低于模型想要的，`limit_bytes` 是这个上限 |
+| `context_unknown` | 上下文长度由引擎决定，也没有内存上限 |
+| `tight` | 放得下，但离上限不到 1 GiB |
+| `gpu_partial` | Windows 独显的显存放不下全部，`needed_bytes` 和 `limit_bytes` 是显存 |
+| `fits` | 装得下，只有这时 `level` 是 `fits` |
 
 ### 测速和自动调参
 

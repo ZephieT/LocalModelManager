@@ -1070,7 +1070,11 @@ impl Manager {
     /// The plan as if the whole budget were free and nothing else ran. The same parameters
     /// always give the same command, whatever the machine's memory looks like right now.
     pub(crate) async fn plan_alone(&self, id: &str, params: &LoadParams) -> Result<LaunchSpec> {
-        let budget = self.memory_budget().await;
+        self.plan_within(id, params, self.memory_budget().await).await
+    }
+
+    /// `plan_alone` with `budget` to use instead of the whole one.
+    pub(crate) async fn plan_within(&self, id: &str, params: &LoadParams, budget: u64) -> Result<LaunchSpec> {
         Ok(self.plan_in_room(id, params, 1, budget, None).await?.0)
     }
 
@@ -2089,7 +2093,7 @@ pub(crate) mod tests {
         })
     }
 
-    pub(super) fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
+    pub(crate) fn loaded(id: &str, est: u64, last_used: u64, resident: u64, mapped: u64) -> Arc<Instance> {
         let inst = Instance {
             model_id: id.into(),
             engine_id: "llamacpp".into(),
