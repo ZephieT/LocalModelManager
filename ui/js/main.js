@@ -8,6 +8,7 @@ async function tick() {
   try {
     await Promise.all([refreshStatus(), refreshModels()]);
     syncOpenViews();
+    syncOnboarding();
   } catch (e) { toast("连接不上后台服务：" + e.message); }
 }
 

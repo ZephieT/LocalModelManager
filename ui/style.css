@@ -472,3 +472,19 @@ button.usage-name:hover { text-decoration: underline; }
 .library-fit .tag { flex: none; }
 .library-actions { justify-content: flex-end; }
 @media (max-width: 1100px) { .library-fit, .library-actions { grid-column: 1 / -1; } }
+
+/* First-run guide: layout only, inside the add-engine wizard's box */
+#onboarding-box:focus, #wizard-box:focus, .onb-step:focus { outline: none; }
+.onb-step { margin: 0 0 4px; font-size: 16px; }
+.onb-body p { margin: 8px 0 12px; }
+.onb-row { display: flex; gap: 12px; align-items: center; padding: 10px 14px; margin: 8px 0; }
+.onb-row .btn, .onb-trial .btn { flex: none; }
+.onb-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.onb-places { padding: 0 14px 14px; margin: 8px 0; }
+.onb-places .folder-row:first-child { border-top: 0; }
+.onb-form { margin-top: 12px; }
+.onb-form input { flex: 1 1 200px; }
+.onb-trial { margin-top: 12px; }
+.onb-answer { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.onb-clients { grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); margin: 12px 0; }
+@media (max-width: 640px) { .onb-row { flex-wrap: wrap; } }

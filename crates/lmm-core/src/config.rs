@@ -259,6 +259,14 @@ pub fn config_dir() -> PathBuf {
 pub fn load_config(dir: &Path) -> Result<AppConfig> {
     let path = dir.join("config.toml");
     if !path.try_exists()? {
+        // Saved before config.toml, so a crash in between can't turn a fresh install into an
+        // old one. Any other saved file means the user only deleted config.toml.
+        if !FILES.iter().any(|name| dir.join(name).exists()) {
+            let fresh = AppSettings { ui: UiPrefs { onboarding: Some("pending".into()), ..Default::default() }, ..Default::default() };
+            if let Err(e) = save_settings(dir, &fresh) {
+                tracing::warn!("Cannot save settings.json: {e}");
+            }
+        }
         let defaults = toml::to_string_pretty(&AppConfig::default())?;
         atomic_write(&path, defaults.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     }
@@ -299,6 +307,10 @@ pub struct UiPrefs {
     /// The notice about the 0.3 LAN change was shown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lan_migrated: bool,
+    /// First-run guide: "pending" from a fresh install until the user finishes or skips it,
+    /// then "done". None on installs from before the guide, which never show it by themselves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onboarding: Option<String>,
     /// Preferences a newer version saved, kept when this one saves.
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -599,7 +611,7 @@ mod tests {
         let dir = temp.path();
         std::fs::write(
             dir.join("settings.json"),
-            r#"{"schema_version":7,"auto_load":false,"ui":{"theme":"dark","accent":"teal"},"pins":{"a":1}}"#,
+            r#"{"schema_version":7,"auto_load":false,"ui":{"theme":"dark","accent":"teal","onboarding":"pending"},"pins":{"a":1}}"#,
         )
         .unwrap();
         std::fs::write(dir.join("profiles.json"), r#"{"m":{"idle_unload_minutes":3,"keep_alive":"10m"}}"#).unwrap();
@@ -608,11 +620,13 @@ mod tests {
         assert_eq!(cfg.ui.theme.as_deref(), Some("dark"));
         let mut s = load_settings(dir).unwrap();
         s.auto_load = Some(true);
+        s.ui.onboarding = Some("done".into());
         save_settings(dir, &s).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
         assert_eq!(saved["schema_version"], 7);
         assert_eq!(saved["pins"]["a"], 1);
         assert_eq!(saved["ui"]["accent"], "teal");
+        assert_eq!(saved["ui"]["onboarding"], "done");
         assert_eq!(saved["auto_load"], true);
         save_profiles(dir, &load_profiles(dir).unwrap()).unwrap();
         assert!(std::fs::read_to_string(dir.join("profiles.json")).unwrap().contains("keep_alive"));
@@ -626,6 +640,35 @@ mod tests {
         let cfg = load_config(temp.path()).unwrap();
         assert_eq!(cfg.schema_version, None);
         assert_eq!(cfg.gateway_port, 11501);
+    }
+
+    #[test]
+    fn only_a_fresh_config_dir_gets_the_first_run_guide() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("new/lmm");
+        assert_eq!(load_config(&dir).unwrap().ui.onboarding.as_deref(), Some("pending"));
+        assert!(issues(&dir).is_empty());
+        // Still pending after a restart, and other settings don't change it.
+        let mut s = load_settings(&dir).unwrap();
+        s.auto_load = Some(false);
+        save_settings(&dir, &s).unwrap();
+        assert_eq!(load_config(&dir).unwrap().ui.onboarding.as_deref(), Some("pending"));
+        // Deleting config.toml to get the defaults back is not a fresh install.
+        s.ui.onboarding = Some("done".into());
+        save_settings(&dir, &s).unwrap();
+        std::fs::remove_file(dir.join("config.toml")).unwrap();
+        assert_eq!(load_config(&dir).unwrap().ui.onboarding.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn an_existing_config_dir_never_gets_the_first_run_guide() {
+        for (name, text) in [("config.toml", ""), ("settings.json", "{}"), ("profiles.json", "{}"), ("settings.json", "damaged")] {
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(load_config(temp.path()).unwrap().ui.onboarding, None, "{name}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{name} is left alone");
+        }
     }
 
     #[test]
