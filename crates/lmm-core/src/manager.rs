@@ -257,6 +257,17 @@ impl Instance {
             beside: self.side,
         }
     }
+    /// Notes what the engine came to. False once the model is being unloaded: the engine
+    /// then ends because it was told to, which is neither ready nor a failure.
+    async fn reached(&self, next: InstanceState) -> bool {
+        let mut state = self.state.write().await;
+        if *state == InstanceState::Stopping {
+            return false;
+        }
+        *state = next;
+        true
+    }
+
     pub fn touch(&self) {
         self.last_used.store(now(), Ordering::Relaxed);
         self.requests.fetch_add(1, Ordering::Relaxed);
@@ -1378,7 +1389,9 @@ impl Manager {
                     }
                     // The idle time starts now, not when the load began.
                     watch.residency.restart();
-                    *watch.state.write().await = InstanceState::Ready;
+                    if !watch.reached(InstanceState::Ready).await {
+                        return;
+                    }
                     if !remote {
                         me.clients_changed.notify_one();
                     }
@@ -1391,7 +1404,9 @@ impl Manager {
                     tracing::warn!("{} failed to load: {e}", watch.model_id);
                     watch.failed.store(true, Ordering::Relaxed);
                     me.stop_engine(&proc_, Duration::from_secs(5)).await;
-                    *watch.state.write().await = InstanceState::Failed(e.to_string());
+                    if !watch.reached(InstanceState::Failed(e.to_string())).await {
+                        return;
+                    }
                     if !remote {
                         me.clients_changed.notify_one();
                     }
@@ -1412,8 +1427,10 @@ impl Manager {
                 seen = next;
                 if let Some(line) = fatal {
                     tracing::warn!("{} reported a fatal error: {line}", watch.model_id);
+                    if !watch.reached(InstanceState::Failed(format!("engine reported an error: {line}"))).await {
+                        return;
+                    }
                     watch.failed.store(true, Ordering::Relaxed);
-                    *watch.state.write().await = InstanceState::Failed(format!("engine reported an error: {line}"));
                     if !remote {
                         me.clients_changed.notify_one();
                     }
@@ -1427,8 +1444,10 @@ impl Manager {
                 }
                 if let Some(status) = proc_.exited().await {
                     let tail = proc_.logs.tail(10).join("\n");
+                    if !watch.reached(InstanceState::Failed(format!("engine exited ({status}):\n{tail}"))).await {
+                        return;
+                    }
                     watch.failed.store(true, Ordering::Relaxed);
-                    *watch.state.write().await = InstanceState::Failed(format!("engine exited ({status}):\n{tail}"));
                     if !remote {
                         me.clients_changed.notify_one();
                     }
@@ -2139,6 +2158,18 @@ pub(crate) mod tests {
             cpu_percent: 0.0,
         });
         Arc::new(inst)
+    }
+
+    #[tokio::test]
+    async fn an_unload_is_not_overtaken_by_what_the_engine_does() {
+        let inst = loaded("m", 0, 0, 0, 0);
+        *inst.state.write().await = InstanceState::Loading;
+        assert!(inst.reached(InstanceState::Ready).await);
+        *inst.state.write().await = InstanceState::Stopping;
+        for next in [InstanceState::Ready, InstanceState::Failed("exited".into())] {
+            assert!(!inst.reached(next).await);
+            assert_eq!(*inst.state.read().await, InstanceState::Stopping);
+        }
     }
 
     #[tokio::test]
