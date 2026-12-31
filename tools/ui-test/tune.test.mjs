@@ -290,6 +290,19 @@ test("speed tests are kept, compared with the last one, and follow a moved model
     assert.match(page.text("#tune-history tbody tr"), /测速/);
     const [saved] = await history();
     assert.equal(saved.params.tps, 600);
+
+    // A result says so when the engine has another version by now.
+    const opened = (then, now) => {
+      page.window.eval(`tuneRecords[0].engine.version = ${JSON.stringify(then)};
+        status.engines.find((e) => e.id === "fake").version = ${JSON.stringify(now)};`);
+      page.click("#tune-history [data-rec]");
+      const text = page.text(".tune-record");
+      page.click("#tune-history [data-rec]");
+      return text;
+    };
+    assert.match(opened("version: 12990 (aaa)", "version: 13005 (bbb)"), /这次结果是用 12990 \(aaa\) 测的，现在是 13005 \(bbb\)/);
+    assert.doesNotMatch(opened("version: 13005 (bbb)", "version: 13005 (bbb)"), /这次结果是用/);
+    assert.doesNotMatch(opened(null, "version: 13005 (bbb)"), /这次结果是用/);
     assertNoErrors(assert, page);
   } finally {
     page.close();
