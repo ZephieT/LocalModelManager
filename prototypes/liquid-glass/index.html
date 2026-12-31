@@ -2,8 +2,8 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>玻璃界面三个方向</title>
-<meta name="claude:search" content="Clickable comparison of three Liquid Glass style directions for a desktop app that manages local AI models, beside its current look. Switch between them, light and dark, less transparency and less motion, and click through the working page. All data is made up. UI prototype, design options, app mock-up.">
+<title>模型卡三种样子</title>
+<meta name="claude:search" content="Clickable comparison of three model card designs for a desktop app that manages local AI models: a grid of memory cells, large type, and one card per model family. Switch design, number of models, light and dark, less transparency and less motion. All data is made up. UI prototype, design options, app mock-up.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fff,#0f0f11);--ink:light-dark(#16161a,#f3f3f6);--soft:light-dark(#5c5c66,#a9a9b4);--fill:light-dark(#ececf1,#26262c);--on:light-dark(#16161a,#f3f3f6);--onink:light-dark(#fff,#16161a)}
@@ -22,30 +22,34 @@ iframe{border:0;transform-origin:0 0;position:absolute;left:0;top:0;background:v
 </head>
 <body>
 <header>
-  <div class="g" id="v" role="group" aria-label="方向"><button data-v="b">B 舞台</button><button data-v="a">A 克制</button><button data-v="c">C 通透</button><button data-v="now">现在的样子</button></div>
+  <div class="g" id="v" role="group" aria-label="卡片"><button data-v="cells">内存格</button><button data-v="type">大字牌</button><button data-v="family">系列卡</button><button data-v="cover">上一版封面</button><button data-v="now">现在的样子</button></div>
+  <div class="g" id="s" role="group" aria-label="模型数量"><button data-s="3">3 个模型</button><button data-s="12">12 个</button><button data-s="30">30 个</button><button data-s="states">各种状态</button></div>
   <div class="g"><button id="dark" aria-pressed="false">深色</button><button id="solid" aria-pressed="false">降低透明度</button><button id="still" aria-pressed="false">减弱动效</button></div>
 </header>
 <p id="hint"></p>
 <div id="stage"><iframe id="f" title="界面原型"></iframe></div>
 <script>{
 const HINT = {
-  b: "点一张封面上的播放键加载模型，看它飞进底部的运行条。再点运行条上的波形打开监控，关掉时它会缩回去。数据都是编的。",
-  a: "点「加载」，看这一行滑到「正在运行」。左边换页时，选中块会像水滴一样拉长再收拢。数据都是编的。",
-  c: "整个窗口都是玻璃。移动鼠标，边缘的光会跟着转；按住按钮，附近的玻璃也会亮起来。数据都是编的。",
+  cells: "一格就是一小块内存。鼠标停在卡片上，左下角的内存条会显示换成它以后占多少。点播放键，这排格子会飞进底部运行条。数据都是编的。",
+  type: "大字是参数量，笔画越粗，量化位数越高，色条是占内存的多少。右上角三个点打开详情。数据都是编的。",
+  family: "同一系列放在一张卡里比，切到「30 个」最能看出差别。数据都是编的。",
+  cover: "上一版的彩色封面，用来对照。数据都是编的。",
   now: "这是 1.2.0-beta.2 在浏览器里的样子，用来对照。数据都是编的。" };
-const $ = (s) => document.querySelector(s), f = $("#f"), state = { v: "b", dark: matchMedia("(prefers-color-scheme: dark)").matches, solid: false, still: false };
+const $ = (s) => document.querySelector(s), f = $("#f"), state = { v: "cells", set: "12", dark: matchMedia("(prefers-color-scheme: dark)").matches, solid: false, still: false };
 if (HINT[location.hash.slice(1)]) state.v = location.hash.slice(1);
-const tell = () => f.contentWindow?.postMessage({ theme: state.dark ? "dark" : "light", solid: state.solid, still: state.still }, "*");
+const tell = () => f.contentWindow?.postMessage({ set: state.set, theme: state.dark ? "dark" : "light", solid: state.solid, still: state.still }, "*");
 const fit = () => { const w = $("#stage").clientWidth, h = $("#stage").clientHeight, k = Math.min(1, w / 1100); Object.assign(f.style, { width: w / k + "px", height: h / k + "px", transform: `scale(${k})` }); };
 function show() {
   document.querySelectorAll("#v button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === state.v));
   for (const k of ["dark", "solid", "still"]) $("#" + k).setAttribute("aria-pressed", state[k]);
+  document.querySelectorAll("#s button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.s === state.set));
   $("#hint").textContent = HINT[state.v];
   if (f.dataset.v !== state.v) { f.dataset.v = state.v; f.src = state.v + ".html"; } else tell();
 }
 addEventListener("message", (e) => { if (e.source === f.contentWindow) tell(); });
 f.addEventListener("load", tell);
 $("#v").onclick = (e) => { const v = e.target.dataset.v; if (v) { state.v = v; location.hash = v; show(); } };
+$("#s").onclick = (e) => { const s = e.target.dataset.s; if (s) { state.set = s; show(); } };
 for (const k of ["dark", "solid", "still"]) $("#" + k).onclick = () => { state[k] = !state[k]; show(); };
 addEventListener("resize", fit); fit(); show();
 }</script>

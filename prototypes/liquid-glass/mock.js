@@ -13,20 +13,54 @@ const instance = (id, engine, port, mem, extra) => ({
   last_gen_tps: null, managed: true, model_id: id, port, requests: 42, state: "ready", unloaded: [], warnings: [], ...extra,
 });
 const main = "qwen4-30b-a3b";
-const models = [
-  model(main, "Qwen4 30B A3B", "mlx", "4bit", 17.3, { draft_candidates: ["d"], pinned: true, instance: instance(main, "splash", 18100, 21.4, { active: 1, last_gen_tps: 86.4 }), residency: { idle_limit: null, loaded_by: "user", unload_at: null } }),
-  model("bge-m3", "BGE M3", "gguf", "F16", 1.1, { embedding: true, instance: instance("bge-m3", "llamacpp", 18101, 1.3, { beside: true }) }),
-  model("gemma-4-27b", "Gemma 4 27B", "gguf", "Q4_K_M", 16.5, { mmproj: "x", draft_candidates: ["d"] }),
-  model("glm-4.5-air", "GLM 4.5 Air", "gguf", "Q3_K_M", 52.7),
-  model("gpt-oss-20b", "gpt-oss 20B", "gguf", "MXFP4", 12.8),
-  model("gemma-4-9b", "Gemma 4 9B", "gguf", "Q8_0", 9.8, { mmproj: "x" }),
-  model("llama-3.3-70b", "Llama 3.3 70B", "gguf", "Q4_K_M", 39.6),
-  model("mistral-small-24b", "Mistral Small 24B", "gguf", "Q5_K_M", 15.6, { mmproj: "x" }),
-  model("phi-4-14b", "Phi 4 14B", "gguf", "Q6_K", 11.2),
-  model("mistral-nemo-12b", "Mistral Nemo 12B", "gguf", "Q6_K", 9.4),
-  model("qwen4-8b", "Qwen4 8B", "mlx", "8bit", 8.6, { draft_candidates: ["d"] }),
-  model("qwen4-coder-30b", "Qwen4 Coder 30B", "mlx", "6bit", 24.8),
-];
+// est: what the model takes once loaded. avg: its average speed in the request log. The list of the real API has neither;
+// see README for where each comes from.
+const row = (id, name, format, quant, size, est, avg, extra = {}) => model(id, name, format, quant, size, { est: est * GiB, avg, efforts: [], ...extra });
+const sees = { mmproj: "x" }, thinks = { efforts: ["off", "low", "high"] };
+const ALL = {
+  qwen30: () => row(main, "Qwen4 30B A3B", "mlx", "4bit", 17.3, 21.4, 86.4, { ...thinks, draft_candidates: ["d"], pinned: true, shared: true, last: 0, instance: instance(main, "splash", 18100, 21.4, { active: 1, last_gen_tps: 86.4 }), residency: { idle_limit: null, loaded_by: "user", unload_at: null } }),
+  bge: () => row("bge-m3", "BGE M3", "gguf", "F16", 1.1, 1.3, null, { embedding: true, instance: instance("bge-m3", "llamacpp", 18101, 1.3, { beside: true }), residency: { idle_limit: { secs: 1800, source: "default" }, loaded_by: "client", unload_at: Math.floor(now / 1000) + 754 } }),
+  gemma27: () => row("gemma-4-27b", "Gemma 4 27B", "gguf", "Q4_K_M", 16.5, 20.1, 34.2, { ...sees, ...thinks, draft_candidates: ["d"], shared: true, last: 1 }),
+  glm: () => row("glm-4.5-air", "GLM 4.5 Air", "gguf", "Q3_K_M", 52.7, 60.8, null, thinks),
+  gpt: () => row("gpt-oss-20b", "gpt-oss 20B", "gguf", "MXFP4", 12.8, 15.7, 71.8, { ...thinks, last: 3 }),
+  gemma9: () => row("gemma-4-9b", "Gemma 4 9B", "gguf", "Q8_0", 9.8, 12.1, 58.3, { ...sees, last: 6 }),
+  llama70: () => row("llama-3.3-70b", "Llama 3.3 70B", "gguf", "Q4_K_M", 39.6, 45.9, 11.6, { last: 21 }),
+  small: () => row("mistral-small-24b", "Mistral Small 24B", "gguf", "Q5_K_M", 15.6, 18.9, 39.5, { ...sees, last: 9 }),
+  phi: () => row("phi-4-14b", "Phi 4 14B", "gguf", "Q6_K", 11.2, 13.6, null),
+  nemo: () => row("mistral-nemo-12b", "Mistral Nemo 12B", "gguf", "Q6_K", 9.4, 11.7, 47.1, { last: 30 }),
+  qwen8: () => row("qwen4-8b", "Qwen4 8B", "mlx", "8bit", 8.6, 10.6, 112.5, { ...thinks, draft_candidates: ["d"], last: 2 }),
+  coder: () => row("qwen4-coder-30b", "Qwen4 Coder 30B", "mlx", "6bit", 24.8, 29.7, 63.9, { last: 4 }),
+};
+const SETS = {
+  3: () => [ALL.qwen30(), ALL.gemma27(), ALL.bge()],
+  12: () => Object.values(ALL).map((f) => f()),
+  30: () => [...Object.values(ALL).map((f) => f()),
+    row("gemma-4-27b-q3", "Gemma 4 27B", "gguf", "Q3_K_M", 13.1, 16.4, 38.8, { ...sees, ...thinks, last: 12 }),
+    row("gemma-4-27b-q6", "Gemma 4 27B", "gguf", "Q6_K", 22.2, 26.3, 27.9, { ...sees, ...thinks, last: 12 }),
+    row("gemma-4-27b-q8", "Gemma 4 27B", "gguf", "Q8_0", 28.7, 33.3, 22.4, { ...sees, ...thinks, last: 12 }),
+    row("gemma-4-27b-bf16", "Gemma 4 27B", "gguf", "BF16", 54.0, 60.7, null, { ...sees, ...thinks }),
+    row("gemma-4-9b-q4", "Gemma 4 9B", "gguf", "Q4_K_M", 5.5, 7.4, 83.6, { ...sees, last: 14 }),
+    row("qwen4-30b-a3b-8bit", "Qwen4 30B A3B", "mlx", "8bit", 32.4, 37.7, 61.0, { ...thinks, last: 8 }),
+    row("qwen4-30b-a3b-6bit", "Qwen4 30B A3B", "mlx", "6bit", 24.8, 29.5, 70.3, { ...thinks, last: 8 }),
+    row("qwen4-8b-4bit", "Qwen4 8B", "mlx", "4bit", 4.6, 6.2, 168.2, { ...thinks, last: 5 }),
+    row("qwen4-1.7b", "Qwen4 1.7B", "mlx", "8bit", 1.8, 2.7, 241.0, { ...thinks, last: 40 }),
+    row("qwen4-vl-32b", "Qwen4 VL 32B", "gguf", "Q4_K_M", 19.8, 24.0, 29.3, { ...sees, last: 18 }),
+    row("qwen4-abl", "Qwen4-Coder-30B-A3B-Instruct-abliterated-heretic-v2.1-i1", "gguf", "IQ4_XS", 16.4, 20.6, 74.6, { last: 16 }),
+    row("deepseek-r1-14b", "DeepSeek R1 Distill Qwen 14B", "gguf", "Q4_K_M", 9.0, 11.3, 55.7, { ...thinks, last: 25 }),
+    row("deepseek-r1-32b", "DeepSeek R1 Distill Qwen 32B", "gguf", "Q4_K_M", 19.9, 24.1, 26.8, { ...thinks, last: 33 }),
+    row("gpt-oss-120b", "gpt-oss 120B", "gguf", "MXFP4", 63.4, 70.2, null, thinks),
+    row("llama-3.2-3b", "Llama 3.2 3B", "gguf", "Q8_0", 3.4, 4.7, 139.4, { last: 50 }),
+    row("mistral-small-24b-q8", "Mistral Small 24B", "gguf", "Q8_0", 25.1, 29.4, 25.2, { ...sees, last: 9 }),
+    row("phi-4-mini", "Phi 4 mini 3.8B", "gguf", "Q8_0", 4.1, 5.6, 121.9, { last: 44 }),
+    row("nomic", "nomic-embed-text v1.5", "gguf", "F16", 0.26, 0.4, null, { embedding: true })],
+  states: () => [ALL.qwen30(), ALL.bge(),
+    Object.assign(ALL.coder(), { instance: instance("qwen4-coder-30b", "splash", 18102, 29.7, { state: "loading" }) }),
+    Object.assign(ALL.nemo(), { instance: instance("mistral-nemo-12b", "llamacpp", 18103, 11.7, { state: "failed", detail: "error: failed to allocate buffer, out of memory" }) }),
+    ALL.gemma27(), ALL.llama70(), ALL.glm(), ALL.phi(),
+    row("custom", "Yi-Coder-9B-Chat-exl2-community-merge-final-v3", "gguf", "Q5_K_S", 6.1, 7.9, null, { engines: ["exllama"] }),
+    row("study", "Qwen4 72B", "remote", null, 0, 0, 24.1, { external: true, repo: "书房的电脑", instance: instance("study", "remote", null, 0, { managed: false }), ...thinks, last: 1 })],
+};
+let models = SETS[new URLSearchParams(location.search).get("set") || "12"]();
 const status = {
   api_version: 2, auto_load: true, config_dir: "~/lmm", config_issues: [], config_schema: { newer: false, version: 2 }, discovered: [],
   engines: [
@@ -63,25 +97,28 @@ let tokens = 386;
 function drift() { // a running model's numbers move a little on every read
   for (const m of models) if (m.instance?.active) m.instance.last_gen_tps = +(m.base + Math.sin(Date.now() / 2300) * 3.1 + Math.random()).toFixed(1);
 }
-models.forEach((m, i) => (m.base = m.id === main ? 86.4 : 38 + ((i * 29) % 61)));
+const settle = () => models.forEach((m) => (m.base = m.avg || 42));
+settle();
+window.mockSet = (n) => { models = SETS[n](); settle(); changed(); };
 
 function load(id) {
   const m = models.find((x) => x.id === id);
   for (const o of models) if (o !== m && o.instance && !o.instance.beside && !m.embedding) o.instance = null;
-  m.instance = instance(id, m.engines[0], 18100, +(m.size_bytes / GiB * 1.22).toFixed(1), { state: "loading", beside: m.embedding });
+  m.instance = instance(id, m.engines[0], 18100, m.est / GiB, { state: "loading", beside: m.embedding });
   changed();
   setTimeout(() => {
     if (m.instance?.state !== "loading") return;
     Object.assign(m.instance, { state: "ready", active: m.embedding ? 0 : 1, last_gen_tps: m.embedding ? null : m.base });
+    if (!m.embedding && !m.avg) m.avg = m.base;
     changed();
   }, 2600);
   return { unloaded: [] };
 }
 
-function answer(method, path) {
+function answer(method, path, body = {}) {
   if (path === "/lmm/models") return drift(), { models };
   if (path === "/lmm/status") return status;
-  if (path === "/lmm/memory") return { total_bytes: 64 * GiB, used_bytes: (15.8 + models.reduce((n, m) => n + (m.instance ? m.instance.est_memory_bytes / GiB : 0), 0)) * GiB };
+  if (path === "/lmm/memory") return { total_bytes: 64 * GiB, used_bytes: Math.min(61, 15.8 + models.reduce((n, m) => n + (m.instance ? m.instance.est_memory_bytes / GiB : 0), 0)) * GiB };
   if (path === "/lmm/sharing") return { addresses: [], available: [], capabilities: {}, devices: [], enabled: false, errors: [], firewall: null, ipv6: false, key_ready: false, listening: [], models: [], tailscale: false, unavailable_count: 0 };
   if (path === "/lmm/model-dirs") return { folders: [{ path: "~/模型", source: "app", state: "ok", models: 9, drafts: 2 }, { path: "~/.cache/huggingface/hub", source: "huggingface", state: "ok", models: 1, drafts: 0 }] };
   if (path === "/lmm/engines") return { discovered: [], installed: [], status: status.engines };
@@ -116,7 +153,11 @@ function answer(method, path) {
       else d.live = [];
       return d;
     }
-    case "load": return load(m.id);
+    case "load": {
+      const budget = 48 * GiB;
+      if (m.est > budget && !body.force) return { refuse: { error: { message: "not enough memory", type: "not_enough_memory", details: { needed_bytes: m.est, in_use_bytes: 22.7 * GiB, budget_bytes: budget, would_unload: [], reserved_bytes: 0, other_programs: [] } } } };
+      return load(m.id);
+    }
     case "unload": m.instance = null; changed(); return {};
     case "pin": m.pinned = !m.pinned; changed(); return {};
     default: return {};
@@ -129,7 +170,8 @@ window.fetch = async (input, init = {}) => {
     return new Response(new ReadableStream({ start(c) { push = (e) => c.enqueue(encoder.encode(`data: ${JSON.stringify(e)}\n\n`)); push({ code: "connected" }); } }), { status: 200 });
   }
   await new Promise((r) => setTimeout(r, 25));
-  const data = answer(init.method || "GET", url.pathname);
+  const data = answer(init.method || "GET", url.pathname, init.body ? JSON.parse(init.body) : {});
+  if (data?.refuse) return json(data.refuse, 409);
   return data ? json(data) : json({ error: { message: "示例页面里没有这项数据" } }, 404);
 };
 })();

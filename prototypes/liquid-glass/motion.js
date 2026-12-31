@@ -21,7 +21,7 @@ const LMMotion = (() => {
   const local = (el, e) => { const r = el.getBoundingClientRect(); el.style.setProperty("--mx", e.clientX - r.left + "px"); el.style.setProperty("--my", e.clientY - r.top + "px"); return r; };
   let held = null;
   addEventListener("pointerdown", (e) => {
-    source = e.target.closest?.(".art, .btn, .mrow, .cc") || null; if (source) sourceRect = source.getBoundingClientRect();
+    source = e.target.closest?.(".art, .btn") || null; if (source) sourceRect = source.getBoundingClientRect();
     const b = e.target.closest?.("button, a.btn, .search"); if (!b || b.disabled || still()) return;
     const glass = b.closest(".lg:not(.drawer-panel):not(.modal-box):not(.ask-box):not(.cc):not(.card)"), el = glass && !glass.matches(".sidebar, .dock") ? glass : b;
     if (b.closest("nav, .seg, .tabs")) return;
@@ -45,7 +45,7 @@ const LMMotion = (() => {
     if (frame || still()) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
-      if (V !== "a") root.style.setProperty("--ang", (128 + (e.clientX / innerWidth - .5) * 50 + (e.clientY / innerHeight - .5) * 24).toFixed(0) + "deg");
+      root.style.setProperty("--ang", (128 + (e.clientX / innerWidth - .5) * 50 + (e.clientY / innerHeight - .5) * 24).toFixed(0) + "deg");
       const g = e.target.closest?.(".lg:not(.drawer-panel):not(.modal-box):not(.sidebar)");
       if (hovered && hovered !== g && !held) hovered.style.removeProperty("--lit");
       hovered = g; if (g) { local(g, e); if (!held) g.style.setProperty("--lit", ".3"); }
@@ -120,11 +120,11 @@ const LMMotion = (() => {
   // Loading: the model's picture travels from the list into the bar.
   let flight = null;
   document.addEventListener("click", (e) => {
-    const b = e.target.closest?.('[data-act="load"]'), pic = b?.closest(".tile")?.querySelector(".art"); if (!pic || still()) return;
-    const r = pic.getBoundingClientRect(), copy = pic.cloneNode(false), m = document.querySelector("main").getBoundingClientRect();
-    Object.assign(copy.style, { position: "fixed", left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px", margin: 0, zIndex: 40, borderRadius: "18px", pointerEvents: "none", boxShadow: "0 20px 50px -12px rgba(0,0,0,.45)" });
+    const b = e.target.closest?.('[data-act="load"]:not(.wont)'), pic = b?.closest(".tile, .mc, .fr")?.querySelector(".art, .fly"); if (!pic || still()) return;
+    const r = pic.getBoundingClientRect(), copy = pic.cloneNode(true), m = document.querySelector("main").getBoundingClientRect();
+    Object.assign(copy.style, { position: "fixed", left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px", margin: 0, zIndex: 40, borderRadius: "14px", pointerEvents: "none", boxShadow: "0 20px 50px -12px rgba(0,0,0,.45)" });
     document.body.append(copy);
-    const slot = document.querySelector(".dock:not(.hidden) .art")?.getBoundingClientRect() || { left: m.left + m.width / 2 - 320, top: innerHeight - 78, width: 46, height: 46 };
+    const slot = document.querySelector(".dock:not(.hidden) .pic")?.getBoundingClientRect() || { left: m.left + m.width / 2 - 320, top: innerHeight - 78, width: 46, height: 46 };
     const end = `translate(${slot.left + slot.width / 2 - r.left - r.width / 2}px, ${slot.top + slot.height / 2 - r.top - r.height / 2}px)`, dx = (slot.left - r.left) * .5, dy = Math.min(slot.top - r.top, 60) * .16 - 26;
     flight = copy.animate([{ transform: "none", borderRadius: "18px" }, { transform: `translate(${dx}px, ${dy}px) scale(.62)`, borderRadius: "40px", offset: .45, easing: "cubic-bezier(.5,0,.6,1)" }, { transform: `${end} scale(${slot.width / r.width}, ${slot.height / r.height})`, borderRadius: "50%", opacity: 1 }], { duration: 620, easing: "cubic-bezier(.3,.1,.4,1)" });
     flight.onfinish = () => { copy.remove(); flight = null; const d = document.querySelector(".dock"); if (d) d.animate([{ scale: 1 }, { scale: "1.035 1.09" }, { scale: 1 }], { duration: 620, easing: LIVELY }); };
@@ -137,6 +137,7 @@ const LMMotion = (() => {
   addEventListener("hashchange", () => { edge(); const v = views.find((x) => !x.classList.contains("hidden")); if (v) go(v, [{ opacity: 0, translate: "0 8px" }, { opacity: 1, translate: "0 0" }], 260); });
 
   return {
+    grow: (el) => go(el, [{ opacity: 0, scale: .3 }, { opacity: 1, offset: .25 }, { opacity: 1, scale: 1 }], 420, spring(.22)),
     settle(els, before, first) {
       els.forEach((el, i) => {
         const o = before.get(el.dataset.key), n = el.getBoundingClientRect();
