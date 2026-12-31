@@ -60,59 +60,31 @@ pub(crate) fn to_openai(v: &Value, upstream_model: &str, reasoning: Option<&Valu
                     }
                     messages.push(out);
                 } else {
-                    // User turn may interleave tool_result blocks and normal text/image parts.
-                    let mut user_parts: Vec<Value> = Vec::new();
-                    let flush_user = |parts: &mut Vec<Value>, out: &mut Vec<Value>| {
-                        if parts.is_empty() {
-                            return;
-                        }
-                        if parts.len() == 1 && parts[0]["type"] == "text" {
-                            out.push(json!({"role": role, "content": parts[0]["text"]}));
-                        } else {
-                            out.push(json!({"role": role, "content": Value::Array(parts.clone())}));
-                        }
-                        parts.clear();
-                    };
+                    // Tool results come first in a user turn and have to follow their calls
+                    // directly. A tool message only carries text, so its images go into the
+                    // user message after them.
+                    let mut parts: Vec<Value> = Vec::new();
                     for b in blocks {
                         match b.get("type").and_then(Value::as_str) {
                             Some("tool_result") => {
-                                flush_user(&mut user_parts, &mut messages);
                                 let call_id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("call_0");
-                                let content = match b.get("content") {
-                                    Some(Value::String(s)) => s.clone(),
-                                    Some(other) => collect_text(other),
-                                    None => String::new(),
-                                };
-                                messages.push(json!({
-                                    "role": "tool",
-                                    "tool_call_id": call_id,
-                                    "content": content,
-                                }));
+                                let content = b.get("content").unwrap_or(&Value::Null);
+                                messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": collect_text(content)}));
+                                parts.extend(content.as_array().into_iter().flatten().filter_map(image_part));
                             }
                             Some("text") => {
                                 if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                    user_parts.push(json!({"type": "text", "text": t}));
+                                    parts.push(json!({"type": "text", "text": t}));
                                 }
                             }
-                            Some("image") => {
-                                if let Some(src) = b.get("source") {
-                                    if src.get("type").and_then(Value::as_str) == Some("base64") {
-                                        let media = src.get("media_type").and_then(Value::as_str).unwrap_or("image/png");
-                                        if let Some(data) = src.get("data").and_then(Value::as_str) {
-                                            user_parts.push(json!({
-                                                "type": "image_url",
-                                                "image_url": {"url": format!("data:{media};base64,{data}")}
-                                            }));
-                                        }
-                                    } else if let Some(url) = src.get("url").and_then(Value::as_str) {
-                                        user_parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
-                                    }
-                                }
-                            }
-                            _ => {}
+                            _ => parts.extend(image_part(b)),
                         }
                     }
-                    flush_user(&mut user_parts, &mut messages);
+                    match parts.as_slice() {
+                        [] => {}
+                        [only] if only["type"] == "text" => messages.push(json!({"role": role, "content": only["text"]})),
+                        _ => messages.push(json!({"role": role, "content": parts})),
+                    }
                 }
             }
             _ => {
@@ -177,6 +149,20 @@ pub(crate) fn to_openai(v: &Value, upstream_model: &str, reasoning: Option<&Valu
         }
     }
     Ok(out)
+}
+
+/// An Anthropic image block as an OpenAI content part; None for any other block.
+fn image_part(block: &Value) -> Option<Value> {
+    if block["type"] != "image" {
+        return None;
+    }
+    let source = &block["source"];
+    let url = if source["type"] == "base64" {
+        format!("data:{};base64,{}", source["media_type"].as_str().unwrap_or("image/png"), source["data"].as_str()?)
+    } else {
+        source["url"].as_str()?.to_string()
+    };
+    Some(json!({"type": "image_url", "image_url": {"url": url}}))
 }
 
 fn collect_text(v: &Value) -> String {
@@ -789,5 +775,33 @@ mod tests {
         assert_eq!(from_openai_json(&reply, "m")["content"][0], json!({"type": "thinking", "thinking": "hm", "signature": ""}));
         let events = bridge(&[&sse(&[json!({"choices": [{"delta": {"reasoning_content": "hm"}}]}), stop("stop")])]);
         assert_eq!(events[1]["content_block"], json!({"type": "thinking", "thinking": "", "signature": ""}));
+    }
+
+    #[test]
+    fn images_in_tool_results_reach_the_model() {
+        let image = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+        let req = json!({"messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "a", "name": "read", "input": {}},
+                {"type": "tool_use", "id": "b", "name": "read", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": [{"type": "text", "text": "shot"}, image("QQ==")]},
+                {"type": "tool_result", "tool_use_id": "b", "content": "plain"},
+                {"type": "text", "text": "What is it?"}
+            ]}
+        ]});
+        let oa = to_openai(&req, "m", None).unwrap();
+        // The tool answers must follow the calls directly; a tool message can only carry text.
+        assert_eq!(oa["messages"][1], json!({"role": "tool", "tool_call_id": "a", "content": "shot"}));
+        assert_eq!(oa["messages"][2], json!({"role": "tool", "tool_call_id": "b", "content": "plain"}));
+        assert_eq!(
+            oa["messages"][3],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}},
+                {"type": "text", "text": "What is it?"}
+            ]})
+        );
+        assert_eq!(oa["messages"].as_array().unwrap().len(), 4);
     }
 }
