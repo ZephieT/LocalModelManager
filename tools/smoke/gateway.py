@@ -21,6 +21,7 @@ TARGET = Path(os.environ.get("CARGO_TARGET_DIR", HERE.parents[1] / "target"))
 MODELD = TARGET / "debug" / ("modeld.exe" if os.name == "nt" else "modeld")
 A = "tiny-test-q4_k_m"
 B = "second-test-q4_k_m"
+MUSE = "muse-glimmer-1.5-30b"
 CHAT = "/v1/chat/completions"
 HTTP = request.build_opener(request.ProxyHandler({}))
 
@@ -321,6 +322,8 @@ def exercise(base, lan, pair=None):
         assert {m["id"] for m in call(client, "/v1/models", key=key)["data"]} == {A, B}
         call(client, CHAT, chat("private-test-q4_k_m"), key=key, expected=404)
         call(client, CHAT, {**chat(A), "extra_args": []}, key=key, expected=400)
+
+    check_engine_levels(base)
 
     with call(client, CHAT, {**chat(A), "stream": True, "max_tokens": 70}, key=key, stream=True) as response:
         assert response.status == 200
@@ -636,6 +639,19 @@ def check_device(base, server):
         call(base, "/lmm/sharing", {"enabled": False}, method="PUT")
 
 
+def check_engine_levels(base):
+    """A model that is only a name or a folder to us: its engine's description says which levels it takes."""
+    row = next(m for m in call(base, "/v1/models")["data"] if m["id"] == MUSE)
+    assert row["supported_reasoning_efforts"] == ["low", "medium", "high", "xhigh"]
+    assert next(m for m in call(base, "/lmm/library")["models"] if m["id"] == MUSE)["size_bytes"] == 3 << 20
+    # The level itself and nothing else: this engine has no template arguments.
+    for level in ("low", "xhigh"):
+        assert call(base, CHAT, {**chat(MUSE), "reasoning_effort": level})["seen"] == {"reasoning_effort": level}
+    asked = {**chat(MUSE), "max_tokens": 16, "thinking": {"type": "adaptive"}, "output_config": {"effort": "medium"}}
+    call(base, "/v1/messages", asked)
+    call(base, f"/lmm/models/{MUSE}/unload", {})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -670,6 +686,21 @@ def main():
         else:
             engine = root / "llama-server"
             shutil.copy(HERE / "fake-engine", engine)
+        # An engine the user described themselves, with a model that is a folder of its own kind.
+        muse = root / ("muse-inference" + engine.suffix)
+        shutil.copy(engine, muse)
+        muse.chmod(0o755)
+        (root / "engines").mkdir()
+        (root / "engines/muse-inference.toml").write_text('''id = "muse-inference"
+name = "muse-inference"
+executable = "muse-inference"
+formats = ["remote"]
+health_path = "/health"
+api = ["openai"]
+args = ["{model_name}", "--port", "{port}"]
+''')
+        (root / "export").mkdir()
+        (root / "export/model.pte").write_bytes(bytes(3 << 20))
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -685,6 +716,11 @@ cindy_db = "{root.as_posix()}/missing-cindy.db"
 switch_wait_secs = 1
 [engine_paths]
 llamacpp = "{root.as_posix()}/not-yet-configured"
+muse-inference = "{muse.as_posix()}"
+[[custom_models]]
+id = "{MUSE}"
+engine = "muse-inference"
+model_ref = "{(root / 'export').as_posix()}"
 ''')
         env = os.environ.copy()
         for name in ("HOME", "LMM_CONFIG_DIR", "XDG_CONFIG_HOME"):

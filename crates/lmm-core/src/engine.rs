@@ -82,6 +82,17 @@ pub struct EngineManifest {
     /// Where the project publishes new versions, for the check the user can ask for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub releases: Option<Releases>,
+    /// Levels the engine takes as `reasoning_effort`, for models without a readable template.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning: Vec<ReasoningRule>,
+}
+
+/// `levels` for models whose name contains `model`, ignoring case and punctuation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReasoningRule {
+    #[serde(default)]
+    pub model: String,
+    pub levels: Vec<String>,
 }
 
 /// What an engine needs to serve an embedding model.
@@ -445,7 +456,21 @@ impl EngineManifest {
     pub fn param(&self, key: &str) -> Option<&ParamSpec> {
         self.params.iter().find(|p| p.key == key)
     }
+
+    /// The reasoning levels this engine takes for `entry`. A GGUF file's own template says it better.
+    pub fn efforts(&self, entry: &CatalogEntry) -> Vec<String> {
+        if entry.gguf.is_some() || entry.is_draft {
+            return Vec::new();
+        }
+        let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let names =
+            [Some(entry.id.as_str()), Some(entry.display_name.as_str()), entry.model_ref.as_deref()].map(|n| plain(n.unwrap_or("")));
+        let rule = self.reasoning.iter().find(|r| names.iter().any(|n| n.contains(&plain(&r.model))));
+        rule.map(|r| r.levels.clone()).unwrap_or_default()
+    }
 }
+
+const KNOWN_REASONING: &str = include_str!("../../../engines/reasoning.toml");
 
 /// Built-in manifests, then user manifests (same id replaces the built-in one).
 pub fn load_manifests(config_dir: &Path) -> Vec<(EngineManifest, String)> {
@@ -477,6 +502,14 @@ pub fn load_manifests(config_dir: &Path) -> Vec<(EngineManifest, String)> {
                 Err(e) => tracing::warn!("skipping engine manifest {}: {e}", f.display()),
             }
         }
+    }
+    // A description written before the field existed still gets what the engine's project documents.
+    let known: BTreeMap<String, Vec<ReasoningRule>> = toml::from_str(KNOWN_REASONING).unwrap_or_else(|e| {
+        tracing::error!("built-in reasoning levels are invalid: {e}");
+        BTreeMap::new()
+    });
+    for (m, _) in by_id.values_mut().filter(|(m, _)| m.reasoning.is_empty()) {
+        m.reasoning = known.get(&m.executable).cloned().unwrap_or_default();
     }
     by_id.into_values().collect()
 }
@@ -648,14 +681,11 @@ pub fn locate_engine(m: &EngineManifest, explicit: Option<&Path>) -> Option<Loca
     if let Some(p) = find_executable(&m.executable, &m.search_dirs, None) {
         return Some(plain(p));
     }
-    for spec in &m.runtimes {
-        let mut roots: Vec<PathBuf> = glob_paths(&spec.glob).into_iter().filter(|p| p.is_dir()).collect();
-        roots.sort_by_key(|p| std::cmp::Reverse(version_key(p)));
-        if let Some(found) = roots.iter().find_map(|r| locate_in_runtime(spec, r)) {
-            return Some(found);
-        }
-    }
-    None
+    // Several programs may each have brought one, so the newest counts, not the first place in the list.
+    let mut roots: Vec<(&RuntimeSpec, PathBuf)> =
+        m.runtimes.iter().flat_map(|spec| glob_paths(&spec.glob).into_iter().map(move |p| (spec, p))).filter(|(_, p)| p.is_dir()).collect();
+    roots.sort_by_key(|(_, p)| std::cmp::Reverse(version_key(p)));
+    roots.iter().find_map(|(spec, root)| locate_in_runtime(spec, root))
 }
 
 async fn run_capture(path: &Path, args: &[String]) -> String {
@@ -824,6 +854,8 @@ pub struct LaunchSpec {
     pub stop_path: Option<String>,
     /// Started to turn texts into vectors, not to chat.
     pub embedding: bool,
+    /// Reasoning levels the engine itself takes for this model (see EngineManifest::efforts).
+    pub efforts: Vec<String>,
 }
 
 impl LaunchSpec {
@@ -1170,6 +1202,7 @@ pub fn build_launch(
         mapped_files,
         stop_path: http_stop.map(|s| s.path.clone()),
         embedding,
+        efforts: m.efforts(entry),
     })
 }
 
@@ -1833,6 +1866,9 @@ pub fn validate_manifest(text: &str) -> Result<EngineManifest> {
     if let Some(releases) = &m.releases {
         releases.validate()?;
     }
+    if let Some(rule) = m.reasoning.iter().find(|r| crate::reasoning::Reasoning::declared(&r.levels).is_none()) {
+        bail!("reasoning levels must be known and in order from weak to strong: {}", rule.levels.join(", "));
+    }
     Ok(m)
 }
 
@@ -2028,8 +2064,37 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         for (name, text) in BUILTIN {
             validate_manifest(text).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
+        let known: BTreeMap<String, Vec<ReasoningRule>> = toml::from_str(KNOWN_REASONING).unwrap();
+        for rule in known.values().flatten() {
+            assert!(crate::reasoning::Reasoning::declared(&rule.levels).is_some(), "{rule:?}");
+        }
         let example = include_str!("../../../engines/examples/mlx-lm.toml.example");
         validate_manifest(example).unwrap();
+    }
+
+    #[test]
+    fn an_engine_description_names_the_levels_its_engine_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("engines")).unwrap();
+        let text = "id = \"mine\"\nname = \"Mine\"\nexecutable = \"muse-inference\"\nformats = [\"remote\"]\nhealth_path = \"/health\"\nargs = [\"{port}\"]\n";
+        let levels = |text: &str, name: &str| {
+            std::fs::write(dir.path().join("engines/mine.toml"), text).unwrap();
+            let (m, _) = load_manifests(dir.path()).into_iter().find(|(m, _)| m.id == "mine").unwrap();
+            let mut e = entry();
+            (e.id, e.display_name, e.gguf) = (name.to_lowercase(), name.into(), None);
+            m.efforts(&e).join(" ")
+        };
+        // Known for this executable, whatever the description is called.
+        assert_eq!(levels(text, "Muse-Glimmer-1.5-30B"), "low medium high xhigh");
+        assert_eq!(levels(text, "muse-glimmer-30b"), "low medium high");
+        assert_eq!(levels(text, "something-else"), "");
+        assert_eq!(levels(&text.replace("muse-inference", "other"), "muse-glimmer-1.5-30b"), "");
+        // The description's own rows come first.
+        let own = format!("{text}[[reasoning]]\nlevels = [\"off\", \"high\"]\n");
+        assert_eq!(levels(&own, "muse-glimmer-1.5-30b"), "off high");
+        assert!(validate_manifest(&own).is_ok());
+        assert!(validate_manifest(&own.replace("\"off\", \"high\"", "\"high\", \"low\"")).is_err());
+        assert!(validate_manifest(&own.replace("\"off\"", "\"turbo\"")).is_err());
     }
 
     #[test]
@@ -2519,6 +2584,15 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         assert_eq!(Path::new(&loc.prefix_args[0]), sp.join("install/launcher.py"));
         let parent = std::fs::canonicalize(base.path().join("Some App/runtime/splash")).unwrap();
         assert_eq!(loc.model_dirs, vec![parent]);
+        // A newer one in a place listed later is taken all the same.
+        let newer = base.path().join("Other App/own/splash-1.10.0-arm64-macos26");
+        for file in ["python/bin/python3", "install/launcher.py"] {
+            std::fs::create_dir_all(newer.join(file).parent().unwrap()).unwrap();
+            std::fs::write(newer.join(exe_name(file)), b"x").unwrap();
+        }
+        std::fs::write(newer.join("install/launcher.py"), b"x").unwrap();
+        s.runtimes[2].glob = format!("{}/*/own/splash-*", base.path().display());
+        assert_eq!(locate_engine(&s, None).and_then(|l| l.runtime_dir), Some(newer));
         // Pointing config.toml at the runtime folder works too.
         assert_eq!(locate_engine(&s, Some(&sp)).map(|l| l.program), Some(sp.join(exe_name("python/bin/python3"))));
     }

@@ -48,6 +48,7 @@ NAMES = {
     32: "嵌入模型和聊天模型同时驻留", 33: "Tailscale 和 IPv6 共享", 34: "配对码", 36: "真的替换应用", 37: "换标识后保留主题",
     38: "回答到一半时退出", 40: "换模型途中取消请求", 41: "登录时自动启动", 42: "菜单栏图标和菜单", 43: "加载失败的通知", 44: "模型库的估算和实际",
     45: "检查引擎更新",
+    46: "splash 的流式回答和推理强度",
 }
 
 
@@ -827,6 +828,54 @@ def t_speed(p):
             rec(24, "FAIL", f"splash：{e}")
 
 
+def t_splash(p):
+    """What only the real splash can show: our own request for token counts stays out of the client's stream, and the
+    Responses API takes the efforts that clients send."""
+    if not p.splash:
+        why = "；".join(f"{i} 用 {d.get('engine') or '没有引擎'}" for i, d in p.pre.items())
+        return rec(46, "SKIP", f"没有一个（草稿以外的）模型会用 splash 加载：{why}")
+    unload_all()
+    try:
+        load(p.splash)
+    except (RuntimeError, SystemError) as e:
+        return rec(46, "FAIL", f"{p.splash} 加载失败：{e}")
+    engine = (models()[p.splash]["instance"] or {}).get("engine")
+    if engine != "splash":
+        return rec(46, "SKIP", f"{p.splash} 实际由 {engine} 加载，不是 splash")
+
+    def stream(**extra):
+        body = {"model": p.splash, "max_tokens": 48, "temperature": 0, "stream": True, "messages": [{"role": "user", "content": "用一句话介绍海边的早晨。"}], **extra}
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=600)
+        conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+        r = conn.getresponse()
+        if r.status != 200:
+            raise RuntimeError(f"流式对话 {r.status} {r.read()[:200]}")
+        chunks = [json.loads(line[6:]) for line in r if line.startswith(b"data: {")]
+        time.sleep(1)
+        return chunks, get(path_of(p.splash) + "/monitor?recent=1")["last"] or {}
+
+    bad = []
+    try:
+        plain, seen = stream()
+        asked, _ = stream(stream_options={"include_usage": True})
+    except RuntimeError as e:
+        return rec(46, "FAIL", str(e))
+    empty = [c for c in plain if not c.get("choices")]
+    usage = next((c["usage"] for c in asked if c.get("usage")), None)
+    if not plain or empty:
+        bad.append(f"客户端没要用量，却收到 {len(empty)} 个 choices 为空的数据块：{str(empty[:1])[:200]}")
+    if not usage:
+        bad.append("客户端要了用量，却没收到")
+    elif seen.get("prompt_tokens") != usage["prompt_tokens"] or not seen.get("completion_tokens"):
+        # The same question: the prompt's count is exact only if the engine said it.
+        bad.append(f"监控记下输入 {seen.get('prompt_tokens')}、输出 {seen.get('completion_tokens')} token，引擎自己报的是 {usage}")
+    for effort in ("medium", "none"):
+        s, _, d = call("/v1/responses", {"model": p.splash, "max_output_tokens": 48, "input": "说一个字。", "reasoning": {"effort": effort}})
+        if s != 200:
+            bad.append(f"/v1/responses 的 effort {effort} 返回 {s}：{str(d)[:200]}")
+    check(46, not bad, f"{p.splash}：流式回答 {len(plain)} 个数据块，没有多出来的空块，输入 {seen.get('prompt_tokens')}、输出 {seen.get('completion_tokens')} token 和引擎一致；effort medium 和 none 都有回答", "；".join(bad))
+
+
 def t_lan():
     sh = STATE.get("sharing") or {}
     key = T / "sharing.key"
@@ -1314,13 +1363,23 @@ def t_window(p):
             unload_all(inner)
             time.sleep(9)
             quiet = w.polls(t1, time.time())
-            t2 = time.time()
-            app_do(app.pid, "show")
+            # A window that comes back behind others is still hidden to the system, and the page rightly rests.
+            # So measure from the moment the page itself can be seen, and ask again when another app stays in front.
+            for _ in range(4):
+                t2 = time.time()
+                app_do(app.pid, "show")
+                seen = wait(lambda: next((x for x, k, h in w.said if k == "visibility" and h is False and x > t2), None), 4, 0.05)
+                if seen or w.js("document.hidden") is False:
+                    break
             back = wait(lambda: next((x for x, m, q, _ in w.reqs if x > t2 and q == "/lmm/models"), None), 5, 0.05)
             time.sleep(0.6)
             stale = w.js("document.querySelectorAll('.model-residency').length")
-            check(3, bool(v) and not quiet and bool(back) and stale == 0, f"打开时 6 秒轮询 {shown} 次；隐藏后 11 秒 0 次；恢复后 {(back - t2) * 1000:.0f} 毫秒补上刷新，隐藏期间卸载的模型已经更新" if back else "",
-                  f"visibilitychange 触发：{bool(v)}；隐藏期间仍有 {len(quiet)} 次轮询 {quiet[:4]}；恢复后刷新：{bool(back)}；卡片上还有 {stale} 个旧状态")
+            still = w.js("document.hidden")
+            if still is not False:
+                rec(3, "SKIP", f"恢复窗口后系统还说它看不见（document.hidden = {still}），多半是别的窗口盖在上面，恢复后的刷新没法测；隐藏期间轮询 {len(quiet)} 次")
+            else:
+                check(3, bool(v) and not quiet and bool(back) and stale == 0, f"打开时 6 秒轮询 {shown} 次；隐藏后 11 秒 0 次；恢复后 {(back - t2) * 1000:.0f} 毫秒补上刷新，隐藏期间卸载的模型已经更新" if back else "",
+                      f"visibilitychange 触发：{bool(v)}；隐藏期间仍有 {len(quiet)} 次轮询 {quiet[:4]}；恢复后刷新：{bool(back)}；卡片上还有 {stale} 个旧状态")
         # Layout in the real WebView.
         w.js("location.hash='#models'")
         call("/lmm/settings", {"residency": {"idle_unload_minutes": 30}}, "PUT", base=inner)
@@ -1699,6 +1758,7 @@ def main():
         step([22], t_wait, p)
         step([40], t_give_up, p)
         step([24, 17], t_speed, p)
+        step([46], t_splash, p)
         step([12], t_lan)
         step([23], t_embed, p)
         step([32], t_beside, p)

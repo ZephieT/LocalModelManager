@@ -1344,7 +1344,7 @@ impl Manager {
             api_key: None,
             api,
             managed: true,
-            client_model: Some(ClientModel::new(&entry, spec.context, &spec.engine_id, &spec.args)),
+            client_model: Some(ClientModel::new(&entry, spec.context, &spec.engine_id, &spec.args, &spec.efforts)),
             in_use: AtomicU64::new(0),
             shared_model: spec.shared_model.clone(),
             remote_load: remote,

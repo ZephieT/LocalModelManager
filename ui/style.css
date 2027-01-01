@@ -642,7 +642,7 @@ body.native .modal { padding-top: 46px; }
 
 /* Speed test and tuning results */
 .bad-text { color: var(--bad); }
-.tune-count { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; } .tune-count .field { width: 64px; } .tune-form { gap: 10px 16px; } #tune-hint, #tune-other { margin: 0; } .tune-go { margin-top: 12px; min-height: 32px; flex-wrap: nowrap; } .tune-go > :first-child { flex: 1; min-width: 0; } .tune-go .btn { flex: none; } #d-body .tune-go + p { margin-top: 8px; }
+.tune-count { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; } .tune-count .field { width: 64px; } .tune-form { gap: 10px 16px; } #tune-hint, #tune-other { margin: 0; } .tune-go { margin-top: 12px; min-height: 32px; flex-wrap: nowrap; } .tune-go > :first-child { flex: 1; min-width: 0; } .tune-go .btn { flex: none; margin-left: auto; } #d-body .tune-go + p { margin-top: 8px; }
 #job:not(:empty), #tune-history:not(:empty) { padding: 16px; margin-bottom: 12px; border-radius: 14px; background: var(--on-panel); box-shadow: 0 0 0 .5px var(--line); } #job > :first-child, #tune-history > h4 { margin-top: 0; } #job > :last-child { margin-bottom: 0; }
 #tune-progress { padding: 0; background: none; box-shadow: none; } #tune-meter { margin-top: 10px; } .tune-adopt { margin: 10px 0 12px; justify-content: space-between; } .diff { display: inline-block; width: 5.4em; text-align: left; }
 .tune-now { flex-wrap: nowrap; }

@@ -51,6 +51,13 @@ prefix_args = ["{runtime}/install/launcher.py"]
 # DFlash2 draft folders are often kept next to the runtime.
 model_dirs = ["{runtime}/.."]
 
+# Runtimes kept in this app's own folder.
+[[runtimes]]
+glob = "~/Library/Application Support/local-model-manager/runtimes/*/splash-*"
+program = "python/bin/python3"
+prefix_args = ["{runtime}/install/launcher.py"]
+model_dirs = ["{runtime}/.."]
+
 [[runtimes]]
 glob = "~/Library/Application Support/*/splash-*"
 program = "python/bin/python3"

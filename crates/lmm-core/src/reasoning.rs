@@ -41,6 +41,11 @@ impl Reasoning {
         (toggle || !levels.is_empty()).then_some(Self { toggle, levels, default: None })
     }
 
+    /// Levels an engine's description lists. None for anything but ordered, known levels.
+    pub fn declared(levels: &[String]) -> Option<Self> {
+        Self::from_remote(&json!({ "toggle": false, "levels": levels }))
+    }
+
     pub fn available(engine: &str, args: &[String]) -> bool {
         match engine {
             "llamacpp" => {

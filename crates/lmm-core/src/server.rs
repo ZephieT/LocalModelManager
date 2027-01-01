@@ -3694,10 +3694,10 @@ mod tests {
             engines: vec![],
             preferred_engine: None,
         };
-        assert_eq!(ClientModel::new(&entry, None, "splash", &[]).tools, Some(false));
-        assert_eq!(ClientModel::new(&entry, None, "llamacpp", &[]).tools, Some(true));
+        assert_eq!(ClientModel::new(&entry, None, "splash", &[], &[]).tools, Some(false));
+        assert_eq!(ClientModel::new(&entry, None, "llamacpp", &[], &[]).tools, Some(true));
         entry.gguf = None;
-        assert_eq!(ClientModel::new(&entry, None, "splash", &[]).tools, None);
+        assert_eq!(ClientModel::new(&entry, None, "splash", &[], &[]).tools, None);
     }
 
     #[test]
