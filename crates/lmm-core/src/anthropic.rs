@@ -60,59 +60,31 @@ pub(crate) fn to_openai(v: &Value, upstream_model: &str, reasoning: Option<&Valu
                     }
                     messages.push(out);
                 } else {
-                    // User turn may interleave tool_result blocks and normal text/image parts.
-                    let mut user_parts: Vec<Value> = Vec::new();
-                    let flush_user = |parts: &mut Vec<Value>, out: &mut Vec<Value>| {
-                        if parts.is_empty() {
-                            return;
-                        }
-                        if parts.len() == 1 && parts[0]["type"] == "text" {
-                            out.push(json!({"role": role, "content": parts[0]["text"]}));
-                        } else {
-                            out.push(json!({"role": role, "content": Value::Array(parts.clone())}));
-                        }
-                        parts.clear();
-                    };
+                    // Tool results come first in a user turn and have to follow their calls
+                    // directly. A tool message only carries text, so its images go into the
+                    // user message after them.
+                    let mut parts: Vec<Value> = Vec::new();
                     for b in blocks {
                         match b.get("type").and_then(Value::as_str) {
                             Some("tool_result") => {
-                                flush_user(&mut user_parts, &mut messages);
                                 let call_id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("call_0");
-                                let content = match b.get("content") {
-                                    Some(Value::String(s)) => s.clone(),
-                                    Some(other) => collect_text(other),
-                                    None => String::new(),
-                                };
-                                messages.push(json!({
-                                    "role": "tool",
-                                    "tool_call_id": call_id,
-                                    "content": content,
-                                }));
+                                let content = b.get("content").unwrap_or(&Value::Null);
+                                messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": collect_text(content)}));
+                                parts.extend(content.as_array().into_iter().flatten().filter_map(image_part));
                             }
                             Some("text") => {
                                 if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                    user_parts.push(json!({"type": "text", "text": t}));
+                                    parts.push(json!({"type": "text", "text": t}));
                                 }
                             }
-                            Some("image") => {
-                                if let Some(src) = b.get("source") {
-                                    if src.get("type").and_then(Value::as_str) == Some("base64") {
-                                        let media = src.get("media_type").and_then(Value::as_str).unwrap_or("image/png");
-                                        if let Some(data) = src.get("data").and_then(Value::as_str) {
-                                            user_parts.push(json!({
-                                                "type": "image_url",
-                                                "image_url": {"url": format!("data:{media};base64,{data}")}
-                                            }));
-                                        }
-                                    } else if let Some(url) = src.get("url").and_then(Value::as_str) {
-                                        user_parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
-                                    }
-                                }
-                            }
-                            _ => {}
+                            _ => parts.extend(image_part(b)),
                         }
                     }
-                    flush_user(&mut user_parts, &mut messages);
+                    match parts.as_slice() {
+                        [] => {}
+                        [only] if only["type"] == "text" => messages.push(json!({"role": role, "content": only["text"]})),
+                        _ => messages.push(json!({"role": role, "content": parts})),
+                    }
                 }
             }
             _ => {
@@ -179,6 +151,20 @@ pub(crate) fn to_openai(v: &Value, upstream_model: &str, reasoning: Option<&Valu
     Ok(out)
 }
 
+/// An Anthropic image block as an OpenAI content part; None for any other block.
+fn image_part(block: &Value) -> Option<Value> {
+    if block["type"] != "image" {
+        return None;
+    }
+    let source = &block["source"];
+    let url = if source["type"] == "base64" {
+        format!("data:{};base64,{}", source["media_type"].as_str().unwrap_or("image/png"), source["data"].as_str()?)
+    } else {
+        source["url"].as_str()?.to_string()
+    };
+    Some(json!({"type": "image_url", "image_url": {"url": url}}))
+}
+
 fn collect_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -203,8 +189,7 @@ fn map_stop_reason(reason: Option<&str>, has_tools: bool) -> &'static str {
     match reason {
         Some("tool_calls" | "function_call") => "tool_use",
         Some("length") => "max_tokens",
-        Some("stop") if has_tools => "tool_use",
-        Some("stop") | None => "end_turn",
+        Some("stop") | None if has_tools => "tool_use",
         _ => "end_turn",
     }
 }
@@ -227,16 +212,16 @@ pub(crate) fn from_openai_json(v: &Value, requested_model: &str) -> Value {
     let msg = &choice["message"];
     let mut content: Vec<Value> = Vec::new();
     if let Some(thinking) = msg["reasoning_content"].as_str().or(msg["reasoning"].as_str()).filter(|s| !s.is_empty()) {
-        content.push(json!({"type": "thinking", "thinking": thinking}));
+        content.push(json!({"type": "thinking", "thinking": thinking, "signature": ""}));
     }
     if let Some(text) = msg["content"].as_str().filter(|s| !s.is_empty()) {
         content.push(json!({"type": "text", "text": text}));
     }
     let mut has_tools = false;
     if let Some(calls) = msg["tool_calls"].as_array() {
-        for (i, c) in calls.iter().enumerate() {
+        for c in calls {
             has_tools = true;
-            let id = c["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("toolu_{i}"));
+            let id = tool_id(c);
             let name = c["function"]["name"].as_str().unwrap_or("");
             let input: Value = c["function"]["arguments"]
                 .as_str()
@@ -267,19 +252,33 @@ pub(crate) fn from_openai_json(v: &Value, requested_model: &str) -> Value {
 enum BlockKind {
     Thinking,
     Text,
+    /// Position in `StreamBridge::tools`.
     Tool(usize),
+}
+
+struct ToolCall {
+    index: Option<u64>,
+    id: String,
+}
+
+/// Clients match results to calls by id across the whole conversation, so an id we make
+/// up must not come back in a later answer.
+fn tool_id(call: &Value) -> String {
+    call["id"].as_str().filter(|s| !s.is_empty()).map_or_else(|| format!("toolu_{}", uuid::Uuid::new_v4().simple()), str::to_string)
 }
 
 /// Converts an OpenAI Chat Completions SSE stream into Anthropic Messages SSE events.
 pub(crate) struct StreamBridge {
     id: String,
     model: String,
+    /// A shared device: engine errors may hold paths, so it only gets fixed text.
+    remote: bool,
     started: bool,
     finished: bool,
     buf: Vec<u8>,
     block_index: usize,
     open_block: Option<BlockKind>,
-    has_tools: bool,
+    tools: Vec<ToolCall>,
     stop_reason: Option<String>,
     input_tokens: u64,
     cached_tokens: u64,
@@ -287,16 +286,17 @@ pub(crate) struct StreamBridge {
 }
 
 impl StreamBridge {
-    pub(crate) fn new(requested_model: String) -> Self {
+    pub(crate) fn new(requested_model: String, remote: bool) -> Self {
         Self {
             id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             model: requested_model,
+            remote,
             started: false,
             finished: false,
             buf: Vec::new(),
             block_index: 0,
             open_block: None,
-            has_tools: false,
+            tools: Vec::new(),
             stop_reason: None,
             input_tokens: 0,
             cached_tokens: 0,
@@ -358,22 +358,35 @@ impl StreamBridge {
         let mut out = String::new();
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line);
-            let Some(data) = line.trim().strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                self.finish_into(&mut out);
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            tracker.observe(&v);
-            self.process_chunk(&v, &mut out);
+            self.line(&line, tracker, &mut out);
         }
         out.into_bytes()
+    }
+
+    fn line(&mut self, line: &[u8], tracker: &mut crate::monitor::Tracker, out: &mut String) {
+        let line = String::from_utf8_lossy(line);
+        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else { return };
+        if data == "[DONE]" {
+            self.finish_into(out);
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return };
+        tracker.observe(&v);
+        if self.finished {
+            return;
+        }
+        if crate::server::engine_error(&v) {
+            let message = if self.remote { "inference request failed".into() } else { crate::monitor::error_text(Some(&v), b"") };
+            self.fail_into(&message, out);
+            return;
+        }
+        self.process_chunk(&v, out);
+    }
+
+    /// Ends the answer with Anthropic's error event, so the client doesn't take what it has for a whole answer.
+    fn fail_into(&mut self, message: &str, out: &mut String) {
+        self.finished = true;
+        Self::emit(out, "error", &json!({"type": "error", "error": {"type": "api_error", "message": message}}));
     }
 
     fn process_chunk(&mut self, v: &Value, out: &mut String) {
@@ -392,7 +405,7 @@ impl StreamBridge {
         let delta = &ch["delta"];
         if let Some(thinking) = delta["reasoning_content"].as_str().or(delta["reasoning"].as_str()).filter(|s| !s.is_empty()) {
             self.ensure_started(out);
-            self.open(out, BlockKind::Thinking, json!({"type": "thinking", "thinking": ""}));
+            self.open(out, BlockKind::Thinking, json!({"type": "thinking", "thinking": "", "signature": ""}));
             Self::emit(
                 out,
                 "content_block_delta",
@@ -410,15 +423,25 @@ impl StreamBridge {
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             for c in calls {
-                self.has_tools = true;
-                let idx = c["index"].as_u64().unwrap_or(0) as usize;
-                let id = c["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("toolu_{idx}"));
-                let name = c["function"]["name"].as_str().unwrap_or("");
-                self.ensure_started(out);
-                if self.open_block != Some(BlockKind::Tool(idx)) {
-                    self.open(out, BlockKind::Tool(idx), json!({"type": "tool_use", "id": id, "name": name, "input": {}}));
+                let partial = c["function"]["arguments"].as_str().filter(|s| !s.is_empty());
+                let known = self.known_tool(c);
+                let at = known.unwrap_or(self.tools.len());
+                if known.is_none() {
+                    let id = tool_id(c);
+                    let name = c["function"]["name"].as_str().unwrap_or("");
+                    self.ensure_started(out);
+                    self.open(out, BlockKind::Tool(at), json!({"type": "tool_use", "id": id, "name": name, "input": {}}));
+                    self.tools.push(ToolCall { index: c["index"].as_u64(), id });
+                } else if self.open_block != Some(BlockKind::Tool(at)) {
+                    if partial.is_none() {
+                        continue;
+                    }
+                    // Anthropic streams one block after the other, so a finished call can't be
+                    // continued. Dropping the piece would run the tool with broken arguments.
+                    self.fail_into("engine mixed the pieces of parallel tool calls", out);
+                    return;
                 }
-                if let Some(partial) = c["function"]["arguments"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(partial) = partial {
                     Self::emit(
                         out,
                         "content_block_delta",
@@ -430,6 +453,21 @@ impl StreamBridge {
         if let Some(reason) = ch["finish_reason"].as_str() {
             self.stop_reason = Some(reason.to_string());
         }
+    }
+
+    /// Which call a piece belongs to; None starts a new one. The index alone doesn't tell:
+    /// older Ollama versions send 0 for every call, older mlx-lm ones neither index nor id.
+    fn known_tool(&self, call: &Value) -> Option<usize> {
+        let index = call["index"].as_u64();
+        let id = call["id"].as_str().filter(|s| !s.is_empty());
+        let named = call["function"]["name"].as_str().is_some_and(|s| !s.is_empty());
+        let at = match (index, id) {
+            (Some(_), _) => self.tools.iter().rposition(|t| t.index == index)?,
+            (None, Some(id)) => self.tools.iter().rposition(|t| t.id == id)?,
+            (None, None) => self.tools.len().checked_sub(1)?,
+        };
+        let another = named && id.map_or(index.is_none(), |id| id != self.tools[at].id);
+        (!another).then_some(at)
     }
 
     fn finish_into(&mut self, out: &mut String) {
@@ -446,7 +484,7 @@ impl StreamBridge {
         if self.cached_tokens > 0 {
             usage["cache_read_input_tokens"] = json!(self.cached_tokens);
         }
-        let reason = map_stop_reason(self.stop_reason.as_deref(), self.has_tools);
+        let reason = map_stop_reason(self.stop_reason.as_deref(), !self.tools.is_empty());
         Self::emit(
             out,
             "message_delta",
@@ -455,11 +493,18 @@ impl StreamBridge {
         Self::emit(out, "message_stop", &json!({"type": "message_stop"}));
     }
 
-    /// Flushes closing events when the upstream stream ends without `[DONE]`.
-    pub(crate) fn end(&mut self) -> Vec<u8> {
+    /// The engine closed the connection. Some leave out `[DONE]` or the last line break,
+    /// but without a finish reason the answer was cut off.
+    pub(crate) fn end(&mut self, tracker: &mut crate::monitor::Tracker) -> Vec<u8> {
         let mut out = String::new();
-        if self.started && !self.finished {
+        let rest = std::mem::take(&mut self.buf);
+        self.line(&rest, tracker, &mut out);
+        if self.stop_reason.is_some() {
             self.finish_into(&mut out);
+        } else if !self.finished {
+            const EARLY: &str = "engine ended the answer early";
+            tracker.fail(EARLY);
+            self.fail_into(EARLY, &mut out);
         }
         out.into_bytes()
     }
@@ -536,7 +581,7 @@ mod tests {
 
         let mon = Arc::new(crate::monitor::Monitor::default());
         let mut tracker = mon.begin("anthropic", "/v1/messages", true);
-        let mut bridge = StreamBridge::new("local-m".into());
+        let mut bridge = StreamBridge::new("local-m".into(), false);
         let sse = concat!(
             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
@@ -556,5 +601,207 @@ mod tests {
         tracker.finish();
         let rec = mon.view().last.unwrap();
         assert_eq!((rec.prompt_tokens, rec.completion_tokens), (Some(50), Some(10)));
+    }
+
+    fn bridge(parts: &[&[u8]]) -> Vec<Value> {
+        let mon = Arc::new(crate::monitor::Monitor::default());
+        let mut tracker = mon.begin("anthropic", "/v1/messages", true);
+        let mut bridge = StreamBridge::new("local-m".into(), true);
+        let mut out = Vec::new();
+        for part in parts {
+            out.extend(bridge.feed(part, &mut tracker));
+        }
+        out.extend(bridge.end(&mut tracker));
+        events(&out)
+    }
+
+    /// The events, after checking what every Anthropic client relies on: one open block at
+    /// a time, indexes without gaps, `event:` and `type` agree, nothing after the end.
+    fn events(raw: &[u8]) -> Vec<Value> {
+        let text = std::str::from_utf8(raw).unwrap();
+        let mut out: Vec<Value> = Vec::new();
+        let (mut open, mut next) = (None, 0);
+        for block in text.split_terminator("\n\n") {
+            let (name, data) = block.split_once('\n').unwrap();
+            let v: Value = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(name.strip_prefix("event: "), v["type"].as_str());
+            assert!(!out.last().is_some_and(|l| matches!(l["type"].as_str(), Some("message_stop" | "error"))), "after the end: {v}");
+            match v["type"].as_str().unwrap() {
+                "message_start" => assert!(out.is_empty()),
+                "content_block_start" => {
+                    assert_eq!((open, v["index"].as_u64()), (None, Some(next)));
+                    open = Some(next);
+                    next += 1;
+                }
+                "content_block_delta" => assert_eq!(v["index"].as_u64(), open),
+                "content_block_stop" => assert_eq!(v["index"].as_u64(), open.take()),
+                "message_delta" | "message_stop" => assert_eq!(open, None),
+                "error" => {}
+                other => panic!("unexpected {other}"),
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    fn sse(chunks: &[Value]) -> Vec<u8> {
+        chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>().into_bytes()
+    }
+
+    fn tool(call: Value) -> Value {
+        json!({"choices": [{"delta": {"tool_calls": [call]}}]})
+    }
+
+    fn stop(reason: &str) -> Value {
+        json!({"choices": [{"delta": {}, "finish_reason": reason}]})
+    }
+
+    /// (id, name, arguments) of each tool_use block.
+    fn tools(events: &[Value]) -> Vec<(String, String, String)> {
+        let mut out: Vec<(String, String, String)> = Vec::new();
+        for e in events {
+            if e["content_block"]["type"] == "tool_use" {
+                let field = |k: &str| e["content_block"][k].as_str().unwrap().to_string();
+                out.push((field("id"), field("name"), String::new()));
+            }
+            if let Some(part) = e["delta"]["partial_json"].as_str() {
+                out.last_mut().unwrap().2.push_str(part);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_stream_cut_anywhere_gives_the_same_events() {
+        let whole = sse(&[
+            json!({"choices": [{"delta": {"reasoning_content": "想一想"}}]}),
+            json!({"choices": [{"delta": {"content": "你好，"}}]}),
+            json!({"choices": [{"delta": {"content": "世界🌏"}}]}),
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "读", "arguments": "{\"p\":\"文"}})),
+            tool(json!({"index": 0, "function": {"arguments": "件\"}"}})),
+            tool(json!({"index": 1, "id": "call_b", "function": {"name": "ls", "arguments": "{}"}})),
+            stop("tool_calls"),
+            json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 7}}),
+        ]);
+        let mut whole = whole;
+        whole.extend_from_slice(b"data: [DONE]\n\n");
+        let strip = |mut events: Vec<Value>| {
+            events[0]["message"]["id"] = Value::Null;
+            events
+        };
+        let want = strip(bridge(&[&whole]));
+        assert_eq!(tools(&want), [("call_a".into(), "读".into(), "{\"p\":\"文件\"}".into()), ("call_b".into(), "ls".into(), "{}".into())]);
+        let bytes: Vec<&[u8]> = whole.chunks(1).collect();
+        assert_eq!(strip(bridge(&bytes)), want);
+        // CRLF line ends, comments and event names are part of SSE too.
+        let crlf = String::from_utf8(whole.clone()).unwrap().replace('\n', "\r\n");
+        assert_eq!(strip(bridge(&[b": ping\r\n\r\nevent: x\r\n", crlf.as_bytes()])), want);
+    }
+
+    #[test]
+    fn a_failed_or_cut_off_stream_does_not_end_like_a_whole_answer() {
+        let text = json!({"choices": [{"delta": {"content": "half"}}]});
+        // The engine reports an error after it began to answer.
+        let failed = bridge(&[&sse(&[text.clone(), json!({"error": {"message": "/private/path: out of memory"}})]), b"data: [DONE]\n\n"]);
+        assert_eq!(failed.last().unwrap()["type"], "error", "{failed:?}");
+        assert!(!failed.iter().any(|e| e["type"] == "message_stop" || e.to_string().contains("/private")), "{failed:?}");
+        // The connection closes without a finish_reason or [DONE], or before anything came.
+        for cut in [bridge(&[&sse(std::slice::from_ref(&text))]), bridge(&[]), bridge(&[b"{\"detail\":\"not a stream\"}"])] {
+            assert_eq!(cut.last().map(|e| e["type"].clone()), Some(json!("error")), "{cut:?}");
+        }
+        // Some servers never send [DONE], or leave out the last line break.
+        let whole = bridge(&[&sse(&[text.clone(), stop("length")])]);
+        assert_eq!(whole[whole.len() - 2]["delta"]["stop_reason"], "max_tokens");
+        let raw = [sse(&[text]), format!("data: {}", stop("stop")).into_bytes()].concat();
+        let whole = bridge(&[&raw]);
+        assert_eq!(whole[whole.len() - 2]["delta"]["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn parallel_tool_calls_stay_apart_without_a_usable_index() {
+        // Every call with index 0 (older Ollama), or no index and no id (older mlx-lm).
+        let same = bridge(&[&sse(&[
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "read", "arguments": "{\"p\":1}"}})),
+            tool(json!({"index": 0, "id": "call_b", "function": {"name": "read", "arguments": "{\"p\":2}"}})),
+            stop("tool_calls"),
+        ])]);
+        let calls = tools(&same);
+        assert_eq!(
+            calls.iter().map(|c| (c.0.as_str(), c.2.as_str())).collect::<Vec<_>>(),
+            [("call_a", "{\"p\":1}"), ("call_b", "{\"p\":2}")]
+        );
+        let bare = bridge(&[&sse(&[
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"id": null, "type": "function", "function": {"name": "read", "arguments": "{\"p\":1}"}},
+                {"id": null, "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+            ]}}]}),
+            stop("tool_calls"),
+        ])]);
+        let calls = tools(&bare);
+        assert_eq!(calls.iter().map(|c| (c.1.as_str(), c.2.as_str())).collect::<Vec<_>>(), [("read", "{\"p\":1}"), ("ls", "{}")]);
+        assert_ne!(calls[0].0, calls[1].0);
+        // Repeating the id with every piece doesn't start a new call.
+        let repeated = bridge(&[&sse(&[
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "read", "arguments": "{\"p\""}})),
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "read", "arguments": ":1}"}})),
+            stop("tool_calls"),
+        ])]);
+        assert_eq!(tools(&repeated), [("call_a".into(), "read".into(), "{\"p\":1}".into())]);
+        // An empty last piece for a finished call is no new call.
+        let trailing = bridge(&[&sse(&[
+            tool(json!({"index": 0, "id": "call_a", "function": {"name": "read", "arguments": "{}"}})),
+            tool(json!({"index": 1, "id": "call_b", "function": {"name": "ls", "arguments": "{}"}})),
+            tool(json!({"index": 0, "function": {"arguments": ""}})),
+            stop("tool_calls"),
+        ])]);
+        assert_eq!(tools(&trailing).len(), 2, "{trailing:?}");
+    }
+
+    #[test]
+    fn made_up_tool_ids_differ_between_answers() {
+        let reply = json!({"choices": [{"message": {"tool_calls": [{"id": "", "function": {"name": "ls", "arguments": "{}"}}]}, "finish_reason": "stop"}]});
+        let id = || from_openai_json(&reply, "m")["content"][0]["id"].as_str().unwrap().to_string();
+        assert!(!id().is_empty());
+        assert_ne!(id(), id());
+        let stream = || {
+            tools(&bridge(&[&sse(&[tool(json!({"index": 0, "function": {"name": "ls", "arguments": "{}"}})), stop("stop")])]))[0].0.clone()
+        };
+        assert_ne!(stream(), stream());
+    }
+
+    #[test]
+    fn thinking_blocks_have_the_signature_field_clients_expect() {
+        let reply = json!({"choices": [{"message": {"reasoning_content": "hm", "content": "ok"}, "finish_reason": "stop"}]});
+        assert_eq!(from_openai_json(&reply, "m")["content"][0], json!({"type": "thinking", "thinking": "hm", "signature": ""}));
+        let events = bridge(&[&sse(&[json!({"choices": [{"delta": {"reasoning_content": "hm"}}]}), stop("stop")])]);
+        assert_eq!(events[1]["content_block"], json!({"type": "thinking", "thinking": "", "signature": ""}));
+    }
+
+    #[test]
+    fn images_in_tool_results_reach_the_model() {
+        let image = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+        let req = json!({"messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "a", "name": "read", "input": {}},
+                {"type": "tool_use", "id": "b", "name": "read", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": [{"type": "text", "text": "shot"}, image("QQ==")]},
+                {"type": "tool_result", "tool_use_id": "b", "content": "plain"},
+                {"type": "text", "text": "What is it?"}
+            ]}
+        ]});
+        let oa = to_openai(&req, "m", None).unwrap();
+        // The tool answers must follow the calls directly; a tool message can only carry text.
+        assert_eq!(oa["messages"][1], json!({"role": "tool", "tool_call_id": "a", "content": "shot"}));
+        assert_eq!(oa["messages"][2], json!({"role": "tool", "tool_call_id": "b", "content": "plain"}));
+        assert_eq!(
+            oa["messages"][3],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}},
+                {"type": "text", "text": "What is it?"}
+            ]})
+        );
+        assert_eq!(oa["messages"].as_array().unwrap().len(), 4);
     }
 }

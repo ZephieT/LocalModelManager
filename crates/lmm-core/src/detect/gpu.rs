@@ -77,7 +77,19 @@ pub(crate) struct Estimate {
     suggested_cache_type: Option<&'static str>,
 }
 
+impl Estimate {
+    /// What the launch needs, what there is for it, and whether that is too little.
+    pub(crate) fn verdict(&self) -> (u64, u64, bool) {
+        (self.estimated_bytes, self.available_bytes.unwrap_or(self.adapter.budget_bytes), self.over_budget)
+    }
+}
+
 impl Adapter {
+    #[cfg(test)]
+    pub(crate) fn for_tests(budget_bytes: u64) -> Self {
+        Self { name: "test".into(), total_bytes: budget_bytes, budget_bytes, luid: None }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn estimate(self, weights: u64, full_bytes: u64, layers: u64, requested: Option<u64>) -> Option<Estimate> {
         self.estimate_with_live(weights, full_bytes, layers, requested, None, None, None)

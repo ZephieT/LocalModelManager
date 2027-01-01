@@ -30,11 +30,12 @@ const folderHelp = folderFeedback.textContent;
 let folderBusy = false;
 
 function folderMessage(message, warning = false) {
-  folderFeedback.textContent = message;
+  setText(folderFeedback, message);
   folderFeedback.classList.toggle("fail", warning);
 }
 
-function folderRow(folder) {
+// editable = false leaves out the button (the first-run guide only shows the places).
+function folderRow(folder, editable = true) {
   const { path, state, source, models: count, drafts } = folder;
   const names = { folder: "配置文件", huggingface: "Hugging Face", lmstudio: "LM Studio", engine: "引擎", "llama.cpp": "llama.cpp" };
   const title = path.split(/[\\/]/).filter(Boolean).pop() || path;
@@ -54,17 +55,17 @@ function folderRow(folder) {
       <div class="mono muted">${esc(path)}</div>
       <div class="small">${results.join("，")}${warning ? ` <span class="fail">${warning}</span>` : ""}</div>
     </div>
-    ${action ? `<button class="btn small ${action === "remove" ? "danger" : ""}" data-folder="${action}" data-path="${esc(path)}">${labels[action]}</button>` : ""}
+    ${action && editable ? `<button class="btn small ${action === "remove" ? "danger" : ""}" data-folder="${action}" data-path="${esc(path)}" aria-label="${labels[action]} ${esc(title)}">${labels[action]}</button>` : ""}
   </div>`;
 }
 
 function renderFolders({ folders }) {
   const manual = folders.filter(f => ["app", "folder"].includes(f.source));
   const automatic = folders.filter(f => !["app", "folder"].includes(f.source));
-  $("#folder-list").innerHTML = manual.length ? `<div class="glass card folder-card">
+  setHtml($("#folder-list"), manual.length ? `<div class="glass card folder-card">
     <div class="row between"><h3>扫描目录</h3><a href="#models">查看模型</a></div>
-    ${manual.map(folderRow).join("")}</div>` : "";
-  $("#folder-defaults").innerHTML = automatic.map(folderRow).join("");
+    ${manual.map(folderRow).join("")}</div>` : "", () => folderInput);
+  setHtml($("#folder-defaults"), automatic.map(folderRow).join(""));
 }
 
 async function refreshFolders() {
@@ -76,6 +77,19 @@ async function refreshFolders() {
       folderMessage(folderHelp);
     }
   } catch { folderMessage("无法获取模型目录，请检查后台服务后重新检测。", true); }
+}
+
+// Changes the scan list. Resolves to the new list and a message in the app's language;
+// `failed` tells whether it was refused. After "stale" the list is read again.
+async function changeFolders(action, path) {
+  try {
+    const data = await api("/lmm/model-dirs", { body: { action, path } });
+    const count = data.folders.reduce((n, f) => n + f.models, 0);
+    return { data, message: `扫描完成，已收录 ${count} 个本地主模型。` };
+  } catch (e) {
+    const data = e.code === "stale" ? await api("/lmm/model-dirs").catch(() => null) : null;
+    return { data, failed: true, message: folderErrors[e.code] || "未能更新目录，请检查后台服务并重新检测。" };
+  }
 }
 
 async function editFolder(action, path) {
@@ -91,18 +105,12 @@ async function editFolder(action, path) {
   const controls = $("#view-folders").querySelectorAll("input, button");
   controls.forEach(el => { el.disabled = true; });
   try {
-    const data = await api("/lmm/model-dirs", { body: { action, path } });
-    renderFolders(data);
-    if (action === "add") folderInput.value = "";
-    const count = data.folders.reduce((n, f) => n + f.models, 0);
-    folderMessage(`扫描完成，已收录 ${count} 个本地主模型。`);
-    await tick();
-  } catch (e) {
-    if (e.code === "stale") {
-      const data = await api("/lmm/model-dirs").catch(() => null);
-      if (data) renderFolders(data);
-    }
-    folderMessage(folderErrors[e.code] || "未能更新目录，请检查后台服务并重新检测。", true);
+    const { data, failed, message } = await changeFolders(action, path);
+    if (data) renderFolders(data);
+    if (action === "add" && !failed) folderInput.value = "";
+    folderMessage(message, failed);
+    if (action === "add") folderInput.setAttribute("aria-invalid", String(!!failed));
+    if (!failed) await tick();
   } finally {
     folderBusy = false;
     controls.forEach(el => { el.disabled = false; });

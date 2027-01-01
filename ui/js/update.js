@@ -28,16 +28,17 @@ const megabytes = (b) => (b / 1e6).toFixed(1) + " MB";
 const updateLink = $("#update-release");
 const updateGo = $("#update-go");
 const updateCancel = $("#update-cancel");
-const updateSay = (text) => { $("#update-result").textContent = text; };
+const updateSay = (text) => setText($("#update-result"), text);
 const updateShow = (el, on) => el.classList.toggle("hidden", !on);
 
 // The native window opens no new windows, so a release page goes to the default browser.
-updateLink.onclick = (event) => {
+function openReleasePage(event) {
   const openUrl = window.__TAURI__?.opener?.openUrl;
   if (!openUrl || !event.currentTarget.href) return;
   event.preventDefault();
-  openUrl(event.currentTarget.href).catch(() => toast("无法打开浏览器，请到 GitHub 的 Releases 页面查看新版本。", 6000));
-};
+  openUrl(event.currentTarget.href).catch(() => toastError("无法打开浏览器，请到 GitHub 的 Releases 页面查看新版本。", 6000));
+}
+updateLink.onclick = openReleasePage;
 
 // Offers one step; null hides the button.
 function offerUpdateStep(label, run) {
@@ -46,11 +47,25 @@ function offerUpdateStep(label, run) {
   updateGo.onclick = run || null;
 }
 
+// The text counts megabytes several times a second. Screen readers hear once that the download
+// started and find the rest in a progress bar.
+function sayDownload(s) {
+  const on = s.phase === "downloading";
+  const bar = $("#update-progress");
+  if (on && bar.hidden) say(`正在下载更新${s.version ? " v" + s.version : ""}`);
+  bar.hidden = !on;
+  $("#update-result").setAttribute("aria-live", on ? "off" : "polite");
+  if (!on) return;
+  if (s.total) bar.setAttribute("aria-valuenow", Math.round(((s.received || 0) / s.total) * 100));
+  else bar.removeAttribute("aria-valuenow");
+}
+
 // Shows a step under way. Only the desktop app knows it, so it survives a page reload.
 function renderUpdate(s) {
   const under = ["downloading", "waiting", "installing"].includes(s.phase);
   $("#check-update").disabled = under;
   updateShow(updateCancel, s.phase === "downloading" || s.phase === "waiting");
+  sayDownload(s);
   if (s.phase === "downloading") {
     offerUpdateStep(null);
     updateSay(`正在下载${s.version ? " v" + s.version : ""}…${s.received ? ` ${megabytes(s.received)}${s.total ? " / " + megabytes(s.total) : ""}` : ""}`);
@@ -142,7 +157,8 @@ $("#check-update").onclick = async (event) => {
 updateCommand("update_state").then(async (s) => {
   if (s.last?.installed) updateSay(`已更新到 v${s.last.version}。`);
   else if (s.last) updateSay(`上次更新到 v${s.last.version} 没有装上。可以重新检查更新，或到发布页下载。`);
-  if (s.last) toast(s.last.installed ? `已更新到 v${s.last.version}` : `v${s.last.version} 没有装上，仍在使用原来的版本`, 6000);
+  // The same as the line above, so it isn't spoken twice.
+  if (s.last) showToast(s.last.installed ? `已更新到 v${s.last.version}` : `v${s.last.version} 没有装上，仍在使用原来的版本`, 6000);
   while (renderUpdate(s)) {
     await new Promise((r) => setTimeout(r, 500));
     s = await updateCommand("update_state");

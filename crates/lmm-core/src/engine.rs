@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::config::{AppConfig, LoadParams};
 use crate::detect::{CatalogEntry, ModelFormat};
+use crate::engine_updates::Releases;
 use crate::prompt_cache::{CacheRule, PromptCache};
 
 pub(crate) const BUILTIN: &[(&str, &str)] =
@@ -78,6 +79,9 @@ pub struct EngineManifest {
     /// How to start the engine for a model that turns texts into vectors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<EmbeddingSpec>,
+    /// Where the project publishes new versions, for the check the user can ask for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases: Option<Releases>,
 }
 
 /// What an engine needs to serve an embedding model.
@@ -1274,11 +1278,15 @@ fn vram_fit_budget(
         return None;
     }
     let layers = entry.gguf.as_ref().and_then(|g| g.block_count);
-    let partial = params
-        .values
-        .get("gpu_layers")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-        .is_some_and(|n| n == 0 || layers.is_some_and(|l| n < l));
+    // Imported scripts and older profiles may carry these flags as extra arguments.
+    let extra = params_from_args(manifest, &params.extra_args).values;
+    let number = |key: &str| {
+        let value = extra.get(key).or_else(|| params.values.get(key))?;
+        value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    };
+    // Experts kept on the CPU leave room in VRAM just like whole layers do.
+    let partial =
+        number("gpu_layers").is_some_and(|n| n == 0 || layers.is_some_and(|l| n < l)) || number("n_cpu_moe").is_some_and(|n| n > 0);
     if partial || estimate_bytes(weights, 0) >= budget {
         return None;
     }
@@ -1822,6 +1830,9 @@ pub fn validate_manifest(text: &str) -> Result<EngineManifest> {
     if m.http_stop.as_ref().is_some_and(|s| !s.path.starts_with('/')) {
         bail!("http_stop.path must start with /");
     }
+    if let Some(releases) = &m.releases {
+        releases.validate()?;
+    }
     Ok(m)
 }
 
@@ -2019,6 +2030,20 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         }
         let example = include_str!("../../../engines/examples/mlx-lm.toml.example");
         validate_manifest(example).unwrap();
+    }
+
+    #[test]
+    fn releases_are_optional_and_checked_when_saved() {
+        for (name, text) in BUILTIN {
+            assert!(validate_manifest(text).unwrap().releases.is_some(), "{name}");
+        }
+        let text = include_str!("../../../engines/examples/mlx-lm.toml.example");
+        assert_eq!(validate_manifest(text).unwrap().releases, None);
+        let with = |table: &str| validate_manifest(&format!("{text}\n[releases]\n{table}"));
+        // Fields of a newer version are ignored.
+        assert!(with("github = \"ml-explore/mlx-lm\"\nfuture = 1").is_ok());
+        assert!(with("github = \"https://example.com/a/b\"").is_err());
+        assert!(with("github = \"a/b\"\nbuild_tag = \"b/\"").is_err());
     }
 
     #[test]
@@ -2377,6 +2402,15 @@ exec "$base/runtime/python3" launcher.py serve --model local/qwen --port 8000 \
         partial.values.insert("gpu_layers".into(), 10.into());
         let partial_spec = build_launch(&eng, &e, &partial, None, 1, with_vram).unwrap();
         assert_eq!(partial_spec.context, uncapped.context);
+        // The same choice as an extra argument, or experts kept on the CPU.
+        let extra = LoadParams { extra_args: vec!["-ngl".into(), "10".into()], ..Default::default() };
+        assert_eq!(build_launch(&eng, &e, &extra, None, 1, with_vram).unwrap().context, uncapped.context);
+        let mut experts = LoadParams::default();
+        experts.values.insert("n_cpu_moe".into(), 12.into());
+        assert_eq!(build_launch(&eng, &e, &experts, None, 1, with_vram).unwrap().context, uncapped.context);
+        // All layers on the GPU is not a partial offload.
+        let all = LoadParams { extra_args: vec!["-ngl".into(), "99".into()], ..Default::default() };
+        assert_eq!(build_launch(&eng, &e, &all, None, 1, with_vram).unwrap().context, capped.context);
 
         // fit_context_for_vram finds a smaller step that fits when the chosen context overflows VRAM.
         let steps: Vec<Value> = [8192, 16384, 32768, 65536, 131072, 262144].into_iter().map(Value::from).collect();

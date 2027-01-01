@@ -43,6 +43,9 @@ pub struct AppConfig {
     /// Interface preferences, kept in settings.json.
     #[serde(skip)]
     pub ui: UiPrefs,
+    /// Which notifications the desktop app shows, kept in settings.json.
+    #[serde(skip)]
+    pub desktop: DesktopPrefs,
     /// Explicit executable path per engine id, e.g. `llamacpp = "/opt/llama/bin/llama-server"`.
     pub engine_paths: BTreeMap<String, PathBuf>,
     /// OpenAI-compatible servers you run yourself (Ollama, LM Studio, vLLM, another machine).
@@ -86,6 +89,7 @@ impl Default for AppConfig {
             model_dirs: Vec::new(),
             folders: FolderSettings::default(),
             ui: UiPrefs::default(),
+            desktop: DesktopPrefs::default(),
             engine_paths: BTreeMap::new(),
             remote_servers: Vec::new(),
             cors_origins: Vec::new(),
@@ -259,6 +263,14 @@ pub fn config_dir() -> PathBuf {
 pub fn load_config(dir: &Path) -> Result<AppConfig> {
     let path = dir.join("config.toml");
     if !path.try_exists()? {
+        // Saved before config.toml, so a crash in between can't turn a fresh install into an
+        // old one. Any other saved file means the user only deleted config.toml.
+        if !FILES.iter().any(|name| dir.join(name).exists()) {
+            let fresh = AppSettings { ui: UiPrefs { onboarding: Some("pending".into()), ..Default::default() }, ..Default::default() };
+            if let Err(e) = save_settings(dir, &fresh) {
+                tracing::warn!("Cannot save settings.json: {e}");
+            }
+        }
         let defaults = toml::to_string_pretty(&AppConfig::default())?;
         atomic_write(&path, defaults.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     }
@@ -299,6 +311,10 @@ pub struct UiPrefs {
     /// The notice about the 0.3 LAN change was shown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lan_migrated: bool,
+    /// First-run guide: "pending" from a fresh install until the user finishes or skips it,
+    /// then "done". None on installs from before the guide, which never show it by themselves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onboarding: Option<String>,
     /// Preferences a newer version saved, kept when this one saves.
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -307,6 +323,36 @@ pub struct UiPrefs {
 impl UiPrefs {
     fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// Which system notifications the desktop app shows. Launch at login isn't here: the
+/// system keeps that itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DesktopPrefs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_failures: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_tuning: Option<bool>,
+    /// Preferences a newer version saved, kept when this one saves.
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl DesktopPrefs {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A model failed to load or stopped with an error. On unless switched off.
+    pub fn failures(&self) -> bool {
+        self.notify_failures.unwrap_or(true)
+    }
+
+    /// A speed test or tuning ended. Off unless switched on.
+    pub fn tuning(&self) -> bool {
+        self.notify_tuning.unwrap_or(false)
     }
 }
 
@@ -341,6 +387,8 @@ pub struct AppSettings {
     pub schema_version: Option<u32>,
     #[serde(skip_serializing_if = "UiPrefs::is_empty")]
     pub ui: UiPrefs,
+    #[serde(skip_serializing_if = "DesktopPrefs::is_empty")]
+    pub desktop: DesktopPrefs,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_webui_db: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -378,6 +426,7 @@ impl AppSettings {
         }
         cfg.folders.clone_from(&self.folders);
         cfg.ui.clone_from(&self.ui);
+        cfg.desktop.clone_from(&self.desktop);
         if let Some(n) = self.max_loaded_models {
             cfg.max_loaded_models = n;
         }
@@ -467,7 +516,8 @@ pub(crate) fn save_json<T: Serialize + serde::de::DeserializeOwned>(path: &Path,
     atomic_write(path, &new)
 }
 
-const FILES: &[&str] = &["settings.json", "profiles.json", "open-webui-sync.json", "opencode-sync.json", "sharing.json", "model-ids.json"];
+const FILES: &[&str] =
+    &["settings.json", "profiles.json", "open-webui-sync.json", "opencode-sync.json", "cindy-sync.json", "sharing.json", "model-ids.json"];
 
 fn validate(name: &str, bytes: &[u8]) -> Result<()> {
     match name {
@@ -477,7 +527,7 @@ fn validate(name: &str, bytes: &[u8]) -> Result<()> {
         "profiles.json" => {
             parse_config::<Profiles>(bytes)?;
         }
-        "open-webui-sync.json" | "opencode-sync.json" => {
+        _ if crate::clients::RECORDS.contains(&name) => {
             parse_config::<crate::clients::Link>(bytes)?;
         }
         "sharing.json" => {
@@ -598,20 +648,24 @@ mod tests {
         let dir = temp.path();
         std::fs::write(
             dir.join("settings.json"),
-            r#"{"schema_version":7,"auto_load":false,"ui":{"theme":"dark","accent":"teal"},"pins":{"a":1}}"#,
+            r#"{"schema_version":7,"auto_load":false,"ui":{"theme":"dark","accent":"teal","onboarding":"pending"},"desktop":{"notify_tuning":true,"sound":"x"},"pins":{"a":1}}"#,
         )
         .unwrap();
         std::fs::write(dir.join("profiles.json"), r#"{"m":{"idle_unload_minutes":3,"keep_alive":"10m"}}"#).unwrap();
         let cfg = load_config(dir).unwrap();
         assert!(written_by_newer(dir, &cfg));
         assert_eq!(cfg.ui.theme.as_deref(), Some("dark"));
+        assert!(cfg.desktop.failures() && cfg.desktop.tuning());
         let mut s = load_settings(dir).unwrap();
         s.auto_load = Some(true);
+        s.ui.onboarding = Some("done".into());
         save_settings(dir, &s).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
         assert_eq!(saved["schema_version"], 7);
         assert_eq!(saved["pins"]["a"], 1);
         assert_eq!(saved["ui"]["accent"], "teal");
+        assert_eq!(saved["ui"]["onboarding"], "done");
+        assert_eq!(saved["desktop"], serde_json::json!({"notify_tuning": true, "sound": "x"}));
         assert_eq!(saved["auto_load"], true);
         save_profiles(dir, &load_profiles(dir).unwrap()).unwrap();
         assert!(std::fs::read_to_string(dir.join("profiles.json")).unwrap().contains("keep_alive"));
@@ -625,6 +679,35 @@ mod tests {
         let cfg = load_config(temp.path()).unwrap();
         assert_eq!(cfg.schema_version, None);
         assert_eq!(cfg.gateway_port, 11501);
+    }
+
+    #[test]
+    fn only_a_fresh_config_dir_gets_the_first_run_guide() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("new/lmm");
+        assert_eq!(load_config(&dir).unwrap().ui.onboarding.as_deref(), Some("pending"));
+        assert!(issues(&dir).is_empty());
+        // Still pending after a restart, and other settings don't change it.
+        let mut s = load_settings(&dir).unwrap();
+        s.auto_load = Some(false);
+        save_settings(&dir, &s).unwrap();
+        assert_eq!(load_config(&dir).unwrap().ui.onboarding.as_deref(), Some("pending"));
+        // Deleting config.toml to get the defaults back is not a fresh install.
+        s.ui.onboarding = Some("done".into());
+        save_settings(&dir, &s).unwrap();
+        std::fs::remove_file(dir.join("config.toml")).unwrap();
+        assert_eq!(load_config(&dir).unwrap().ui.onboarding.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn an_existing_config_dir_never_gets_the_first_run_guide() {
+        for (name, text) in [("config.toml", ""), ("settings.json", "{}"), ("profiles.json", "{}"), ("settings.json", "damaged")] {
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(load_config(temp.path()).unwrap().ui.onboarding, None, "{name}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{name} is left alone");
+        }
     }
 
     #[test]
@@ -670,5 +753,19 @@ mod recovery_tests {
         assert!(recover(dir, "profiles.json", true).is_err());
         recover(dir, "profiles.json", false).unwrap();
         assert!(issues(dir).is_empty());
+    }
+
+    #[test]
+    fn a_damaged_sync_record_of_any_client_is_reported_and_can_be_repaired() {
+        for name in crate::clients::RECORDS {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            std::fs::write(dir.join(name), r#"{"path":"/tmp/client","url":"http://127.0.0.1:11500/v1"}"#).unwrap();
+            assert!(issues(dir).is_empty(), "{name}");
+            std::fs::write(dir.join(name), "{").unwrap();
+            assert_eq!(issues(dir).iter().map(|i| i.name).collect::<Vec<_>>(), [name]);
+            recover(dir, name, false).unwrap();
+            assert!(issues(dir).is_empty() && !dir.join(name).exists(), "{name}");
+        }
     }
 }

@@ -20,12 +20,14 @@
  │ remote.rs   接收端外部服务目录和自动刷新     │
  │ clients.rs  模型能力和本机客户端同步         │
  │ engine.rs   引擎描述文件、拼命令、导入参数   │
+ │ engine_updates.rs  引擎有没有新版本（联网）  │
  │ prompt_cache.rs  引擎提示缓存占的内存        │
  │ other_programs.rs  别的程序里的模型占多少    │
  │ process.rs  启动/健康检查/停止引擎进程       │
  │ job.rs      Windows：每个引擎一个作业对象    │
  │ tune.rs     测速、自动调参和历史（tune/）    │
  │ jobs.rs     测速和调参任务：进度、取消       │
+ │ library.rs  模型库：能不能装下、上次使用     │
  │ detect/     硬件、模型文件、已运行的服务     │
  └───────────────┬──────────────────────────────┘
                  │ 本地模型按实例启动子进程，外部模型转发到已配置的服务
@@ -44,24 +46,41 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `core.js` | `$`、`esc`、`gb` 和各种格式化、页内对话框 `ask`、`api`、`toast`、主题、窗口拖动、共享状态 `status` / `models` / `current` |
+| `core.js` | `$`、`esc`、`gb` 和各种格式化、键盘和读屏支持（见“无障碍”）、页内对话框 `ask`、`api`、`toast`、主题、窗口拖动、共享状态 `status` / `models` / `current` |
 | `events.js` | 事件流客户端：`connectEvents` 用 `fetch` 读 `/lmm/events`，断线后 1 秒起、最长 10 秒重连并带上 `Last-Event-ID`；`onEvent` 注册处理函数，`nextEvent` 等下一条符合条件的事件 |
 | `models.js` | 路由 `route`、侧栏内存、`refreshStatus` 和顶部警告、模型卡片、加载和卸载、搜索、重新检测 |
 | `residency.js` | 卡片上的倒计时和钉住按钮，「本机状态」里的闲置卸载和等待时间 |
 | `folders.js` | 「模型目录」 |
+| `library.js` | 「模型库」：汇总、搜索、筛选和排序，能不能装下的说明，打开所在文件夹 |
 | `drawer.js` | 模型抽屉：测试对话、调参表单和启动命令预览、日志 |
 | `tune.js` | 抽屉里的「自动调参」：测速、调参进度和取消、结果对比表、历史 |
 | `monitor.js` | 抽屉里的实时监控：统计块和图表，请求表格 `requestTable`（用量页也用） |
 | `usage.js` | 「用量」：按天、模型和设备的合计，请求明细，记录保留多久和清空 |
 | `connect.js` | 「连接客户端」：家庭共享、设备和访问记录、Open WebUI、OpenCode、Cindy |
-| `engines.js` | 「推理引擎」、外部服务和添加引擎向导 |
+| `engines.js` | 「推理引擎」、检查引擎更新、外部服务和添加引擎向导 |
+| `desktop.js` | 「本机状态」里的「桌面应用」卡片：登录时自动启动、系统通知的开关，只在桌面程序里显示 |
 | `update.js` | 「本机状态」的第一张卡片：检查更新，在桌面程序里下载、重启安装 |
 | `system.js` | 「本机状态」：系统信息、多模型开关、配置修复 |
+| `onboarding.js` | 首次使用引导：引擎、模型、试一下、连接客户端四步。只调用前面文件里的函数和已有接口，`tick` 每次刷新后调 `syncOnboarding` |
 | `main.js` | 启动、按事件刷新和兜底轮询 `tick`，最后加载 |
 
 只在文件顶层直接执行的代码（注册事件、`setInterval`、`route()`）才受加载顺序影响，它只能用当前文件和前面文件里定义的东西。函数体里的引用在运行时才查找，不受顺序限制。
 
-`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`embedding`（小嵌入模型的卡片、预览和说明）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`update`（更新卡片的每一步，桌面外壳的命令是假的）、`combined`（测速和调参碰上自动卸载、内存不足和退出）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）。
+`tools/ui-test/` 是界面回归测试（Node 自带的 `node:test` 加 jsdom）。`harness.mjs` 在临时配置目录里用 `tools/smoke` 的假引擎和小 GGUF 起一个真的 modeld，用 jsdom 打开页面，把 `fetch` 指向它，并收集页面的脚本错误。用例按界面分文件：`boot`（启动、各视图、搜索、主题）、`models`（加载、切换、卸载、抽屉、保存参数、测试对话、监控）、`views`（模型目录、向导、开关、后台断开）、`memory`（提示缓存单列、别的程序占用）、`embedding`（小嵌入模型的卡片、预览和说明）、`connect`（客户端、共享、压缩阈值、本机状态、配置修复、警告）、`usage`（合计、明细、筛选、翻页、清空、保留时间、重启后还在）、`engines`（添加引擎、外部服务、设置路径、测速、检查引擎更新）、`tune`（调参进度、取消、对比表、采用、历史、同时只跑一个）、`residency`（倒计时、`keep_alive`、钉住、全局设置）、`library`（模型库的估算说明、筛选、排序、焦点、打开文件夹、空列表）、`onboarding`（引导只在新安装时出现、每一步、跳过、稍后再说、接着上次、重新打开；`startModeld({ fresh: true })` 让 modeld 自己生成配置）、`update`（更新卡片的每一步，桌面外壳的命令是假的）、`desktop`（登录启动和通知的开关，桌面外壳的命令是假的）、`combined`（测速和调参碰上自动卸载、内存不足和退出）、`events`（事件流的协议和补发、页面按事件刷新、调参标签跟随模型状态、切换自动加载不丢编辑、退出不被事件流卡住）、`a11y`（每个视图、抽屉标签和对话框的名称、标签和引用检查，焦点、方向键、Esc 和读屏播报）。
+
+## 无障碍
+
+目标是只用键盘，或者用 VoiceOver、讲述人都能完成所有操作（WCAG 2.1 AA）。公用的部分都在 `core.js`，新界面照下面做：
+
+- **名称。** 每个控件都要有名称，只有占位文字不算。列表里重复的按钮用 `aria-label` 带上对象，例如「加载 xx」，必须包含按钮上显示的字。表头写 `scope`（用 `tableHead`），表格、图表（`role="img"`）和进度条写 `aria-label`，图表用一句话概括数字
+- **对话框。** 盖住窗口的一层用 `openDialog(层, { close, home })` 打开，`closeDialog(层)` 关闭，不要自己监听 Esc 或切换 `hidden`。它管背景 `inert`、Tab 不出去、Esc 只关最上面一层、关闭后焦点回到打开它的按钮。用 `showModal()` 的 `<dialog>` 由浏览器管这些，内容用 `drawDialog` 换
+- **重画。** 会定时刷新的列表用 `setHtml`，内容没变就不动；一定要重画时用 `keepFocus` 包起来，焦点会回到同一个控件（按 `id` 或 `data-*` 认），控件没了就去 `fallback`。同一页可能出现两次的东西用类名，不用 `id`
+- **单选和标签页。** 容器写 `role="radiogroup"` 或 `tablist`，按钮写 `role="radio"` 或 `tab`，选中状态用 `markChosen` 设置。方向键、Home 和 End 已经统一处理，相当于点击
+- **播报。** `toast` 会同时念出来，出错用 `toastError`（会打断正在念的内容）。画面上没有提示的变化用 `say`，一件事只说一次。每秒都变的数字不要放进 `role="status"`，进度用 `role="progressbar"`。写 `role="status"` 的文字用 `setText`
+- **只在 `title` 里的说明。** 放在能聚焦的控件上：用键盘移过去会显示出来，读屏也会念。普通文字上的重要说明，加 `tabindex="0"`，或者用 `.sr-only` 再写一遍
+- **输入法。** 自己处理 Esc、回车或方向键时先看 `composing(e)`，正在选字时不处理
+- **样式。** 不要去掉焦点框。会裁剪内容的容器给焦点框留 4 像素。颜色不能是唯一的区别。动画、减少透明度、增强对比度和强制颜色的规则在 `style.css` 末尾
+- 新视图在 `tools/ui-test/a11y.test.mjs` 里加一次 `check(page, …)`
 
 ## 客户端请求回放
 
@@ -78,9 +97,35 @@
 - Mac 上先替换程序再停模型，替换失败时管理器照常工作。Windows 上安装包会结束程序，所以先停模型；装不上就把原来的版本重新启动
 - 安装前写 `update.json`（从哪版到哪版），下次启动读完就删，用来告诉用户装上了没有
 
+## 引擎更新检查
+
+`engine_updates.rs` 只在用户点「检查引擎更新」时运行，查 `[releases]` 里写的 GitHub 仓库，同一个仓库只问一次，互不影响。描述文件可能来自别人，所以它只能给出 owner/repo，格式在保存时和每次查询前都检查，重定向只跟随到同一个服务器。和 `updates.rs` 一样用系统代理；转发给本机引擎的请求用另一个不走代理的客户端。结果不存盘，留在页面里，引擎换了版本就不再显示。测试用 `check_at` 换掉服务器地址，没有对应的设置项。
+
+「查看发布页」在桌面程序里用默认浏览器打开，能打开的地址由 `app/src-tauri/capabilities/main.json` 限定为 GitHub 上各仓库的 `releases/tag/`。
+
+## 托盘、通知和登录启动
+
+都在桌面外壳里（`app/src-tauri/src/`）。窗口连着另外运行的 modeld 时，托盘只有“显示窗口”和退出，也不发通知。
+
+- **托盘菜单**：`tray.rs` 是纯函数，由已加载的模型和最近用过的模型算出菜单有哪些项，单元测试都在这里；`menu.rs` 按它建原生菜单并处理点击。菜单跟着事件流更新（150 毫秒内合并一次），不轮询；内容没变就不动，变了也只换菜单里的项，不换菜单本身，免得用户正打开的菜单消失
+- 菜单里的加载和卸载走 `Manager::load` 和 `unload_with_confirmation`，和页面按钮是同一条路，从不强制。模型正忙、被钉住、内存不够，或者应用正等着重启安装更新时，弹对话框说明，并给一个“打开窗口”
+- “最近使用”来自请求记录（`RequestLog::last_used`），所以重启后还在。用户把请求记录设成不保留时，只有本次运行加载过的模型
+- macOS 的菜单栏图标是单色模板图 `icons/tray-template.png`，由 `make_tray_icon.py` 画出；44 像素，按 22 点显示，不另备 @2x
+- **系统通知**：`notify.rs` 读同一条事件流。窗口在最前面时不发；同一个模型反复失败时只说一次，安静满一分钟后再失败才会再说。从托盘加载的模型失败时改弹对话框，不受通知开关影响。通知里不放引擎的输出
+- **登录启动**：`desktop.rs`。状态每次都问系统，不存进设置。登录项带 `--hidden`，窗口不显示、不加载模型；再次手动打开会显示窗口。每次启动时，已有的登录项不指向当前程序就改过来（设了 `LMM_CONFIG_DIR` 的测试副本不改）。从 dmg 里或未移动的下载副本运行时不能开启
+- macOS 的登录项是 LaunchAgent。插件写好 plist 后，`as_app` 补上 `ProcessType = Interactive`：不写的话，launchd 会限制它和它启动的引擎的 CPU 和磁盘
+
+已知限制：
+
+- 通知插件在电脑上问不到系统的通知权限，所以卡片只提示去哪里打开。macOS 在第一条通知时询问，开启开关时会先发一条
+- 用 `cargo build` 编出的开发版在 macOS 上以“终端”的名义发通知；Windows 的独立程序没有开始菜单快捷方式，通知可能不显示，安装版正常
+- 用户在 macOS 系统设置的“允许在后台”里关掉登录项时，plist 还在，所以开关仍显示为开
+
+`tools/smoke/desktop.py` 在 Linux 的虚拟屏幕上运行真的桌面程序，通过 D-Bus 读和点托盘菜单，检查通知、`--hidden` 和退出时停引擎，约半分钟。
+
 ## 事件流
 
-`events.rs` 的 `Events` 在 `Manager.events` 上：`emit` 给事件编号、存进最近 512 条的环形缓冲并广播，`subscribe` 给进程内的订阅者（以后托盘直接用它，不走 HTTP），`resume` 在同一把锁里订阅并算出重连客户端漏掉的事件，所以补发和实时事件之间不漏也不重。事件 id 带启动标识，重启后旧 id 一律回 `resync`。`server.rs` 的 `events` 把它转成 SSE。`axum` 的平滑退出会等所有连接结束，而事件流不会自己结束，所以退出时 `lib.rs` 先调 `Events::close`。
+`events.rs` 的 `Events` 在 `Manager.events` 上：`emit` 给事件编号、存进最近 512 条的环形缓冲并广播，`subscribe` 给进程内的订阅者（桌面程序的托盘菜单和系统通知直接用它，不走 HTTP），`resume` 在同一把锁里订阅并算出重连客户端漏掉的事件，所以补发和实时事件之间不漏也不重。事件 id 带启动标识，重启后旧 id 一律回 `resync`。`server.rs` 的 `events` 把它转成 SSE。`axum` 的平滑退出会等所有连接结束，而事件流不会自己结束，所以退出时 `lib.rs` 先调 `Events::close`。
 
 后台每替用户做一个决定（加载、卸载及原因、失败、调参进度、设置变化），都要在发生处 `emit` 一条事件，事件类型和字段见 [API.md](API.md#事件流)。
 
@@ -92,13 +137,15 @@
 
 界面的目录增删和暂停设置分别保存在 `settings.json` 的 `folders.added` 和 `folders.paused` 中，保留原始 `config.toml`。变更与其他设置写入共用 `settings_lock`。先在阻塞线程扫描候选目录，再持有 `load_lock` 检查已加载模型的 ID 和路径。保存成功后才替换列表、重新关联外部服务，通知已开启同步的本机客户端。内置引擎单独设置程序路径只更新 `engine_paths`，不会生成覆盖内置引擎的用户描述文件。
 
+`library.rs` 给「模型库」页读这份目录。每个模型用 `plan_within` 按已保存的参数拼一次启动命令（和加载走同一条路，预算换成“只有它一个”时的上限），再由 `judge` 判断是 `fits` 还是 `uncertain` 并给出原因。200 个模型在开发版里约 15 毫秒，所以没有缓存。整个读取在阻塞线程里进行，慢的外接磁盘不会拖住正在转发的回答。
+
 ## 远程客户端
 
 `clients.rs` 从当前实例或启动计划生成 `ClientModel`，`reasoning.rs` 按 GGUF 模板和引擎参数识别选项。`sharing.rs` 保存用户授权的模型、引擎身份和设备授权。发现时重新检查授权，按请求时的实际容量和参数返回能力。`server.rs` 在同一套数据上提供 OpenAI、LiteLLM 和 Ollama 兼容查询。局域网聊天请求在加载锁内校验所选模型的推理选项，网关只重建已识别的参数。
 
 `lan_guard` 为每次请求建立独立的 `PRINCIPAL` 与 `VISIT` 作用域。`sharing::approved` 在生成候选前后检查通用密钥或当前设备授权；缺少请求身份时拒绝。流式转发只将访问记录句柄交给 `Tracker`，以便在 HTTP 响应头发出后继续更新完成、失败和停止状态。仅本机可读最近 50 条记录。设备名称来自凭据，接口类型来自路径。
 
-`server.rs` 在 `gateway` 中为本机和共享入口都挂上 `/variants/v1`，共享入口额外挂 `/opencode/v1`。前者供只有模型选择器的 Chat Completions 客户端使用，后者供 OpenCode 内置 LiteLLM 直连。`anthropic.rs` 为只有 OpenAI 接口的引擎（`mlx-lm`、KoboldCpp、外部 Ollama/LM Studio 等）提供 `/v1/messages` 协议桥接（含思考块、图片、工具调用和 SSE 转换）；`/v1/messages/count_tokens` 仅在目标模型已就绪且原生支持 Anthropic 时转发，未加载时由网关直接估算以避免误唤醒模型；`/v1/responses` 的 `reasoning.effort` 也按 `reasoning.rs` 映射成模板参数。OpenCode 2.5.1 的[发现逻辑](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/litellm.ts)只识别一个上下文窗口和推理布尔值。`variant_catalog` 的 `max_input_tokens` 就是实际加载的容量，把每个可选档位列为 `模型ID:档位`。`variant_chat` 将后缀还原为待校验的 `reasoning_effort`，沿用 `checked_instance_for` 的授权和参数校验。档位不进入模型注册表、实例表或普通模型目录。
+`server.rs` 在 `gateway` 中为本机和共享入口都挂上 `/variants/v1`，共享入口额外挂 `/opencode/v1`。前者供只有模型选择器的 Chat Completions 客户端使用，后者供 OpenCode 内置 LiteLLM 直连。`anthropic.rs` 为只有 OpenAI 接口的引擎（`mlx-lm`、KoboldCpp、外部 Ollama/LM Studio 等）提供 `/v1/messages` 协议桥接（含思考块、图片、工具调用和 SSE 转换）；`/v1/messages/count_tokens` 仅在目标模型已就绪且原生支持 Anthropic 时转发，未加载时由网关直接估算以避免误唤醒模型，转发时也不取 `RequestLease`，所以不算使用、不影响驻留时间；`HideUsage` 从聊天流里去掉只有网关要求的用量块；`/v1/responses` 的 `reasoning.effort` 也按 `reasoning.rs` 映射成模板参数。OpenCode 2.5.1 的[发现逻辑](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/litellm.ts)只识别一个上下文窗口和推理布尔值。`variant_catalog` 的 `max_input_tokens` 就是实际加载的容量，把每个可选档位列为 `模型ID:档位`。`variant_chat` 将后缀还原为待校验的 `reasoning_effort`，沿用 `checked_instance_for` 的授权和参数校验。档位不进入模型注册表、实例表或普通模型目录。
 
 可选的 `tools/opencode/lmm-remote.js` 随应用编译，由本机管理接口导出。插件只使用 OpenCode 中当前连接的地址和凭据，定时读取共享端的 `/v1/model/info`，在目录变化时重载服务商。配置文件、凭据和其他服务商都由 OpenCode 管理。
 
@@ -167,7 +214,7 @@ llama.cpp 默认把模型文件映射进内存，这部分是真占着内存的�
 直接问系统模型文件（含分片和草稿）有多少页在内存里，比进程常驻内存多就用它：Apple Silicon 上 GPU 直接读映射的文件，
 这些页有时不算进进程的常驻内存，刚加载时会显示得很小。侧栏内存条的悬停提示保留了模型占用、估算值、映射部分和预算。
 
-Windows 上，`monitor/vram.rs` 每轮采样在一次 PDH 查询里同时读取 `\GPU Process Memory(*)\Dedicated Usage` 和 `\GPU Process Memory(*)\Shared Usage`，先按 PID 合并多张显卡的计数，再按内存采样使用的进程树汇总；连续两轮出现 1 GiB 以上共享显存且专用显存达到 1 GiB 时触发 `vram_spilled` 告警与诊断。计数器缺失时保留空值，图表在缺口处断开。
+Windows 上，`monitor/vram.rs` 每轮采样在一次 PDH 查询里同时读取 `\GPU Process Memory(*)\Dedicated Usage` 和 `\GPU Process Memory(*)\Shared Usage`，先按 PID 合并多张显卡的计数，再按内存采样使用的进程树汇总；连续两轮出现 1 GiB 以上共享显存且专用显存达到 1 GiB 时触发 `vram_spilled` 告警与诊断，共享显存回落到 768 MiB 以下才解除。专用显存的剩余量还放得下这部分时不算溢出：那是引擎有意和显卡共用的内存，比如留在 CPU 上的层。计数器缺失时保留空值，图表在缺口处断开。
 Windows 加载预览由 `detect/gpu.rs` 通过 DXGI 读取本地显存预算并记录适配器 LUID，再结合 PDH `\GPU Adapter Memory(*)\Dedicated Usage` 扣除其他程序已占用的专用显存（同时扣回本次切换将卸载的托管模型显存），优先在权重放得下时给出缩减上下文建议 `suggested_ctx`，放不下时给出按层卸载建议 `suggested_layers`。在 Windows 独显上，当模型权重装得下专用显存且未手动指定部分 GPU 层数时，`engine::fit_with_weights` 也会同步受专用显存预算约束，避免自动上下文直接溢入共享显存。Apple 芯片的 Mac 沿用统一内存的统计方式。
 
 请求进入网关时，`monitor::analyze_prompt` 会把系统提示、工具定义、对话历史和图片数拆成 `PromptAnatomy`（不保留任何正文内容，结构化计数随 `requests.db` 迁移写入），供实时监控展示输入构成并在 `/lmm/models/{id}/monitor` 中输出 `diagnostics`（`vram_spilled`、`heavy_tools`、`cache_miss`、`context_near_full`）。
@@ -279,13 +326,16 @@ app 还会在收到 SIGTERM、SIGHUP、SIGINT 时和从托盘退出一样先卸�
 
 `tools/smoke/upgrade.sh` 用真的旧版 modeld（默认自动构建 v1.1.1）走一遍“旧版写配置 → 当前版本读写 → 旧版再启动 → 模拟更新版本的文件”。`crates/lmm-core/tests/fixtures/config-1.1/` 是 1.1.1 写出的配置目录（路径和密钥换成了占位符），单元测试检查当前版本能读并原样保存。
 
-界面偏好（主题、局域网迁移提示是否已显示）保存在 settings.json 的 `ui` 里，不再只放在网页的 localStorage：WebView 的存储跟着安装身份（bundle id）走，换 id 或重装会丢（1.2 换 id 时由 `identity.rs` 把旧存储复制过来）。页面仍把主题缓存在 localStorage，首屏不闪；状态返回后以管理器保存的为准，旧页面只在 localStorage 里的主题会保存一次。
+界面偏好（主题、局域网迁移提示是否已显示、首次使用引导）保存在 settings.json 的 `ui` 里，不再只放在网页的 localStorage：WebView 的存储跟着安装身份（bundle id）走，换 id 或重装会丢（1.2 换 id 时由 `identity.rs` 把旧存储复制过来）。页面仍把主题缓存在 localStorage，首屏不闪；状态返回后以管理器保存的为准，旧页面只在 localStorage 里的主题会保存一次。
+
+首次使用引导的状态是 `ui.onboarding`。`load_config` 生成 config.toml 时，如果配置目录里也没有 settings.json 等任何一个程序写的文件，就先把它存成 `pending`；用户走完或跳过引导后变成 `done`。没有这个字段的是引导出现之前就装好的，界面不会自动弹出。只删掉 config.toml 不算新安装。引导走到第几步只记在网页的 localStorage 里，丢了就从第一步开始。
 
 | 文件 | 内容 | 谁写 |
 | --- | --- | --- |
 | `config.toml` | 端口、模型目录、引擎路径、远程服务 | 用户手改；第一次运行生成 |
 | `settings.json` | 界面里改的设置：`schema_version`、界面偏好 `ui`、允许多模型、驻留设置和钉住的模型（`residency`）、`auto_load`、向导设的引擎程序路径（`engine_paths`）、界面加的外部服务（`remote_servers`）、每个模型记住的启动脚本（`launch_scripts`）。会覆盖 config.toml 里的同名项 | app |
 | `opencode-sync.json`、`open-webui-sync.json`、`cindy-sync.json` | 开启同步时记录确认过的目标路径和网关地址。OpenCode 和 Cindy 保存上次生成的服务商配置和是否包含共享模型的标记。Open WebUI 记录上次同步的阈值与推理选项。记录不含访问密钥 | app，关闭对应开关时移除 |
+| `cindy-entries.json` | 管理器上次写进每个 Cindy 数据库的服务商，用来分辨用户改没改过；以及更新、移除之前备份下来的改过的条目，每个数据库最近 5 份。损坏时改名留存并重新开始 | 管理器自己，写 Cindy 之前和之后 |
 | `profiles.json` | 每个模型保存的参数 | app，用户点“保存”或“采用这组参数”时 |
 | `engines/*.toml` | 用户自己的引擎描述文件，`id` 相同会覆盖内置的 | 用户或界面“推理引擎”页 |
 | `sharing.json` | 共享开关、Tailscale 和 IPv6 开关、授权模型、实际文件与内置引擎路径、设备名称与模型范围及随机 256 位设备密钥的 SHA-256 摘要 | 本机确认后保存 |

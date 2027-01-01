@@ -34,22 +34,26 @@ function residencyLine(m) {
     text = "手动加载，不会自动卸载";
     title = "全局的闲置时间只对客户端触发加载的模型生效。";
   }
+  const pin = m.pinned ? "取消钉住" : "钉住";
+  // The same explanation on the button, where the keyboard gets to it.
+  const help = m.pinned || !title ? title : `${title}${/。$/.test(title) ? "" : "。"}钉住后就不会自动卸载。`;
   return `<div class="model-residency"><span title="${esc(title)}">${text}</span><span class="spacer"></span>
-    <button class="btn small ghost" data-pin="${esc(m.id)}" aria-pressed="${!!m.pinned}">${m.pinned ? "取消钉住" : "钉住"}</button></div>`;
+    <button type="button" class="btn small ghost" data-pin="${esc(m.id)}" aria-label="${pin} ${esc(m.display_name || m.id)}" title="${esc(help)}">${pin}</button></div>`;
 }
 
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-pin]");
   if (!b) return;
   const id = b.dataset.pin;
-  const pinned = b.getAttribute("aria-pressed") !== "true";
+  const pinned = !models.find((m) => m.id === id)?.pinned;
   b.disabled = true;
   try {
     await api(`/lmm/models/${encodeURIComponent(id)}/pin`, { method: "PUT", body: { pinned } });
     const embedding = models.find((m) => m.id === id)?.embedding;
     toast(!pinned ? "已取消钉住" : embedding ? "已钉住，以后加载聊天模型时会尽量给它留出内存" : "已钉住，它会一直留在内存里，直到你手动卸载");
-  } catch (err) { toast(err.message, 6000); }
+  } catch (err) { toastError(err.message, 6000); }
   await tick();
+  b.disabled = false;
 });
 
 setInterval(() => {
@@ -94,13 +98,13 @@ function confirmReplacePinned(details) {
 function residencySettings() {
   const now = status.residency || {};
   // The value as shown last, so a change made in another window can be told from the user's own.
-  const pick = (id, value, options) => `<select class="glass-input" id="${id}" data-saved="${value}">${[...new Set([...options.map(([v]) => v), value])]
+  const pick = (id, label, value, options) => `<select class="glass-input" id="${id}" aria-label="${label}" aria-describedby="${id}-note" data-saved="${value}">${[...new Set([...options.map(([v]) => v), value])]
     .sort((a, b) => a - b)
     .map((v) => `<option value="${v}" ${v === value ? "selected" : ""}>${esc(options.find(([x]) => x === v)?.[1] ?? (id === "idle-default" ? `${v} 分钟` : `${v} 秒`))}</option>`).join("")}</select>`;
-  return `<dt>闲置自动卸载</dt><dd>${pick("idle-default", now.idle_unload_minutes ?? 0, [[0, "不自动卸载"], [5, "5 分钟"], [15, "15 分钟"], [30, "30 分钟"], [60, "1 小时"], [240, "4 小时"]])}
-      <div class="small muted">只对客户端触发加载的模型生效。你手动加载的和钉住的模型不受影响。</div></dd>
-    <dt>换模型时等待</dt><dd>${pick("switch-wait", now.switch_wait_secs ?? 0, [[0, "不等"], [5, "5 秒"], [10, "10 秒"], [30, "30 秒"], [60, "1 分钟"]])}
-      <div class="small muted">客户端要换模型，而当前模型还在回答时，最多等这么久，超时再让客户端重试。</div></dd>`;
+  return `<dt>闲置自动卸载</dt><dd>${pick("idle-default", "闲置自动卸载", now.idle_unload_minutes ?? 0, [[0, "不自动卸载"], [5, "5 分钟"], [15, "15 分钟"], [30, "30 分钟"], [60, "1 小时"], [240, "4 小时"]])}
+      <div class="small muted" id="idle-default-note">只对客户端触发加载的模型生效。你手动加载的和钉住的模型不受影响。</div></dd>
+    <dt>换模型时等待</dt><dd>${pick("switch-wait", "换模型时等待", now.switch_wait_secs ?? 0, [[0, "不等"], [5, "5 秒"], [10, "10 秒"], [30, "30 秒"], [60, "1 分钟"]])}
+      <div class="small muted" id="switch-wait-note">客户端要换模型，而当前模型还在回答时，最多等这么久，超时再让客户端重试。</div></dd>`;
 }
 
 const RESIDENCY_FIELDS = { "idle-default": "idle_unload_minutes", "switch-wait": "switch_wait_secs" };
@@ -125,7 +129,7 @@ document.addEventListener("change", async (e) => {
     e.target.dataset.saved = e.target.value;
     toast("已保存，马上生效");
   } catch (err) {
-    toast(err.message, 6000);
+    toastError(err.message, 6000);
     e.target.value = String(status.residency?.[key] ?? 0);
   }
   e.target.disabled = false;

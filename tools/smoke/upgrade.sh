@@ -111,14 +111,19 @@ PY
 put /lmm/clients/open-webui/database "{\"path\":\"$cfg/webui.db\"}" >/dev/null
 put /lmm/clients/open-webui '{"auto_sync":true}' >/dev/null
 put /lmm/clients/opencode '{"auto_sync":true}' >/dev/null
-put /lmm/clients/compaction "{\"thresholds\":{\"$model\":1000}}" >/dev/null
-check "old: threshold written to both clients" '[ "$(webui_threshold)" = 1000 ] && [ "$(opencode_limit .input)" != null ]'
-# A cap below the saved threshold used to stop the whole Open WebUI sync.
-webui <<<"db.execute(\"UPDATE config SET value='500' WHERE key='chat.context_compaction.token_cap'\")"
-check "old: the threshold blocks the sync" '[ "$(curl -sf "$base/lmm/clients/open-webui" | jq -r .state)" = limited ]'
+# 1.2 stopped setting compaction thresholds, so an older 1.2 has none to hand back.
+thresholds=""
+case "$(curl -sf "$base/lmm/status" | jq -r .version)" in 1.0.*|1.1.*) thresholds=1 ;; esac
+if [ -n "$thresholds" ]; then
+  put /lmm/clients/compaction "{\"thresholds\":{\"$model\":1000}}" >/dev/null
+  check "old: threshold written to both clients" '[ "$(webui_threshold)" = 1000 ] && [ "$(opencode_limit .input)" != null ]'
+  # A cap below the saved threshold used to stop the whole Open WebUI sync.
+  webui <<<"db.execute(\"UPDATE config SET value='500' WHERE key='chat.context_compaction.token_cap'\")"
+  check "old: the threshold blocks the sync" '[ "$(curl -sf "$base/lmm/clients/open-webui" | jq -r .state)" = limited ]'
+fi
 check "old: no config issues" no_issues
 stop
-check "old: settings.json has no schema version" '! jq -e .schema_version "$cfg/settings.json" >/dev/null'
+[ -z "$thresholds" ] || check "old: settings.json has no schema version" '! jq -e .schema_version "$cfg/settings.json" >/dev/null'
 
 echo "--- current version reads it"
 start "$new_bin" new1

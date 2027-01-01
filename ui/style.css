@@ -123,8 +123,8 @@ textarea.glass-input { width: 100%; resize: vertical; }
 .cards .client summary:hover, .params-summary summary:hover, .command summary:hover { color: var(--text); }
 .cards .client .switch-row { padding: 4px 0; }
 .cards .client pre { max-height: 240px; overflow: auto; }
-.client-actions:not(:empty), #db-form { margin-top: 10px; }
-#db-form input { flex: 1; }
+.client-actions:not(:empty), .db-form { margin-top: 10px; }
+.db-form input { flex: 1; }
 .db-candidate { display: block; max-width: 100%; text-align: left; margin: 6px 0; white-space: normal; overflow-wrap: anywhere; }
 .oc-models > div > span:first-child { min-width: 0; }
 .oc-models { max-height: 175px; overflow-y: auto; }
@@ -234,11 +234,11 @@ details[open] > summary.panel-title::before { transform: rotate(90deg); }
 .chart-wrap.yaxis { padding-left: 36px; }
 .chart-wrap .ax.y { left: 0; width: 30px; text-align: right; }
 .chart-wrap .xlabels { position: absolute; left: 36px; right: 0; top: 0; bottom: 0; pointer-events: none; }
-.chart .bar { transition: height .4s ease, y .4s ease; }
-.chart .bar.ok { fill: var(--ok); opacity: .85; }
-.chart .bar.ok:hover { opacity: 1; }
-.chart .bar.stopped, .chart .bar.none { fill: var(--muted); opacity: .45; }
-.chart .bar.bad { fill: var(--bad); opacity: .85; }
+.chart .column { transition: height .4s ease, y .4s ease; }
+.chart .column.ok { fill: var(--ok); opacity: .85; }
+.chart .column.ok:hover { opacity: 1; }
+.chart .column.stopped, .chart .column.none { fill: var(--muted); opacity: .45; }
+.chart .column.bad { fill: var(--bad); opacity: .85; }
 .chart .line { fill: none; stroke-width: 2; }
 .chart .line.ram { stroke: var(--accent); }
 .chart .line.vram { stroke: var(--ok); }
@@ -277,7 +277,7 @@ details[open] > summary.panel-title::before { transform: rotate(90deg); }
 .mon-logs { min-height: 0; height: 200px; }
 .mon-empty { padding: 40px 24px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px; }
 .mon-wait { padding: 30px; text-align: center; }
-@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } .chart .bar { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } .chart .column { transition: none; } }
 
 /* Settings */
 .switch-row { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border-radius: 12px; margin: 10px 0; cursor: pointer; }
@@ -455,3 +455,138 @@ button.usage-name:hover { text-decoration: underline; }
 .day-bars > div:hover i { opacity: 1; }
 .day-bars .ax { bottom: -16px; left: 50%; transform: translateX(-50%); }
 .hint { cursor: help; }
+
+/* Engine update check: the result sits on its own line under the engine */
+.engine-row .engine-update { flex-basis: 100%; gap: 4px 10px; padding-left: 20px; overflow-wrap: anywhere; }
+.engine-row .engine-info { row-gap: 2px; }
+#engine-updates { margin: 12px 0; gap: 10px; }
+
+/* Model library: name and size, what it is and when it was used, fit and actions. Layout only. */
+.library-bar { margin-bottom: 14px; }
+.library-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 16px; align-items: center; padding: 12px 0; border-top: 1px solid var(--edge); }
+.library-row:first-child { padding-top: 0; border-top: 0; }
+.library-row:last-child { padding-bottom: 0; }
+.library-name, .library-specs span { min-width: 0; overflow-wrap: anywhere; }
+.library-specs span { white-space: normal; }
+.library-size, .library-used { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.library-fit { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.library-fit .tag { flex: none; }
+/* The buttons span two columns, so their width isn't taken from the name. */
+.library-name, .library-specs { grid-column: 1 / 3; }
+.library-specs, .library-used { align-self: start; }
+.library-actions { grid-column: 2 / -1; justify-content: flex-end; }
+#library-sort { padding: 5px 10px; font-size: 13px; }
+/* Narrower: facts and fit use the full width, the last use shares a line with the buttons. */
+@media (max-width: 1100px) {
+  .library-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .library-specs, .library-fit { grid-column: 1 / -1; }
+  .library-fit:empty { display: none; }
+  .library-used { order: 1; align-self: center; text-align: left; }
+  .library-actions { order: 2; }
+}
+@media (max-width: 760px) {
+  .library-used, .library-actions { grid-column: 1 / -1; }
+  .library-actions { justify-content: flex-start; }
+}
+
+/* First-run guide: layout only, inside the add-engine wizard's box */
+#onboarding-box:focus, #wizard-box:focus, .onb-step:focus { outline: none; }
+.onb-step { margin: 0 0 4px; font-size: 16px; }
+/* The scrollbar gets a lane beside the cards, and the text starts where the heading does. */
+.onb-body { margin: 0 -12px 0 -2px; padding-right: 12px; }
+.onb-body p { margin: 8px 0 12px; }
+.onb-tools { margin: 12px 0 4px; }
+.onb-main .tag { margin-left: 4px; }
+/* The highlight goes under the text, or it washes out the heading once the body scrolls. */
+#onboarding-box::before, #drawer-panel::before { z-index: -1; }
+.onb-row { display: flex; gap: 12px; align-items: center; padding: 10px 14px; margin: 8px 0; }
+.onb-row .btn, .onb-trial .btn { flex: none; }
+.onb-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.onb-places { padding: 0 14px 14px; margin: 8px 0; }
+.onb-places .folder-row:first-child { border-top: 0; }
+.onb-form { margin-top: 12px; }
+.onb-form input { flex: 1 1 200px; }
+.onb-trial { margin-top: 12px; }
+.onb-answer { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.onb-clients { grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); margin: 12px 0; }
+@media (max-width: 640px) { .onb-row { flex-wrap: wrap; } }
+
+/* Desktop app card (system view): layout only */
+.desktop-options { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.desktop-options p { margin: 0 0 6px; }
+#system { grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); }
+/* Two columns: the short cards stack beside the tall one instead of leaving a hole. */
+@media (min-width: 1021px) { #system:has(#desktop-card:not([hidden])) > #recovery + .card { grid-row: span 2; } }
+
+/* Cindy, the third client, takes the full row; lists keep their numbers clear of the scrollbar. */
+#connect > #cindy { grid-column: 1 / -1; }
+.oc-models { padding-right: 12px; }
+.client .db-candidate { padding: 8px 14px; border-radius: 16px; }
+
+/* Narrow windows: the title and the buttons keep to one line, the search box gives way. */
+.topbar h1, .actions .btn { white-space: nowrap; flex: none; }
+.actions { min-width: 0; }
+
+/* The tuning limits read as two groups */
+.tune-count { margin-left: 8px; }
+
+/* Accessibility: keyboard focus, system display preferences, small windows. Layout and existing variables only. */
+/* The accent alone is too faint on the colored backdrop, more so in the dark. */
+:is(a, button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])):focus-visible,
+.filebtn:focus-within { outline: 2px solid color-mix(in srgb, var(--accent) 50%, var(--text)); outline-offset: 2px; }
+/* These fill a box that cuts off what is outside. */
+#d-body:focus-visible, .logs:focus-visible, .mon-table:focus-visible, .fail-log:focus-visible, pre.code:focus-visible, #ask-text:focus-visible { outline-offset: -2px; }
+/* Room for the outline at the edges of the scrolling areas; the content stays where it was. */
+.view { margin-top: -3px; padding-top: 5px; }
+#d-body { margin-left: -5px; padding-left: 5px; padding-bottom: 5px; }
+/* Positioned, so that text for screen readers scrolls with its area instead of stretching the box around it. */
+.view, #d-body, .wz-body, .mon-table { position: relative; scroll-padding: 8px; }
+.wz-body { margin: -3px -3px 0; padding: 5px 5px 4px; }
+.skip-link { position: fixed; top: 8px; left: 8px; z-index: 60; padding: 8px 16px; border-radius: 12px; color: var(--text); background: var(--panel); border: 1px solid var(--edge); }
+.skip-link:not(:focus) { transform: translateY(-200%); }
+body.native .skip-link { top: 36px; }
+.tip { position: fixed; z-index: 70; max-width: min(360px, calc(100vw - 16px)); padding: 6px 10px; border-radius: 10px; font-size: 12px; white-space: pre-line; overflow-wrap: anywhere;
+  pointer-events: none; color: var(--text); background: var(--panel); border: 1px solid var(--edge); box-shadow: var(--shadow); }
+#title:focus, #drawer-panel:focus, #wz-now:focus, .device-dialog h3:focus { outline: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  /* Slow, but turning: it is what says that something is still going on. */
+  .spinner { animation-duration: 2s !important; animation-iteration-count: infinite !important; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  body { --glass: var(--panel); --glass-strong: color-mix(in srgb, var(--accent) 16%, var(--panel)); --blur: none; }
+  body.native { background: var(--panel); }
+  .backdrop { display: none; }
+}
+@media (prefers-contrast: more) {
+  body { --muted: var(--text); --edge: var(--text); --glass: var(--panel); --glass-strong: color-mix(in srgb, var(--accent) 24%, var(--panel)); --blur: none; }
+  body.native { background: var(--panel); }
+  .backdrop { display: none; }
+  .btn:disabled, .preset.dim { opacity: .75; }
+}
+@media (forced-colors: active) {
+  nav a.on, .tabs button.on, .seg button.on { forced-color-adjust: none; color: HighlightText; background: Highlight; }
+  .bar { border: 1px solid; }
+  .bar > div { forced-color-adjust: none; background: Highlight; }
+  .dot { border: 1px solid; }
+  .dot.ready, .day-bars i, .legend i { forced-color-adjust: none; background: CanvasText; }
+  .tag, .pill, .notice { border: 1px solid; }
+}
+
+/* A small window, or a large one at 200%: the page scrolls as a whole and the side bar moves to the top. */
+@media (max-width: 640px) {
+  body { overflow: auto; }
+  .app { height: auto; min-height: 100%; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  nav { flex-flow: row wrap; }
+  main, .view { overflow: visible; }
+  .topbar, .actions, .tabs, .wz-foot { flex-wrap: wrap; }
+  .tabs { border-radius: 20px; }
+  .mon-grid, .cards, .grid { grid-template-columns: minmax(0, 1fr); }
+  #search { min-width: 0; flex: 1 1 140px; }
+}
+@media (max-height: 620px) {
+  .sidebar { overflow-y: auto; }
+  .modal-box, .drawer-panel { overflow: auto; }
+  .modal-box .wz-body, .drawer-panel #d-body { flex: none; overflow: visible; }
+}

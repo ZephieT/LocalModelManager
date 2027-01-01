@@ -19,7 +19,8 @@ $listener.Start()
 $port = $listener.LocalEndpoint.Port
 $listener.Stop()
 $base = "http://127.0.0.1:$port"
-@("gateway_port = $port", 'probe_ports = []') |
+# Windows finds client databases through the user profile, whatever LMM_CONFIG_DIR says.
+@("gateway_port = $port", 'probe_ports = []', "cindy_db = '$(Join-Path $env:LMM_CONFIG_DIR 'missing-cindy.db')'") |
     Set-Content (Join-Path $env:LMM_CONFIG_DIR 'config.toml') -Encoding ascii
 # Simulate an upgrade from a version before device credentials existed.
 $settings = Join-Path $env:LMM_CONFIG_DIR 'settings.json'

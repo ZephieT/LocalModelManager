@@ -7,25 +7,218 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 // Memory in binary gigabytes, labelled GiB so the numbers match the daemon's messages.
 const gb = (b) => (b ? (b / 1024 ** 3).toFixed(b >= 100 * 1024 ** 3 ? 0 : 1) + " GiB" : "–");
 
+// Replaces the content only when it changed, so a repeated refresh doesn't flicker, drop a text
+// selection or make a screen reader start over.
+function setHtml(el, html, fallback) {
+  if (el.lastHtml === html) return;
+  el.lastHtml = html;
+  keepFocus(el, () => { el.innerHTML = html; }, fallback);
+}
+// The same for text. Writing the same text again makes a live region speak again.
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
+}
+
+// ---- Keyboard and screen readers. The rules for new views are in docs/ARCHITECTURE.md. ----
+
+// While an input method is composing, Escape and the arrow keys belong to it.
+const composing = (e) => e.isComposing || e.keyCode === 229;
+
+// Speaks through a screen reader without showing anything. Every call adds a line, so the same
+// words are spoken again when they happen again.
+function say(text, urgent = false) {
+  const line = document.createElement("p");
+  line.textContent = text;
+  $(urgent ? "#said-now" : "#said").append(line);
+  setTimeout(() => line.remove(), 10000);
+}
+
+const CONTROLS = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [tabindex]';
+// Whether a control can take the focus now, going by how this page hides and disables things.
+function usable(el) {
+  if (!el.isConnected || el.disabled || el.closest("[hidden], .hidden, [inert]")) return false;
+  const from = el.localName === "summary" ? el.parentElement.parentElement : el;
+  return !from.closest("details:not([open])");
+}
+
+// The control used last. Disabling or replacing a control drops its focus, so this is how it is
+// known where the user was. A click elsewhere clears it.
+let lastFocus = null;
+document.addEventListener("focusin", (e) => { lastFocus = e.target; });
+document.addEventListener("click", (e) => { lastFocus = e.target.closest?.(CONTROLS) || null; }, true);
+const adrift = () => !document.activeElement || document.activeElement === document.body || !usable(document.activeElement);
+const inUse = () => (adrift() ? lastFocus && !usable(lastFocus) ? lastFocus : null : document.activeElement);
+
+// What a control is, to find it again after its list was drawn anew.
+function controlKey(el) {
+  if (el.id) return "#" + el.id;
+  const own = el.getAttributeNames().filter((n) => n.startsWith("data-")).map((n) => `${n}=${el.getAttribute(n)}`);
+  if (el.name) own.push(el.name);
+  if (["checkbox", "radio"].includes(el.type)) own.push(el.value);
+  return [el.localName, ...(own.length ? own : [el.textContent])].join("\n");
+}
+const sameControls = (root, key) => [...root.querySelectorAll(CONTROLS)].filter((el) => controlKey(el) === key);
+
+// Runs `draw`, which replaces the content of `box`. When the user was on a control in there, the
+// focus goes to the same control again, or to what `fallback(old)` returns when it is gone.
+function keepFocus(box, draw, fallback) {
+  const old = inUse();
+  if (!old || !box.contains(old)) return draw();
+  const key = controlKey(old);
+  const nth = sameControls(box, key).indexOf(old);
+  draw();
+  if (!adrift()) return;
+  const same = sameControls(box, key);
+  const next = same[nth] && usable(same[nth]) ? same[nth] : same.find(usable) || fallback?.(old);
+  next?.focus({ preventScroll: true });
+}
+
+// A button is disabled while its work runs. It gets the focus back when it is enabled again,
+// unless the user went elsewhere meanwhile.
+new MutationObserver((changes) => {
+  if (changes.some((c) => c.target === lastFocus) && adrift() && usable(lastFocus)) lastFocus.focus({ preventScroll: true });
+}).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["disabled"] });
+
+// Open dialogs, the topmost last. A layer covers the window and its first child is the dialog.
+const dialogs = [];
+const dialogBox = (layer) => layer.firstElementChild;
+function syncDialogs() {
+  $(".app").toggleAttribute("inert", dialogs.length > 0);
+  dialogs.forEach((d, i) => dialogBox(d.layer).toggleAttribute("inert", i < dialogs.length - 1));
+}
+
+// Shows a layer as a modal dialog. `close` is what Escape does. `home()` is where the focus goes at
+// first, and later when its last place is gone; without it that is the dialog itself.
+function openDialog(layer, { close, home = () => dialogBox(layer) }) {
+  if (dialogs.some((d) => d.layer === layer)) return;
+  const opener = inUse() || lastFocus;
+  dialogs.push({ layer, close, home, opener, key: opener && controlKey(opener) });
+  layer.classList.remove("hidden");
+  syncDialogs();
+  home()?.focus();
+}
+
+// Hides it and gives the focus back to what opened it, even when that was drawn anew meanwhile.
+function closeDialog(layer) {
+  const at = dialogs.findIndex((d) => d.layer === layer);
+  if (at < 0) return;
+  const [{ opener, key }] = dialogs.splice(at, 1);
+  dialogBox(layer).removeAttribute("inert");
+  layer.classList.add("hidden");
+  syncDialogs();
+  if (at < dialogs.length) return;
+  // Still busy with what the dialog was about: it gets the focus once it is enabled again.
+  if (opener?.isConnected && opener.disabled) {
+    document.activeElement?.blur?.();
+    lastFocus = opener;
+    return;
+  }
+  const below = dialogs.at(-1);
+  const back = opener && (usable(opener) ? opener : sameControls(below?.layer || document, key).find(usable));
+  (back || (below ? below.home() : $("nav a.on")))?.focus({ preventScroll: true });
+}
+
+// Escape closes the topmost dialog only, and Tab stays inside it.
+document.addEventListener("keydown", (e) => {
+  if (composing(e)) return;
+  if (e.key === "Escape" && hideTip()) return;
+  const top = dialogs.at(-1);
+  if (!top) return;
+  if (e.key === "Escape") return top.close();
+  // WebKitGTK gives Shift+Tab another key name.
+  if (e.key !== "Tab" && e.code !== "Tab") return;
+  const box = dialogBox(top.layer);
+  const stops = [...box.querySelectorAll(CONTROLS)].filter((el) => el.getAttribute("tabindex") !== "-1" && usable(el));
+  const at = document.activeElement;
+  const edge = !box.contains(at) || at === (e.shiftKey ? stops[0] : stops.at(-1)) || (e.shiftKey && at === box);
+  if (!edge && stops.length) return;
+  e.preventDefault();
+  ((e.shiftKey ? stops.at(-1) : stops[0]) || box).focus();
+}, true);
+
+// Marks the chosen one of a group of radio buttons or tabs. Only that one is a Tab stop; the
+// arrow keys move within the group.
+function markChosen(group, isOn) {
+  for (const el of group.querySelectorAll('[role="radio"], [role="tab"]')) {
+    const on = isOn(el);
+    el.classList.toggle("on", on);
+    el.setAttribute(el.getAttribute("role") === "tab" ? "aria-selected" : "aria-checked", String(on));
+    el.tabIndex = on ? 0 : -1;
+  }
+}
+document.addEventListener("keydown", (e) => {
+  const at = e.target.closest?.('[role="radio"], [role="tab"]');
+  if (!at || composing(e) || e.altKey || e.ctrlKey || e.metaKey) return;
+  const tabs = at.getAttribute("role") === "tab";
+  const items = [...at.closest('[role="radiogroup"], [role="tablist"]').querySelectorAll('[role="radio"], [role="tab"]')].filter(usable);
+  const i = items.indexOf(at), n = items.length;
+  const to = { ArrowRight: (i + 1) % n, ArrowLeft: (i + n - 1) % n, Home: 0, End: n - 1, ...(!tabs && { ArrowDown: (i + 1) % n, ArrowUp: (i + n - 1) % n }) }[e.key];
+  if (to === undefined) return;
+  e.preventDefault();
+  const key = controlKey(items[to]);
+  items[to].click();
+  // The click may have drawn the group anew.
+  (usable(items[to]) ? items[to] : sameControls(document, key).find(usable))?.focus();
+});
+
+// Not a real link target: the address says which view is open.
+$("#skip").addEventListener("click", (e) => { e.preventDefault(); $("#title").focus(); });
+
+// Hover text for people who don't hover: a control reached with the keyboard shows its title.
+// Screen readers read the title by themselves.
+let keyMove = false;
+document.addEventListener("keydown", (e) => {
+  if (!/^(Tab|Arrow|Home|End)/.test(e.code || e.key)) return;
+  keyMove = true;
+  setTimeout(() => { keyMove = false; });
+}, true);
+function hideTip() {
+  const tip = $("#tip");
+  if (tip.classList.contains("hidden")) return false;
+  tip.classList.add("hidden");
+  return true;
+}
+document.addEventListener("focusin", (e) => {
+  hideTip();
+  if (!keyMove || !e.target.title) return;
+  $("#tip").textContent = e.target.title;
+  $("#tip").classList.remove("hidden");
+  placeTip();
+});
+// Moves along when the focus scrolls its control into view.
+function placeTip() {
+  const tip = $("#tip");
+  if (tip.classList.contains("hidden")) return;
+  const at = document.activeElement.getBoundingClientRect(), size = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(at.left, innerWidth - size.width - 8)) + "px";
+  tip.style.top = (at.bottom + 8 + size.height < innerHeight ? at.bottom + 8 : Math.max(8, at.top - size.height - 8)) + "px";
+}
+document.addEventListener("focusout", hideTip);
+document.addEventListener("scroll", placeTip, true);
+
 // A small in-page dialog (window.confirm may not show in the native window).
 // buttons: [{ label, value, primary?, danger? }]; resolves to the chosen value, or null.
+let answerAsk = null;
 function ask(text, buttons) {
+  // A newer question replaces one that is still open.
+  answerAsk?.(null);
   return new Promise((resolve) => {
-    const box = $("#ask");
-    $("#ask-text").textContent = text;
-    const row = $("#ask-buttons");
+    const box = $("#ask"), words = $("#ask-text"), row = $("#ask-buttons");
+    words.textContent = text;
     row.innerHTML = "";
-    const done = (v) => { box.classList.add("hidden"); document.removeEventListener("keydown", onKey); resolve(v); };
-    const onKey = (e) => { if (e.key === "Escape") done(null); };
+    const done = answerAsk = (v) => { answerAsk = null; closeDialog(box); resolve(v); };
     for (const b of [...buttons, { label: "取消", value: null }]) {
       const el = document.createElement("button");
+      el.type = "button";
       el.className = "btn " + (b.primary ? "primary" : b.danger ? "danger" : "ghost");
       el.textContent = b.label;
       el.onclick = () => done(b.value);
       row.appendChild(el);
     }
-    document.addEventListener("keydown", onKey);
-    box.classList.remove("hidden");
+    // Cancel comes first for the keyboard: a stray Enter changes nothing.
+    openDialog(box, { close: () => done(null), home: () => row.lastElementChild });
+    // A long text scrolls, which needs a Tab stop.
+    words.tabIndex = words.scrollHeight > words.clientHeight ? 0 : -1;
   });
 }
 // Other programs holding models, as "Ollama 占用约 5.2 GiB、LM Studio 占用约 2 GiB".
@@ -41,7 +234,7 @@ function warnText(w) {
     case "stray_engine": return `未托管的 ${w.model_id || "引擎"}（进程 ${w.pid}${w.detail ? "，" + w.detail : ""}）占用约 ${gb(w.bytes)}。`;
     case "stale_engines_stopped": return `已停止上次异常退出后残留的${w.detail || "引擎"}。`;
     case "model_paged_out": return `${w.model_id} 可能在频繁换页，模型文件驻留 ${gb(w.bytes)}，峰值 ${gb(w.limit_bytes)}。建议释放内存后重新加载，或调小上下文。`;
-    case "vram_spilled": return `${w.model_id} 有 ${gb(w.bytes)} 溢出到共享显存（专用显存 ${gb(w.limit_bytes)}），可能大幅降速。建议调小上下文、开启 KV 量化，或减少客户端工具数量。`;
+    case "vram_spilled": return `${w.model_id} 有 ${gb(w.bytes)} 溢出到共享显存（专用显存 ${gb(w.limit_bytes)}），可能大幅降速。建议调小上下文、量化 KV 缓存或减少 GPU 层数，然后重新加载。`;
     default: return w.message;
   }
 }
@@ -69,10 +262,7 @@ document.addEventListener("mousedown", (e) => {
 function applyTheme(t) {
   if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
   else delete document.documentElement.dataset.theme;
-  document.querySelectorAll("#theme button").forEach((b) => {
-    b.classList.toggle("on", b.dataset.theme === t);
-    b.setAttribute("aria-checked", String(b.dataset.theme === t));
-  });
+  markChosen($("#theme"), (b) => b.dataset.theme === t);
   // The native window's frosted background follows the window theme; null means system.
   tauriWin()?.setTheme?.(t === "light" || t === "dark" ? t : null).catch(() => {});
 }
@@ -132,13 +322,18 @@ async function api(path, opts = {}) {
   return data;
 }
 
-function toast(msg, ms = 3200) {
+function showToast(msg, ms = 3200) {
   const t = $("#toast");
   t.textContent = msg;
   t.classList.remove("hidden");
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.add("hidden"), ms);
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => t.classList.add("hidden"), ms);
 }
+// The toast itself is hidden from screen readers. They hear the same words through say(), which
+// uses a region that is always on the page.
+function toast(msg, ms) { showToast(msg, ms); say(msg); }
+// For what went wrong: interrupts what is being read.
+function toastError(msg, ms) { showToast(msg, ms); say(msg, true); }
 
 // Number, size and time formats shared by the views.
 const fmtNum = (n) => (n == null ? "–" : Number(n).toLocaleString("zh-CN"));

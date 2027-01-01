@@ -10,6 +10,16 @@ pub struct GpuMemory {
     pub shared: u64,
 }
 
+/// Dedicated memory left in `budget`, 0 when unknown. The processes' use of all cards counts
+/// together, so with several cards this is too low rather than too high.
+pub(crate) fn free(by_pid: &HashMap<u32, GpuMemory>, budget: u64) -> u64 {
+    let used = by_pid.values().fold(0u64, |sum, m| sum.saturating_add(m.dedicated));
+    if used == 0 {
+        return 0;
+    }
+    budget.saturating_sub(used)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn add_instance(totals: &mut HashMap<u32, GpuMemory>, name: &str, value: i64, shared: bool) {
     let Some((pid, _)) = name.strip_prefix("pid_").and_then(|s| s.split_once("_luid_")) else {
@@ -151,4 +161,12 @@ fn parses_and_sums_adapter_luid_usage() {
     add_adapter_instance(&mut totals, "luid_0xFFFFFFFF_0x00000010_phys_0", 512 << 20);
     add_adapter_instance(&mut totals, "_Total", 20 << 30);
     assert_eq!(totals, HashMap::from([((0, 0x12508), 13 << 30), ((-1, 0x10), 512 << 20)]));
+}
+
+#[test]
+fn free_memory_counts_every_process_and_is_zero_when_unknown() {
+    let used = |gib: &[u64]| gib.iter().enumerate().map(|(i, g)| (i as u32, GpuMemory { dedicated: g << 30, shared: 4 << 30 })).collect();
+    assert_eq!(free(&used(&[8, 3]), 16 << 30), 5 << 30);
+    assert_eq!(free(&used(&[12, 9]), 16 << 30), 0);
+    assert_eq!(free(&HashMap::new(), 16 << 30), 0);
 }

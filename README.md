@@ -211,6 +211,7 @@ LM Studio 的模型目录（`~/.lmstudio/models`、`~/.cache/lm-studio/models`�
 | 另一台电脑的 OpenCode | [连接 LiteLLM](#在另一台电脑使用-opencode)，选择 `litellm/<模型 ID>` 或 `litellm/<模型 ID>:<档位>` |
 | 接收端的多个客户端 | [添加另一台管理器](#接收端也运行管理器)，在接收端分别开启自动同步 |
 | 本机 Open WebUI | 在“连接客户端”的 Open WebUI 卡片中点击“连接”，然后刷新 Open WebUI |
+| 本机 Cindy | 在“连接客户端”的 [Cindy](#cindy) 卡片中点击“连接”，然后重启 Cindy |
 | 本机 OpenCode 2 | 在“连接客户端”的 OpenCode 卡片中点击“连接”，写入后在 OpenCode 的模型列表选择 Local Model Manager 下的模型 |
 | 只支持 Ollama 的工具 | `http://127.0.0.1:11500`（`/api/tags`、`/api/chat`、`/api/generate`、`/api/embed`） |
 | Anthropic 格式的工具 | `http://127.0.0.1:11500`（`/v1/messages`，引擎本身要支持） |
@@ -337,6 +338,14 @@ opencode models
 自动同步维护网关地址和可识别的推理档位。模型列表由 Open WebUI 自行获取，新增模型后刷新网页即可。若手动删除连接、停用连接或密钥不匹配，管理器会暂停自动写入。使用 Docker、远程部署或不支持的数据库时，请在 Open WebUI 的外部连接中手动添加 OpenAI 兼容地址。本机默认地址为 `http://127.0.0.1:11500/v1`。Docker 或其他设备通过家庭网络访问时，使用共享卡片上的 OpenAI 地址和共享密钥。
 
 Open WebUI 可安装[会话模式过滤器](tools/open-webui/README.md)，按管理器连接自动覆盖当前和以后新增的模型。默认纯对话保留已启用的记忆功能。使用工具模式前需要连接机器并选择工作目录。若变更网关地址，还需调整过滤器的 `MANAGER_URLS`。
+
+### Cindy
+
+管理器自动查找本机 Cindy 的数据库（`cindy-*.db`），在它的自定义服务商里添加或更新一项“Local Model Manager”，供 Pi、Codex 和 Claude Code 三种运行时使用。同步内容是网关地址、模型列表、实际的上下文容量、你设置过的输出上限、图片和工具能力，以及推理档位。其他服务商和对话保持原样。Cindy 重启后读取新的列表。
+
+每个 Cindy 账号有自己的数据库，离线使用时另有一个。找到多个时请选择要连接的一个。以后登录别的账号会多出一个数据库，这时自动同步会暂停，请先关闭自动同步再重新选择，或在 `config.toml` 顶层用 `cindy_db` 写明绝对路径。
+
+启用网关鉴权时，管理器不会把密钥写进 Cindy，请在 Cindy 的服务商设置里填写。如果你在 Cindy 里修改或删除了这一项，自动同步会暂停，不会改回去。关闭自动同步只是停止更新，要彻底断开，请在卡片上点“从 Cindy 移除”：只删除管理器写的这一项，并关闭自动同步。更新或移除你在 Cindy 里改过的那一项之前，管理器会先备份，每个数据库留最近 5 份，点“恢复改过的配置”可以换回最近一份。
 
 ### OpenCode 2
 
