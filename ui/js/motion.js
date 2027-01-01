@@ -212,7 +212,10 @@ const Motion = (() => {
       { clipPath: ringOnly(el), opacity: 1, translate: "0 0", offset: 0.7 },
       { clipPath: ringOnly(el), opacity: 0, translate: "0 30px" },
     ], { duration: 300, easing: "cubic-bezier(.5,0,.7,.5)" });
-    el.rolling.onfinish = () => { el.rolling = null; el.classList.add("hidden"); };
+    const move = el.rolling;
+    const gone = () => { if (el.rolling !== move) return; el.rolling = null; el.classList.add("hidden"); };
+    move.onfinish = gone;
+    setTimeout(gone, 450);
   }
   function pulse(el) {
     if (!still()) el.animate([{ scale: 1 }, { scale: "1.02 1.05" }, { scale: 1 }], { duration: 560, easing: LIVELY });

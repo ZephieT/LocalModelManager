@@ -177,7 +177,7 @@ function watchCard(card) {
     if (run.cardInView === e.isIntersecting || $("#view-models").classList.contains("hidden")) return;
     run.cardInView = e.isIntersecting;
     drawRun();
-  }, { root: $("#view-models"), rootMargin: "-70px 0px 0px" });
+  }, { rootMargin: "-70px 0px 0px" });
   run.eye.observe(card);
 }
 

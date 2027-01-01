@@ -118,6 +118,9 @@ function versionOf(m) {
 }
 const versionText = (m) => { const [format, quant] = versionOf(m); return `${esc(format)}${quant ? ` <em>${esc(quant)}</em>` : ""}`; };
 const abilities = (m) => [(m.mmproj || m.remote_capabilities?.vision) && "视觉", m.embedding && "嵌入", m.draft_candidates?.length && "草稿可用"].filter(Boolean);
+// Two downloads can carry the same name and version, say a model and somebody's variant of it. Their ID tells them apart.
+const labelOf = (m) => [m.display_name || m.id, ...versionOf(m)].join(" ");
+const twinId = (m) => (m.display_name && models.some((x) => x !== m && !x.is_draft && labelOf(x) === labelOf(m)) ? `<span class="caps">${esc(m.id)}</span>` : "");
 const caps = (m) => { const list = abilities(m); return list.length ? `<span class="caps"${m.embedding ? ' title="把文字转成向量，给知识库检索用，不能聊天"' : ""}>${list.join(" ")}</span>` : ""; };
 const sourceOf = (m) => [m.repo || m.source, m.gguf?.size_label, ...(m.engines || [])].filter(Boolean).join("\n");
 const pinMark = (m) => (m.pinned ? `<span class="mark" title="已钉住，不会自动卸载">${icon("pin")}<span class="sr-only">已钉住</span></span>` : "");
@@ -199,9 +202,9 @@ function midCard(m) {
   const stop = blocked(m), slow = slowedBy(m), speed = usualSpeed(m);
   const spare = budgetOf(m) - memoryOf(m);
   const note = isUp(m) ? stateOf(m) : stop ? `<span class="tight">${stop.text}</span>` : fitNote(m)
-    || (slow ? `<span class="tight">最近几次慢了 ${slow}%</span>` : usedAt(m) ? `${lastUsed(m)}用过` : fitOf(m)?.level === "fits" && spare > 0 ? `放得下，还剩 ${gib(spare)} GiB` : "");
+    || (slow ? `<span class="tight">最近几次慢了 ${slow}%</span>` : usedAt(m) ? `${lastUsed(m)}用过` : fitOf(m)?.level === "fits" && spare > 0 ? `还剩 ${gib(spare)} GiB` : "");
   return `<article class="mid hued model" role="listitem" data-key="m-${esc(m.id)}" data-model="${esc(m.id)}" style="--h:${hue(m)}">
-    <header><h3 title="${esc(m.display_name || m.id)}\n${esc(sourceOf(m))}">${nameText(m)}</h3>${pinMark(m)}</header><p class="what">${versionText(m)}${caps(m)}</p>
+    <header><h3 title="${esc(m.display_name || m.id)}\n${esc(sourceOf(m))}">${nameText(m)}</h3>${pinMark(m)}</header><p class="what">${versionText(m)}${twinId(m) || caps(m)}</p>
     ${speed ? `<div class="meter"><span>速度</span><div class="track" aria-hidden="true"><div style="width:${((speed / fastest) * 100).toFixed(0)}%"></div></div><b>${fmtTps(speed)}</b><i>tok/s</i></div>` : ""}
     ${m.external ? "" : `<div class="meter mem-meter"><span>内存</span>${memoryTrack(m)}<b>${gib(memoryOf(m))}</b><i>GiB</i></div>`}
     ${slow && !stop ? curveSvg(facts.recent.get(m.id).slice(-24)) : ""}${residencyLine(m)}
@@ -233,9 +236,9 @@ function rowDetail(m) {
 }
 function tableRow(m, above) {
   const stop = blocked(m), open = board.open === m.id, name = m.display_name || m.id;
-  const same = board.sort === "name" && above && (above.display_name || above.id) === name && !isUp(m);
+  const same = board.sort === "name" && above && (above.display_name || above.id) === name && !isUp(m) && board.open !== above.id && !twinId(m);
   const speed = usualSpeed(m), slow = slowedBy(m);
-  const head = `<div class="n" role="rowheader"><button type="button" data-unfold="${esc(m.id)}" aria-expanded="${open}" title="${esc(name)}\n${esc(sourceOf(m))}"><b>${nameText(m)}</b>${same ? "" : caps(m)}<span class="sr-only">${esc(versionOf(m).join(" "))}</span></button></div>
+  const head = `<div class="n" role="rowheader"><button type="button" data-unfold="${esc(m.id)}" aria-expanded="${open}" title="${esc(name)}\n${esc(sourceOf(m))}"><b>${nameText(m)}</b>${same ? "" : twinId(m) || caps(m)}<span class="sr-only">${esc(versionOf(m).join(" "))}</span></button></div>
     <div class="v" role="cell"><span>${versionText(m)}</span>${pinMark(m)}</div>`;
   const cells = stop ? `<div class="why" role="cell">${stop.text}</div><div class="fix" role="cell">${stop.fix}</div>`
     : `<div class="m" role="cell">${m.external ? "" : `${memoryTrack(m)}<b>${gib(memoryOf(m))}</b>`}</div>
@@ -248,8 +251,8 @@ function table(list, title) {
   const rest = list.filter(blocked).sort(ORDER.name);
   const heads = COLUMNS.map(([key, label, cls]) => `<div class="${cls}" role="columnheader"${key ? ` aria-sort="${board.sort !== key ? "none" : key === "name" || key === "memory" ? "ascending" : "descending"}"` : ""}>${key ? `<button type="button" data-order="${key}" class="${board.sort === key ? "on" : ""}">${key === "name" ? title : label}</button>` : label}</div>`).join("");
   return (fine.length ? `<div class="list-all" role="table" aria-label="${title}" data-key="all"><div class="it heads" role="row">${heads}<div role="columnheader"><span class="sr-only">操作</span></div></div>
-      <div class="rows" role="rowgroup">${fine.map((m, i) => tableRow(m, fine[i - 1])).join("")}</div></div>` : "")
-    + (rest.length ? `<div class="list-all cant" data-key="rest"><h3 id="cant-title">暂时用不了</h3><div role="table" aria-labelledby="cant-title"><div class="rows" role="rowgroup">${rest.map((m, i) => tableRow(m, rest[i - 1])).join("")}</div></div></div>` : "");
+      <div class="lines" role="rowgroup">${fine.map((m, i) => tableRow(m, fine[i - 1])).join("")}</div></div>` : "")
+    + (rest.length ? `<div class="list-all cant" data-key="rest"><h3 id="cant-title">暂时用不了</h3><div role="table" aria-labelledby="cant-title"><div class="lines" role="rowgroup">${rest.map((m, i) => tableRow(m, rest[i - 1])).join("")}</div></div></div>` : "");
 }
 const cardList = (title, list, few) => (list.length ? `${title ? `<h3 class="section-title">${title}</h3>` : ""}<div class="mids ${few ? "few" : ""}" role="list"${title ? ` aria-label="${title}"` : ""} data-key="cards">${list.map(midCard).join("")}</div>` : "");
 
@@ -322,7 +325,7 @@ function drawBoard(list, query) {
 $("#models").addEventListener("click", (e) => {
   const order = e.target.closest("[data-order]");
   if (order) { board.sort = order.dataset.order; return renderModels(); }
-  const row = e.target.closest(".rows .it");
+  const row = e.target.closest(".lines .it");
   if (!row || e.target.closest("button:not([data-unfold]), a, .open")) return;
   board.open = board.open === row.dataset.model ? null : row.dataset.model;
   renderModels();
