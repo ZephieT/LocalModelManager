@@ -25,14 +25,14 @@ async function renderDesktopCard() {
   const locked = shell.autostart === null || (blocked && !shell.autostart);
   card.innerHTML = `<h3>桌面应用</h3>
     <div class="desktop-options">
-      <label><input type="checkbox" id="desktop-autostart" ${shell.autostart ? "checked" : ""} ${locked ? "disabled" : ""}> 登录时自动启动</label>
+      <div class="setting"><label class="switch-row"><input type="checkbox" class="switch" id="desktop-autostart" ${shell.autostart ? "checked" : ""} ${locked ? "disabled" : ""}> 登录时自动启动</label>
       <p class="small muted">${esc(blocked ? AUTOSTART_TEXT[blocked] || AUTOSTART_TEXT.failed
         : shell.autostart === null ? "读不到系统的登录项，暂时不能修改。"
-        : "启动后不弹出窗口，也不加载模型。要用时点菜单栏或任务栏里的图标。")}</p>
-      <label><input type="checkbox" id="notify-failures" ${shell.notifications ? "" : "disabled"}> 模型加载失败或出错时通知我</label>
-      <label><input type="checkbox" id="notify-tuning" ${shell.notifications ? "" : "disabled"}> 测速和自动调参完成时通知我</label>
+        : "启动后不弹出窗口，也不加载模型。要用时点菜单栏或任务栏里的图标。")}</p></div>
+      <div class="setting"><label class="switch-row"><input type="checkbox" class="switch" id="notify-failures" ${shell.notifications ? "" : "disabled"}> 模型加载失败或出错时通知我</label></div>
+      <div class="setting"><label class="switch-row"><input type="checkbox" class="switch" id="notify-tuning" ${shell.notifications ? "" : "disabled"}> 测速和自动调参完成时通知我</label>
       <p class="small muted">${shell.notifications ? "只在你没看着这个窗口时通知。收不到的话，请到系统的通知设置里允许本应用。"
-        : "这个窗口连着另外运行的后台程序，不会发通知。"}</p>
+        : "这个窗口连着另外运行的后台程序，不会发通知。"}</p></div>
     </div>`;
   card.hidden = false;
   syncDesktopCard();

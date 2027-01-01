@@ -64,8 +64,8 @@ function renderFolders({ folders }) {
   const automatic = folders.filter(f => !["app", "folder"].includes(f.source));
   setHtml($("#folder-list"), manual.length ? `<div class="card folder-card">
     <div class="row between"><h3>扫描目录</h3><a href="#models">查看模型</a></div>
-    ${manual.map(folderRow).join("")}</div>` : "", () => folderInput);
-  setHtml($("#folder-defaults"), automatic.map(folderRow).join(""));
+    ${manual.map((f) => folderRow(f)).join("")}</div>` : "", () => folderInput);
+  setHtml($("#folder-defaults"), automatic.map((f) => folderRow(f)).join(""));
 }
 
 async function refreshFolders() {

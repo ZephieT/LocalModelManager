@@ -88,7 +88,7 @@ function renderProgram(program, servers) {
   const configured = url && servers.find(s => s.base_url.replace(/\/$/, "") === url);
   const state = configured?.service_status || program.service_status;
   const card = document.createElement("div");
-  card.className = "card engine-row";
+  card.className = "engine-row";
   const port = url && new URL(url).port;
   let hint = "可添加为本机引擎";
   if (url) {
@@ -98,7 +98,7 @@ function renderProgram(program, servers) {
     else if (state === "online") hint = `${source}，默认端口 ${port} 检测到兼容服务`;
     else hint = `${source}，默认端口 ${port} ${summary}`;
   }
-  card.innerHTML = `<div style="flex:1;min-width:0">
+  card.innerHTML = `<span class="dot ${state === "online" ? "ready" : ""}"></span><div class="engine-main">
       <b>${esc(program.name)}</b> <span class="small muted">${esc(hint)}</span>
       <div class="small muted mono ellipsis" title="${esc(program.path)}">${esc(program.path)}</div>
     </div>`;
@@ -143,13 +143,13 @@ function renderConnection(s) {
     ? `${s.lmm_catalog ? `<button class="btn small" data-remote-edit="${esc(s.name)}" data-url="${esc(s.base_url)}" aria-label="重新连接 ${esc(s.name)}">重新连接</button>` : ""}
        <button class="btn small danger" data-remote-del="${esc(s.name)}" aria-label="删除 ${esc(s.name)}">删除</button>`
     : `<span class="small muted">${s.source === "auto" ? "自动检测" : "配置文件"}</span>`;
-  return `<div class="card engine-row">
+  return `<div class="engine-row">
       <span class="dot ${online ? "ready" : "failed"}"></span>
-      <div style="flex:1;min-width:0"><b>${esc(s.name)}</b> <span class="muted small mono">${esc(s.base_url)}</span>${s.has_key ? ' <span class="tag">有密钥</span>' : ""}
+      <div class="engine-main"><b>${esc(s.name)}</b> <span class="muted small mono">${esc(s.base_url)}</span>${s.has_key ? ' <span class="tag">有密钥</span>' : ""}
         <div class="small muted ellipsis">${esc(summary)}</div>
         ${s.lmm_catalog ? `<div class="small muted">${online ? "自动同步共享模型和推理档位" : s.service_status === "auth_required" ? "请重新连接并输入新的共享密钥" : "恢复连接后自动同步"}</div>` : ""}
         ${online && s.compatibility === "newer" ? `<div class="small warn-line" data-remote-newer>对方的管理器版本较新，部分新功能可能用不了。两边都更新到最新版效果最好。</div>` : ""}</div>
-      ${source}</div>`;
+      <div class="row engine-acts">${source}</div></div>`;
 }
 
 // What the last check found: { at, rows: { engine id: row } }. Kept until the page is reloaded.
@@ -215,22 +215,23 @@ async function renderEngines() {
     const apis = (e.api || []).map((a) => API_NAMES[a] || a);
     const info = [e.id, e.path, e.version, apis.join("、")].filter(Boolean).join("\n");
     const state = e.installed ? formats.join("、") : e.supported_here ? "未找到程序" : "本机不支持";
-    return `<div class="card engine-row">
-      <span class="dot ${e.installed ? "ready" : e.supported_here ? "" : "failed"}"></span>
+    return `<div class="engine-row">
+      <span class="dot ${e.installed ? "ready" : ""}"></span>
       <div class="row engine-info" title="${esc(info)}">
         <b tabindex="0" title="${esc(info)}">${esc(e.name)}</b>
         <span class="muted">${esc(state)}</span>
         ${user ? '<span class="tag">自定义</span>' : ""}
+        ${e.path ? `<span class="small muted mono ellipsis">${esc(e.path)}</span>` : ""}
       </div>
-      <div class="row" style="flex:none">
-        ${!user && e.supported_here ? `<button class="btn small ${e.installed ? "" : "primary"}" data-eng-path="${esc(e.id)}" aria-expanded="false" aria-label="设置路径 ${esc(e.name)}">设置路径</button>` : ""}
+      <div class="row engine-acts">
+        ${!user && e.supported_here ? `<button class="btn small" data-eng-path="${esc(e.id)}" aria-expanded="false" aria-label="设置路径 ${esc(e.name)}">设置路径</button>` : ""}
         <button class="btn small" data-eng-edit="${esc(e.id)}" aria-label="${user ? "修改" : "自定义"} ${esc(e.name)}">${user ? "修改" : "自定义"}</button>
         ${user ? `<button class="btn small danger" data-eng-del="${esc(e.id)}" aria-label="删除 ${esc(e.name)}">删除</button>` : ""}
       </div>
       <div class="row small engine-update hidden" data-eng-update="${esc(e.id)}" data-version="${esc(e.version || "")}"></div></div>`;
   }).join("");
   // "Add" is in the bar at the top, for when the engine itself is gone.
-  keepFocus($("#engines"), () => { $("#engines").innerHTML = rows || `<p class="muted">暂无引擎</p>`; }, () => $("#add-engine"));
+  keepFocus($("#engines"), () => { $("#engines").innerHTML = `<div class="card rows">${rows || `<p class="muted">暂无引擎</p>`}</div>`; }, () => $("#add-engine"));
   $("#engine-updates").classList.toggle("hidden", !(r.installed || []).some((e) => e.releases));
   renderEngineUpdates();
   const servers = rem.servers || [];
@@ -238,7 +239,10 @@ async function renderEngines() {
   const list = $("#discovered");
   keepFocus(list, () => {
     list.innerHTML = programs.length ? '<h3 aria-level="2">本机发现的其他程序</h3>' : "";
-    for (const program of programs) list.append(renderProgram(program, servers));
+    const card = document.createElement("div");
+    card.className = "card rows";
+    card.append(...programs.map((program) => renderProgram(program, servers)));
+    if (programs.length) list.append(card);
   }, () => $("#add-engine"));
   renderRemotes(rem);
 }
@@ -250,8 +254,8 @@ function renderRemotes({ servers = [], found = [] }) {
   const panel = $("#remotes");
   const html = connections.length
     ? connections.map(renderConnection).join("")
-    : `<p class="muted">暂无连接</p>`;
-  setHtml(panel, html, () => $("#add-engine"));
+    : `<p class="muted">暂无连接。想用别的电脑或程序提供的模型，点「添加引擎」，选「外部服务」。</p>`;
+  setHtml(panel, `<div class="card rows">${html}</div>`, () => $("#add-engine"));
   panel.hasPeers = servers.some(s => s.lmm_catalog);
 }
 
@@ -421,10 +425,16 @@ function wzRender() {
   const box = $("#wizard-box");
   const html = `<header class="wz-head"><h2 id="wz-title">${title}</h2><button type="button" class="btn ghost" data-wz="close">关闭</button></header>
     ${wzSteps()}<div class="wz-body">${body}</div>`;
+  // The buttons, and why they can't be used, stay in view while a long form scrolls.
+  const draw = () => { box.innerHTML = html; box.append(...box.querySelectorAll(".wz-body > :is(.wz-error, .wz-foot)")); };
   if (moved) {
-    box.innerHTML = html;
+    draw();
     $("#wz-now").focus();
-  } else keepFocus(box, () => { box.innerHTML = html; }, () => box);
+  } else {
+    const top = $(".wz-body", box)?.scrollTop;
+    keepFocus(box, draw, () => box);
+    if (top) $(".wz-body", box).scrollTop = top;
+  }
   wzBind();
 }
 
@@ -432,10 +442,9 @@ function wzStep1() {
   if (wz.error) return `<p class="bad">${esc(wz.error)}</p>`;
   if (!wz.presets.length) return `<p class="muted">正在读取…</p>`;
   return `<div class="preset-grid">${wz.presets.map((p) => {
-    const hint = [p.description, p.install_hint].filter(Boolean).join("\n");
-    return `<button class="preset inset ${p.supported_here ? "" : "dim"}" data-preset="${esc(p.id)}" title="${esc(hint)}">
-      <b>${esc(p.kind === "remote" ? "外部服务" : p.name)}</b>
-      ${p.supported_here ? "" : '<span class="bad">本机不支持</span>'}
+    return `<button class="preset inset ${p.supported_here ? "" : "dim"}" data-preset="${esc(p.id)}"${p.install_hint ? ` title="${esc(p.install_hint)}"` : ""}>
+      <b>${esc(p.kind === "remote" ? "外部服务" : p.name)}${p.supported_here ? "" : ' <span class="tag">本机不支持</span>'}</b>
+      ${p.description ? `<span class="small muted">${esc(p.description)}</span>` : ""}
     </button>`;
   }).join("")}</div>`;
 }
@@ -469,9 +478,9 @@ function wzStep2() {
     <details class="wz-adv" ${wz.tomlDirty ? "open" : ""}><summary title="格式见 docs/ENGINES.md">引擎描述文件（TOML）</summary>
       <textarea class="field mono" id="wz-toml" aria-label="引擎描述文件（TOML）" aria-describedby="wz-toml-msg" rows="14" spellcheck="false">${esc(wz.toml)}</textarea>
       <div class="row"><button class="btn small" data-wz="check-toml">检查</button><span id="wz-toml-msg" class="small muted" role="status"></span></div></details>
+    ${wz.composeError ? `<p class="bad small wz-error">${esc(engineErrorText(wz.composeError))} <span class="muted">${esc(wz.composeError)}</span></p>` : ""}
     <footer class="wz-foot">${wz.editId || wz.builtin ? "" : `<button class="btn" data-wz="back">上一步</button>`}<span style="flex:1"></span>
-      <button class="btn primary" data-wz="next" ${wz.composeError ? "disabled" : ""}>下一步</button></footer>
-    ${wz.composeError ? `<p class="bad small">${esc(engineErrorText(wz.composeError))} <span class="muted">${esc(wz.composeError)}</span></p>` : ""}`;
+      <button class="btn primary" data-wz="next" ${wz.composeError ? "disabled" : ""}>下一步</button></footer>`;
 }
 
 function wzModels() {
@@ -503,7 +512,7 @@ function wzStep3() {
   return `<div class="row"><select class="field" id="wz-model" aria-label="试启动用的模型" style="flex:1;min-width:220px">
       <option value="">只检查程序，不加载模型</option>
       ${list.map((m) => `<option value="${esc(m.id)}" ${m.id === wz.model ? "selected" : ""}>${esc(m.display_name || m.id)}（${gb(m.size_bytes)}）</option>`).join("")}
-    </select><button class="btn primary" data-wz="test" ${t?.status === "running" ? "disabled" : ""}>${t ? "再试一次" : "开始试启动"}</button></div>
+    </select><button class="btn ${t?.status === "done" ? "" : "primary"}" data-wz="test" ${t?.status === "running" ? "disabled" : ""}>${t ? "再试一次" : "开始试启动"}</button></div>
     ${list.length ? "" : `<p class="small muted">暂无匹配的模型</p>`}
     <p class="muted">试启动会运行指定程序。所选模型会临时占用内存，测试后自动卸载。</p>
     ${result}

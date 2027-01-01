@@ -136,6 +136,8 @@ function refreshOnboarding() {
     const done = onbStepDone(step);
     next.textContent = done ? "下一步" : "跳过这一步";
     next.classList.toggle("primary", done);
+    // Without a model, adding a folder is what moves this step on.
+    if (step === 2) $("form [type=submit]", onbBox).classList.toggle("primary", !done);
   }
   if (step === 1) drawOnbEngines();
   if (step === 2) drawOnbPlaces();

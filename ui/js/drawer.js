@@ -37,7 +37,7 @@ function showTab(t) {
   $("#d-body").scrollTop = 0;
   markChosen($(".tabs"), (b) => b.dataset.tab === t);
   $("#d-body").setAttribute("aria-labelledby", "tab-" + t);
-  $("#drawer-panel").classList.toggle("wide", t === "monitor" || t === "tune");
+  $("#drawer-panel").classList.toggle("wide", ["monitor", "tune", "logs"].includes(t));
   if (t === "monitor") renderMonitor();
   if (t === "test") renderTestChat();
   if (t === "params") renderParams();
@@ -213,7 +213,7 @@ function currentCard(d, schema) {
         ${unres.length ? `<br>${esc(unres.join("、"))} 无法解析，保留原值。` : ""}</div>`
     : "";
   const script = eff?.script_path
-    ? `<div class="notice small row between" style="gap:8px"><span>未设置的参数取自 <span class="mono">${esc(eff.script_path)}</span></span>
+    ? `<div class="notice small row between"><span>未设置的参数取自 <span class="mono">${esc(eff.script_path)}</span></span>
         <button class="btn small" id="script-forget" type="button">不再读取</button></div>`
     : "";
   return `<div class="card current">
@@ -225,14 +225,14 @@ function currentCard(d, schema) {
         </div>
       </details>
       ${imported}
-      <div class="row" style="margin-top:10px;flex-wrap:wrap">
+      <div class="row import-row">
         <button class="btn small" id="imp-scan" type="button">从进程读取</button>
         <button class="btn small" id="imp-open" type="button" aria-expanded="false" aria-controls="imp-box">从启动脚本导入</button>
       </div>
       <div id="imp-box" hidden>
         <input class="field mono" id="imp-path" aria-label="脚本路径" placeholder="脚本路径，例如 ~/bin/start-model">
         <textarea class="field mono" id="imp-text" rows="5" aria-label="启动命令或脚本" placeholder="粘贴启动命令或脚本"></textarea>
-        <div class="row" style="margin-top:8px;flex-wrap:wrap">
+        <div class="row import-row">
           <label class="btn small filebtn">选择脚本文件<input type="file" id="imp-file" class="sr-only"></label>
           <button class="btn small primary" id="imp-go" type="button">读取参数</button>
         </div>
@@ -362,7 +362,7 @@ function renderParams() {
     </form>
     <details class="command"><summary>启动命令</summary><pre class="code" id="cmd">…</pre></details>
     <div id="est"></div>
-    <div class="row" style="margin-top:14px">
+    <div class="row save-bar">
       ${inst ? "" : '<button class="btn" id="load-once" title="按上面的加载参数运行，不保存设置">仅本次加载</button>'}
       <button class="btn" id="save">保存</button>
       <button class="btn primary" id="save-load">${inst ? "保存并重新加载" : "保存并加载"}</button>
@@ -397,6 +397,9 @@ function renderParams() {
         const warning = document.createElement("div");
         warning.className = "warn-line";
         warning.textContent = gpuHint(r.gpu);
+        const fixes = document.createElement("div");
+        fixes.className = "row";
+        warning.append(fixes);
         $("#est").append(warning);
         const ctxInput = form.elements.p_ctx_size;
         // The advice holds for the context shown now. An automatic one would grow into the
@@ -417,7 +420,7 @@ function renderParams() {
             keepContext();
             preview();
           };
-          warning.append(" ", applyCache);
+          fixes.append(applyCache);
         }
         if (ctxInput && r.gpu.suggested_ctx) {
           const applyCtx = document.createElement("button");
@@ -425,7 +428,7 @@ function renderParams() {
           applyCtx.className = "btn small";
           applyCtx.textContent = `上下文设为 ${fmtNum(r.gpu.suggested_ctx)}`;
           applyCtx.onclick = () => { ctxInput.value = r.gpu.suggested_ctx; preview(); };
-          warning.append(" ", applyCtx);
+          fixes.append(applyCtx);
         }
         const input = form.elements.p_gpu_layers;
         if (input && r.gpu.suggested_layers < r.gpu.layers) {
@@ -434,7 +437,7 @@ function renderParams() {
           apply.className = "btn small";
           apply.textContent = "填入建议层数";
           apply.onclick = () => { input.value = r.gpu.suggested_layers; keepContext(); preview(); };
-          warning.append(" ", apply);
+          fixes.append(apply);
         }
       }
       if (slot?.warn && !inst) {
