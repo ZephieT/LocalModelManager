@@ -112,7 +112,7 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 .search .field { height: 36px; border-radius: 18px; width: 220px; padding: 0 16px 0 36px; background: none; }
 /* The page scrolls under the title and the glass, and fades out before it meets the title. */
 .view { flex: 1; overflow: auto; padding: 76px 28px 32px; scroll-padding: 76px 0 24px; scrollbar-width: thin; scrollbar-color: var(--fill-2) transparent;
-  -webkit-mask-image: linear-gradient(transparent 48px, #000 66px); mask-image: linear-gradient(transparent 48px, #000 66px); }
+  -webkit-mask-image: linear-gradient(transparent 55px, #000 68px); mask-image: linear-gradient(transparent 55px, #000 68px); }
 .barred .view { padding-bottom: 124px; scroll-padding-bottom: 104px; }
 /* On macOS the window buttons sit over the side bar. Everything along the top moves the window. */
 .dragstrip { display: none; }
