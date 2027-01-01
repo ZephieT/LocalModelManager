@@ -17,22 +17,24 @@ function renderTune() {
     return;
   }
   $("#d-body").innerHTML = `
-    <div class="row">
+    <div class="card row">
       <button class="btn" id="bench">开始测速</button>
       <span class="muted" id="bench-hint">测速需加载模型</span>
     </div>
+    <div class="card">
     <h4 aria-level="3">调参目标</h4>
-    <div class="row">
-      <select class="glass-input" id="goal" aria-label="调参目标">${Object.entries(GOALS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+    <div class="row tune-form">
+      <select class="field" id="goal" aria-label="调参目标">${Object.entries(GOALS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
       <span class="tune-count"><label for="trials">最多尝试</label>
-        <input class="glass-input" type="number" id="trials" value="10" min="2" max="40" style="width:80px"><span>组</span></span>
+        <input class="field" type="number" id="trials" value="10" min="2" max="40"><span>组</span></span>
       <span class="tune-count"><label for="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。">每组最多测</label>
-      <input class="glass-input" type="number" id="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。" value="3" min="1" max="5" style="width:70px"><span>次</span></span>
+      <input class="field" type="number" id="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。" value="3" min="1" max="5"><span>次</span></span>
       <button class="btn primary" id="tune" title="反复加载模型并测速，手动采用结果">开始调参</button>
     </div>
     <p class="muted" id="tune-hint">调参前请卸载模型</p>
     <p class="muted" id="tune-other" hidden></p>
-    <div id="job" style="margin-top:14px"></div>
+    </div>
+    <div id="job"></div>
     <p class="sr-only" id="tune-said" role="status"></p>
     <div id="tune-history"></div>`;
   tuneButtons();
@@ -121,9 +123,9 @@ async function followJob(id, model, run) {
   tuneButtons();
   const mine = model === current;
   if (mine) {
-    $("#job").innerHTML = `<div class="glass-inset panel" id="tune-progress">
+    $("#job").innerHTML = `<div class="inset panel" id="tune-progress">
         <div class="row between tune-now"><span id="tune-step">开始…</span><button class="btn small" id="tune-cancel">取消</button></div>
-        <div class="bar" id="tune-meter" role="progressbar" aria-label="调参进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="margin-top:10px"><div id="tune-bar"></div></div>
+        <div class="bar" id="tune-meter" role="progressbar" aria-label="调参进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="tune-bar"></div></div>
       </div><div id="tune-trials"></div>`;
     // Starting disabled the button that had the focus.
     if (adrift() && ["bench", "tune"].includes(lastFocus?.id)) $("#tune-cancel").focus();
@@ -232,6 +234,7 @@ function benchHtml(r) {
 function trialTable(r, baseName) {
   const context = r.goal === "context";
   const base = context ? null : r.trials?.[0]?.bench;
+  const gap = base ? ' <span class="diff"></span>' : "";
   const vram = r.trials.some((t) => t.bench?.peak_vram_bytes);
   const rows = r.trials.map((t, i) => {
     const name = esc(paramText(r.engine?.id, t.changed) || baseName) + (i === r.best_index ? ` <span class="pill ok">最好</span>` : "");
@@ -241,17 +244,18 @@ function trialTable(r, baseName) {
       const more = String(t.error || "").includes("\n") ? `<details class="small"><summary>${why}</summary><pre class="fail-log" tabindex="0" role="group" aria-label="引擎输出">${esc(logText(t.error))}</pre></details>` : why;
       return `<tr><td>${name}</td><td colspan="${vram ? 4 : 3}" class="muted tune-error">${more}</td></tr>`;
     }
-    const diff = (text) => (base && i > 0 ? ` <span class="muted">${text}</span>` : "");
+    // The first row keeps the same room, so the figures stay in line.
+    const diff = (text) => (base ? ` <span class="muted diff">${i > 0 ? text : ""}</span>` : "");
     const runs = (b.runs || []).map((x) => fmtTps(x.decode_tps)).join("、");
     const spill = b.peak_shared_vram_bytes >= 1024 ** 3
       ? ` <span class="pill bad" title="超过专用显存，溢出到 Windows 共享显存">溢出 ${gb(b.peak_shared_vram_bytes)}<span class="sr-only">，超过专用显存，溢出到 Windows 共享显存</span></span>`
       : "";
     return `<tr${i === r.best_index ? ' class="live"' : ""}><td>${name}</td>
-      <td title="各次：${runs} token/秒">${fmtTps(b.decode_tps)}${(b.runs || []).length > 1 ? `<span class="sr-only">（各次：${runs}）</span>` : ""}${diff(faster(times(b.decode_tps, base?.decode_tps)))}</td>
-      <td>${fmtMs(b.ttft_ms)}${diff(shorter(times(b.ttft_ms, base?.ttft_ms)))}</td>
-      <td>${gb(b.peak_memory_bytes)}</td>${vram ? `<td>${gb(b.peak_vram_bytes)}${spill}</td>` : ""}</tr>`;
+      <td class="n" title="各次：${runs} token/秒">${fmtTps(b.decode_tps)}${(b.runs || []).length > 1 ? `<span class="sr-only">（各次：${runs}）</span>` : ""}${diff(faster(times(b.decode_tps, base?.decode_tps)))}</td>
+      <td class="n">${fmtMs(b.ttft_ms)}${diff(shorter(times(b.ttft_ms, base?.ttft_ms)))}</td>
+      <td class="n">${gb(b.peak_memory_bytes)}</td>${vram ? `<td class="n">${gb(b.peak_vram_bytes)}${spill}</td>` : ""}</tr>`;
   }).join("");
-  return `<div class="mon-table tune-table"><table aria-label="各组参数的测速结果"><thead><tr><th scope="col">参数</th><th scope="col">生成速度（token/秒）</th><th scope="col">首个 token</th><th scope="col">峰值内存</th>${vram ? '<th scope="col">峰值显存</th>' : ""}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  return `<div class="mon-table tune-table"><table aria-label="各组参数的测速结果"><thead><tr>${tableHead("参数", { n: `生成速度（token/秒）${gap}` }, { n: `首个 token${gap}` }, { n: "峰值内存" }, ...(vram ? [{ n: "峰值显存" }] : []))}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 // The outcome in one sentence. `now` is "现在" for a fresh result, "当时" for an old one.
@@ -285,7 +289,7 @@ function recordHtml(r, now) {
   const adopt = canAdopt(r) && !sameEngine(r)
     ? `<p class="muted">这个结果是用 ${esc(r.engine?.name || r.engine?.id)} 测的，换回这个引擎后才能采用。</p>`
     : canAdopt(r)
-    ? `<div class="row" style="margin:8px 0"><span>${esc(paramText(r.engine?.id, r.trials[r.best_index].changed))}</span><button class="btn primary" data-adopt>采用这组参数</button></div>`
+    ? `<div class="row tune-adopt"><span>${esc(paramText(r.engine?.id, r.trials[r.best_index].changed))}</span><button class="btn primary" data-adopt>采用这组参数</button></div>`
     : "";
   return `<p class="tune-headline">${esc(tuneHeadline(r, now))}</p>${adopt}${r.trials.length ? trialTable(r, `${now}的参数`) : ""}`;
 }
@@ -329,11 +333,11 @@ async function loadTuneHistory() {
     const when = new Date(r.at * 1000).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
     const engine = [r.engine?.name, r.engine?.version].filter(Boolean).join("\n");
     const gain = r.best_index > 0 && r.gain ? ` <span class="muted">${r.goal === "ttft" ? shorter(1 / r.gain) : faster(r.gain)}</span>` : "";
-    return `<tr><td>${when}</td><td>${esc(goal)}${{ cancelled: "（已取消）", interrupted: "（提前结束）" }[r.status] || ""}${gain}</td><td>${fmtTps(best?.decode_tps)}</td><td>${fmtMs(best?.ttft_ms)}</td>
-      <td>${gb(best?.peak_memory_bytes)}</td><td title="${esc(engine)}" class="tune-engine">${esc(r.engine?.version || r.engine?.name || "–")}</td>
+    return `<tr><td>${when}</td><td>${esc(goal)}${{ cancelled: "（已取消）", interrupted: "（提前结束）" }[r.status] || ""}${gain}</td><td class="n">${fmtTps(best?.decode_tps)}</td><td class="n">${fmtMs(best?.ttft_ms)}</td>
+      <td class="n">${gb(best?.peak_memory_bytes)}</td><td title="${esc(engine)}" class="tune-engine">${esc(r.engine?.version || r.engine?.name || "–")}</td>
       <td><button type="button" class="btn small" data-rec="${i}" data-when="${when}" aria-label="详情：${when}" aria-expanded="false">详情</button></td></tr>`;
   };
-  const head = ["时间", "内容", "生成速度（token/秒）", "首个 token", "峰值内存", "引擎版本"].map((name) => `<th scope="col">${name}</th>`).join("");
+  const head = tableHead("时间", "内容", { n: "生成速度（token/秒）" }, { n: "首个 token" }, { n: "峰值内存" }, "引擎版本");
   keepFocus(box, () => {
     box.innerHTML = `<h4 aria-level="3">历史</h4><div class="mon-table"><table aria-label="测速和调参的历史"><thead><tr>${head}<th scope="col"><span class="sr-only">操作</span></th></tr></thead>
     <tbody>${records.map(row).join("")}</tbody></table></div>`;

@@ -17,7 +17,7 @@ function smoothPath(pts) {
 }
 
 // Small trend line for a stat tile. `values` oldest first; nulls are skipped.
-function sparkline(values, color = "var(--accent)") {
+function sparkline(values, color = "var(--t1)") {
   const v = values.filter((x) => x != null && isFinite(x));
   if (v.length < 2) return `<svg class="spark" aria-hidden="true" viewBox="0 0 120 32" preserveAspectRatio="none"></svg>`;
   const max = Math.max(...v) || 1, min = Math.min(0, ...v);
@@ -25,7 +25,7 @@ function sparkline(values, color = "var(--accent)") {
   const line = smoothPath(pts);
   const id = "g" + Math.random().toString(36).slice(2, 8);
   return `<svg class="spark" aria-hidden="true" viewBox="0 0 120 32" preserveAspectRatio="none">
-    <defs><linearGradient id="${id}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:${color};stop-opacity:.35"/><stop offset="1" style="stop-color:${color};stop-opacity:0"/></linearGradient></defs>
+    <defs><linearGradient id="${id}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:${color};stop-opacity:.26"/><stop offset="1" style="stop-color:${color};stop-opacity:0"/></linearGradient></defs>
     <path d="${line} L120,32 L0,32 Z" fill="url(#${id})"/><path d="${line}" fill="none" style="stroke:${color}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>`;
 }
 
@@ -103,50 +103,65 @@ function diagText(diag) {
   }
 }
 
-const tableHead = (...names) => names.map((name) => `<th scope="col">${name}</th>`).join("");
+// Columns of figures are right-aligned with their heading: { n: "输入" }.
+const tableHead = (...names) => names.map((name) => (name.n ? `<th scope="col" class="n">${name.n}</th>` : `<th scope="col">${name}</th>`)).join("");
 // A cell's hover text again, for screen readers only.
 const alsoSaid = (tip) => (tip ? `<span class="sr-only">（${esc(tip.replace(/\n/g, "，"))}）</span>` : "");
 
 // Rows of finished requests, for the monitor and the usage page.
 // `extra(r)` adds cells after the time, `live` holds rows to put first.
 function requestTable(rows, { live = "", extraHead = [], extra = () => "", apiHead = "来源", label = "最近请求" } = {}) {
-  return `<table aria-label="${label}"><tr>${tableHead("时间", ...extraHead, apiHead, "输入", "输出", "首字", "速度", "耗时", "结果")}</tr>${live}${rows.map((r) => {
+  return `<table aria-label="${label}"><tr>${tableHead("时间", ...extraHead, apiHead, ...["输入", "输出", "首字", "速度", "耗时"].map((n) => ({ n })), "结果")}</tr>${live}${rows.map((r) => {
         const tip = promptTooltip(r);
         const toolBadge = r.anatomy?.tools_tokens >= 8000
-          ? ` <span class="tag warn" title="携带 ${fmtNum(r.anatomy.tool_count)} 个工具定义，约 ${fmtNum(r.anatomy.tools_tokens)} token">${fmtNum(r.anatomy.tool_count)} 工具</span>`
+          ? `<span class="tag warn" title="携带 ${fmtNum(r.anatomy.tool_count)} 个工具定义，约 ${fmtNum(r.anatomy.tools_tokens)} token">${fmtNum(r.anatomy.tool_count)} 工具</span> `
           : "";
         return `<tr>
         <td>${whenText(r.started_ms)}${RUN_TAG[r.kind] ? ` <span class="tag">${RUN_TAG[r.kind]}</span>` : ""}</td>${extra(r)}<td>${esc(API_NAME[r.api] || r.api)}${r.stream ? "" : " <span class='muted'>整段</span>"}</td>
-        <td${tip ? ` title="${esc(tip)}"` : ""}>${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}${alsoSaid(tip)}${toolBadge}</td><td>${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
-        <td>${fmtMs(r.ttft_ms)}</td><td><b>${speedCell(r)}</b></td><td>${fmtMs(r.duration_ms)}</td>
+        <td class="n"${tip ? ` title="${esc(tip)}"` : ""}>${toolBadge}${fmtNum(r.prompt_tokens)}${r.approx_prompt ? "<span class='muted' title='引擎没报数（多半是请求中途停止了），按文字长度估算'>≈</span>" : ""}${alsoSaid(tip)}</td><td class="n">${fmtNum(r.completion_tokens)}${r.approx_tokens ? "<span class='muted'>≈</span>" : ""}</td>
+        <td class="n">${fmtMs(r.ttft_ms)}</td><td class="n"><b>${speedCell(r)}</b></td><td class="n">${fmtMs(r.duration_ms)}</td>
         <td>${resultPill(r)}</td></tr>`;
       }).join("")}</table>`;
+}
+
+// The top of a scale: a round number whose half is round as well.
+function roundTop(peak) {
+  const unit = 10 ** Math.floor(Math.log10(peak));
+  return [1, 1.2, 1.6, 2, 3, 4, 5, 6, 8, 10].find((n) => n * unit >= peak * 0.999) * unit;
+}
+
+// A bar chart drawn with boxes instead of a stretched SVG, so the rounded tops and the text keep
+// their shape at any width. bars: { value, tip, name, kind }, a missing one keeps its place empty.
+function barChart(bars, { top, tick, label }) {
+  const lines = [0, 0.5, 1].map((f) => {
+    const bottom = `calc(20px + (100% - 28px) * ${f})`;
+    return `<span class="line-x" style="bottom:${bottom}"></span><span class="ax y" style="bottom:${bottom}">${tick(top * f)}</span>`;
+  }).join("");
+  const boxes = bars.map((b) => (b
+    ? `<div title="${esc(b.tip)}">${b.value == null ? "" : `<i class="${b.kind || ""}" style="height:max(3px,${(b.value / top * 100).toFixed(1)}%)"></i>`}${b.name ? `<span class="ax">${b.name}</span>` : ""}</div>`
+    : "<div></div>")).join("");
+  return `<div class="day-chart" role="img" aria-label="${esc(label)}">${lines}<div class="day-bars">${boxes}</div></div>`;
 }
 
 // Bars for the generation speed of recent requests (oldest left).
 function speedChart(recent) {
   const rs = recent.slice().reverse();
-  const W = 600, H = 150, pad = 4;
   if (!rs.length) return `<div class="chart-empty">暂无数据</div>`;
-  const vals = rs.map((r) => r.gen_tps || 0);
-  const max = Math.max(...vals, 1) * 1.15;
-  const slot = (W - pad) / Math.max(rs.length, 12);
-  const bw = Math.max(4, Math.min(26, slot * 0.62));
-  const tickY = (t) => H - 16 - (t / max) * (H - 30);
-  const ticks = [0, max / 2, max].map((t) => `<g class="tick"><line x1="${pad}" x2="${W}" y1="${tickY(t)}" y2="${tickY(t)}"/></g>`).join("");
-  const labels = [0, max / 2, max].map((t) => `<span class="ax y" style="top:${(tickY(t) - 6).toFixed(0)}px">${fmtTps(t)}</span>`).join("");
-  const bars = rs.map((r, i) => {
-    const h = Math.max(2, ((r.gen_tps || 0) / max) * (H - 30));
-    const x = pad + i * slot + (slot - bw) / 2;
-    const cls = r.error ? "bad" : r.aborted ? "stopped" : r.gen_tps == null ? "none" : "ok";
-    const tip = `${whenText(r.started_ms)} ${API_NAME[r.api] || r.api}\n${r.error ? "出错：" + r.error : r.aborted ? "已停止" : "完成"}\n生成 ${fmtTps(r.gen_tps)} tok/s\n输出 ${fmtNum(r.completion_tokens)} token`;
-    return `<rect class="column ${cls}" x="${x.toFixed(1)}" y="${(H - 16 - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(5, bw / 2)}"><title>${esc(tip)}</title></rect>`;
-  }).join("");
+  const kind = (r) => (r.error ? "bad" : r.aborted ? "stopped" : r.gen_tps == null ? "none" : "");
+  const bars = rs.map((r, i) => ({
+    value: r.gen_tps || 0,
+    kind: kind(r),
+    name: i === rs.length - 1 ? "最新" : i ? "" : "较早",
+    tip: `${whenText(r.started_ms)} ${API_NAME[r.api] || r.api}\n${r.error ? "出错：" + r.error : r.aborted ? "已停止" : "完成"}\n生成 ${fmtTps(r.gen_tps)} tok/s\n输出 ${fmtNum(r.completion_tokens)} token`,
+  }));
+  while (bars.length < 12) bars.push(null);
   const speeds = rs.map((r) => r.gen_tps).filter((x) => x != null);
   const failed = rs.filter((r) => r.error).length;
-  const summary = `最近 ${rs.length} 个请求的生成速度：${speeds.length ? `最慢 ${fmtTps(Math.min(...speeds))}，最快 ${fmtTps(Math.max(...speeds))}，最新 ${fmtTps(rs.at(-1).gen_tps)} tok/s` : "没有速度数据"}${failed ? `，${failed} 个出错` : ""}`;
-  return `<div class="chart-wrap yaxis" role="img" aria-label="${summary}"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${ticks}${bars}</svg>
-    ${labels}<div class="xlabels">${axLabel("较早", 0.5, H - 12)}${axLabel("最新", 99.5, H - 12, "end")}</div></div>`;
+  const label = `最近 ${rs.length} 个请求的生成速度：${speeds.length ? `最慢 ${fmtTps(Math.min(...speeds))}，最快 ${fmtTps(Math.max(...speeds))}，最新 ${fmtTps(rs.at(-1).gen_tps)} tok/s` : "没有速度数据"}${failed ? `，${failed} 个出错` : ""}`;
+  // What the colors say, only when there is more than one.
+  const kinds = [["", "done", "完成"], ["stopped", "stopped", "已停止"], ["bad", "bad", "出错"]].filter(([k]) => rs.some((r) => kind(r) === k));
+  const legend = kinds.length > 1 ? `<div class="legend">${kinds.map(([, c, name]) => `<span><i class="${c}"></i>${name}</span>`).join("")}</div>` : "";
+  return barChart(bars, { top: roundTop(Math.max(...speeds, 1)), tick: (v) => String(+v.toFixed(2)), label }) + legend;
 }
 
 function usageSize(bytes) {
@@ -210,7 +225,7 @@ function resourceChart(samples, unified) {
   const now = samples[samples.length - 1];
   const summary = [`最近 ${Math.max(1, span)} 分钟的资源占用：内存现在 ${usageSize(now.memory_bytes)}，最高 ${usageSize(peakMem)}`, gpuNote, `CPU 现在 ${now.cpu_percent.toFixed(0)}%`].filter(Boolean).join("，");
   return `<div class="chart-wrap" role="img" aria-label="${esc(summary)}"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-    <defs><linearGradient id="memfill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:var(--accent);stop-opacity:.32"/><stop offset="1" style="stop-color:var(--accent);stop-opacity:0"/></linearGradient></defs>
+    <defs><linearGradient id="memfill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:var(--t1);stop-opacity:.24"/><stop offset="1" style="stop-color:var(--t1);stop-opacity:.02"/></linearGradient></defs>
     <g class="tick"><line x1="0" x2="${W}" y1="${H - 18}" y2="${H - 18}"/></g>
     <path d="${mem} L${x(t1)},${H - 18} L${x(samples[0].t)},${H - 18} Z" fill="url(#memfill)"/>
     <path d="${mem}" class="line ram" vector-effect="non-scaling-stroke"/>
@@ -235,7 +250,7 @@ function memNote(proc, d) {
 }
 
 function statTile(label, value, unit, sub, spark = "") {
-  return `<div class="stat glass-inset"><div class="stat-label">${label}</div>
+  return `<div class="stat inset"><div class="stat-label">${label}</div>
     <div class="stat-value">${value}<small>${unit}</small></div><div class="stat-sub">${sub}</div>${spark}</div>`;
 }
 
@@ -246,7 +261,9 @@ function renderMonitor() {
   // which would fetch the same log lines twice.
   clearTimeout(mon.timer);
   mon = { id: current, logNext: 0, timer: null, logs: [] };
-  $("#d-body").innerHTML = `<div id="mon"><div class="mon-wait muted">正在读取…</div></div>`;
+  $("#d-body").innerHTML = `<div id="mon" class="hued"><div class="mon-wait muted">正在读取…</div></div>`;
+  // The charts are drawn in the model's own color, as on the models page.
+  $("#mon").style.setProperty("--h", hue(models.find((m) => m.id === current) || detail || { id: current }));
   pollMonitor(mon);
 }
 
@@ -275,7 +292,7 @@ function monitorEmpty(e) {
   const notLoaded = /not loaded/.test(e.message);
   // Called every 2 seconds: the button and the table keep their elements while nothing changes.
   if (!$("#mon-idle", box)) {
-    box.innerHTML = `<div id="mon-idle"></div><div class="glass-inset panel hidden" id="mon-past"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>`;
+    box.innerHTML = `<div id="mon-idle"></div><div class="inset panel hidden" id="mon-past"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>`;
     $("#mon-idle").addEventListener("click", async (ev) => {
       if (ev.target.id !== "mon-load") return;
       ev.target.disabled = true;
@@ -284,7 +301,7 @@ function monitorEmpty(e) {
     });
     mon.pastAt = 0;
   }
-  setHtml($("#mon-idle"), `<div class="mon-empty glass-inset">
+  setHtml($("#mon-idle"), `<div class="mon-empty inset">
     <b>${notLoaded ? "模型未加载" : "无法读取运行状态"}</b>
     ${notLoaded ? "" : `<p class="muted">${esc(e.message)}</p>`}
     ${notLoaded && detail && !detail.external ? `<button class="btn primary" id="mon-load">加载</button>` : ""}</div>`);
@@ -329,15 +346,15 @@ function drawMonitor(d) {
   if (!box.querySelector(".mon-grid")) {
     box.innerHTML = `
       <div class="mon-head" id="mon-head"></div>
-      <div class="glass-inset panel diag-panel hidden" id="mon-diag"></div>
+      <div class="inset panel diag-panel hidden" id="mon-diag"></div>
       <div class="mon-grid" id="mon-stats"></div>
       <div class="mon-charts">
-        <div class="glass-inset panel"><div class="panel-title" role="heading" aria-level="3">生成速度 <span class="muted small">tok/s</span></div><div id="mon-speed"></div></div>
-        <div class="glass-inset panel"><div class="panel-title"><span role="heading" aria-level="3">资源占用</span> <span class="legend" id="mon-legend"></span></div><div id="mon-res"></div></div>
+        <div class="inset panel"><div class="panel-title" role="heading" aria-level="3">生成速度 <span class="muted small">tok/s</span></div><div id="mon-speed"></div></div>
+        <div class="inset panel"><div class="panel-title" role="heading" aria-level="3">资源占用</div><div id="mon-res"></div><div class="legend" id="mon-legend"></div></div>
       </div>
-      <div class="glass-inset panel" id="mon-ctx"></div>
-      <div class="glass-inset panel"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div id="mon-recent" class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>
-      <details class="glass-inset panel" id="mon-logwrap"><summary class="panel-title">实时日志</summary><div class="logs mon-logs" id="mon-log" role="region" aria-label="实时日志" tabindex="0"></div></details>`;
+      <div class="inset panel" id="mon-ctx"></div>
+      <div class="inset panel"><div class="panel-title" role="heading" aria-level="3">最近请求</div><div id="mon-recent" class="mon-table" role="region" aria-label="最近请求" tabindex="0"></div></div>
+      <details class="inset panel" id="mon-logwrap"><summary class="panel-title">实时日志</summary><div class="logs mon-logs" id="mon-log" role="region" aria-label="实时日志" tabindex="0"></div></details>`;
     $("#mon-logwrap").addEventListener("toggle", (event) => {
       const log = $("#mon-log", event.currentTarget);
       if (event.currentTarget.open) log.scrollTop = log.scrollHeight;
@@ -353,14 +370,15 @@ function drawMonitor(d) {
     <span>${esc(d.engine)}</span>
     <span>${d.managed ? `已运行 ${fmtDur(d.uptime_s)}` : "外部服务"}</span>
     ${proc?.pid ? `<span>PID ${proc.pid}</span>` : ""}
-    ${d.paged_out ? `<div class="warn-line small mon-warn">${esc(warnText({ code: "model_paged_out", model_id: d.model_id, bytes: d.paged_out.in_memory_bytes, limit_bytes: d.paged_out.peak_bytes }))}</div>` : ""}`;
+    ${d.paged_out ? `<div class="warn-line mon-warn">${esc(warnText({ code: "model_paged_out", model_id: d.model_id, bytes: d.paged_out.in_memory_bytes, limit_bytes: d.paged_out.peak_bytes }))}</div>` : ""}`;
 
   const diags = d.diagnostics || [];
   const diagBox = $("#mon-diag");
   diagBox.classList.toggle("hidden", !diags.length);
+  diagBox.classList.toggle("warnbox", diags.some((diag) => diag.severity === "warn"));
   if (diags.length) {
     setHtml(diagBox, `<div class="panel-title" role="heading" aria-level="3">运行诊断</div><div class="diag-list">${diags.map((diag) =>
-      `<div class="diag-item small ${diag.severity === "warn" ? "warn-line" : "muted"}" data-diag="${esc(diag.code)}">${esc(diagText(diag))}</div>`
+      `<div class="diag-item ${diag.severity === "warn" ? "warn-line" : "muted"}" data-diag="${esc(diag.code)}">${esc(diagText(diag))}</div>`
     ).join("")}</div>`);
   }
 
@@ -374,16 +392,16 @@ function drawMonitor(d) {
     : l.prompt_estimate ? `约 ${fmtNum(l.prompt_estimate)} token` : "";
   const waiting = (l) => !l.stream && (!l.prompt_total || l.prompt_done >= l.prompt_total);
   const genTile = cur && cur.phase === "generating"
-    ? statTile("生成速度", fmtTps(cur.current_tps ?? cur.gen_tps), " tok/s", `输出 ${fmtNum(cur.tokens)}，平均 ${fmtTps(cur.gen_tps)}`, sparkline(gen, "var(--ok)"))
-    : statTile("生成速度", last ? speedCell(last) : "–", " tok/s", cur ? `${waiting(cur) ? "等待完整响应" : "读取提示"} ${fmtMs(cur.elapsed_ms)}` : last ? `上次输出 ${last.approx_tokens ? "约 " : ""}${fmtNum(last.completion_tokens)} token` : "暂无请求", sparkline(gen, "var(--ok)"));
+    ? statTile("生成速度", fmtTps(cur.current_tps ?? cur.gen_tps), " tok/s", `输出 ${fmtNum(cur.tokens)}，平均 ${fmtTps(cur.gen_tps)}`, sparkline(gen))
+    : statTile("生成速度", last ? speedCell(last) : "–", " tok/s", cur ? `${waiting(cur) ? "等待完整响应" : "读取提示"} ${fmtMs(cur.elapsed_ms)}` : last ? `上次输出 ${last.approx_tokens ? "约 " : ""}${fmtNum(last.completion_tokens)} token` : "暂无请求", sparkline(gen));
   const promptTile = cur && cur.phase === "prompt" && !waiting(cur)
     ? statTile("读提示", cur.prompt_total ? Math.round((cur.prompt_done / cur.prompt_total) * 100) : "…", cur.prompt_total ? " %" : "", promptLine(cur), "")
     : cur?.ttft_ms
-      ? statTile("读提示速度", fmtTps(cur.prompt_total ? cur.prompt_total / Math.max(0.01, cur.ttft_ms / 1000) : null), " tok/s", `首字 ${fmtMs(cur.ttft_ms)}${cur.prompt_total ? `，输入 ${fmtNum(cur.prompt_total)} token` : ""}`, sparkline(recent.map((r) => r.prompt_tps).reverse(), "var(--warn)"))
-      : statTile("读提示速度", fmtTps(last?.prompt_tps), " tok/s", last?.ttft_ms != null ? `首字 ${fmtMs(last.ttft_ms)}` : "首字 –", sparkline(recent.map((r) => r.prompt_tps).reverse(), "var(--warn)"));
+      ? statTile("读提示速度", fmtTps(cur.prompt_total ? cur.prompt_total / Math.max(0.01, cur.ttft_ms / 1000) : null), " tok/s", `首字 ${fmtMs(cur.ttft_ms)}${cur.prompt_total ? `，输入 ${fmtNum(cur.prompt_total)} token` : ""}`, sparkline(recent.map((r) => r.prompt_tps).reverse()))
+      : statTile("读提示速度", fmtTps(last?.prompt_tps), " tok/s", last?.ttft_ms != null ? `首字 ${fmtMs(last.ttft_ms)}` : "首字 –", sparkline(recent.map((r) => r.prompt_tps).reverse()));
   const unified = status?.hardware?.unified_memory === true;
   const memTile = d.managed
-    ? statTile(unified ? "统一内存" : "内存", proc ? esc(usageSize(proc.memory_bytes).replace(" GiB", "")) : "–", proc ? " GiB" : "", proc ? memNote(proc, d) : "正在测量…", sparkline(res.map((s) => s.memory_bytes), "var(--accent)"))
+    ? statTile(unified ? "统一内存" : "内存", proc ? esc(usageSize(proc.memory_bytes).replace(" GiB", "")) : "–", proc ? " GiB" : "", proc ? memNote(proc, d) : "正在测量…", sparkline(res.map((s) => s.memory_bytes)))
     : statTile("内存", "–", "", "外部服务");
   $("#mon-stats").innerHTML =
     genTile +
@@ -391,7 +409,7 @@ function drawMonitor(d) {
     statTile("请求", d.active, d.active ? " 进行中" : "", `${d.slots ? `并行 ${d.slots}` : "并行 –"}${queued}，累计 ${fmtNum(d.totals.requests)} 次`) +
     memTile;
 
-  $("#mon-speed").innerHTML = speedChart(recent);
+  setHtml($("#mon-speed"), speedChart(recent));
   $("#mon-legend").innerHTML = d.managed ? resourceLegend(proc, unified) : "";
   $("#mon-res").innerHTML = d.managed ? resourceChart(res, unified) : `<div class="chart-empty">外部服务无资源数据</div>`;
 
@@ -405,7 +423,7 @@ function drawMonitor(d) {
   const anatomyHtml = refParts.length
     ? `<div class="anatomy-line small muted">${refReq === cur ? "当前输入构成：" : "最近输入构成："}${esc(refParts.join("，"))}</div>`
     : "";
-  setHtml($("#mon-ctx"), `<div class="ctx-row"><div style="flex:1">
+  setHtml($("#mon-ctx"), `<div class="ctx-row"><div class="ctx-now">
       <div class="panel-title"><span role="heading" aria-level="3">上下文</span> <span class="muted small">${ctx.last_tokens ? `上次 ${d.last?.approx_prompt ? "约 " : ""}${fmtNum(ctx.last_tokens)} / ${fmtNum(ctx.size)} token` : ctx.size ? `上限 ${fmtNum(ctx.size)} token` : "上限未知"}</span>
         <span class="tag" tabindex="0" title="${esc(ctxNote(ctx))}">${esc(ctxSource(ctx))}</span></div>
       <div class="bar ctx-bar" role="meter" aria-label="上下文已用" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}"><div class="${pct > 90 ? "hot" : pct > 70 ? "warm" : ""}" style="width:${pct}%"></div></div>
@@ -421,12 +439,12 @@ function drawMonitor(d) {
   const liveRows = live.slice().reverse().map((l) => {
     const tip = promptTooltip(l);
     const toolBadge = l.anatomy?.tools_tokens >= 8000
-      ? ` <span class="tag warn" title="携带 ${fmtNum(l.anatomy.tool_count)} 个工具定义，约 ${fmtNum(l.anatomy.tools_tokens)} token">${fmtNum(l.anatomy.tool_count)} 工具</span>`
+      ? `<span class="tag warn" title="携带 ${fmtNum(l.anatomy.tool_count)} 个工具定义，约 ${fmtNum(l.anatomy.tools_tokens)} token">${fmtNum(l.anatomy.tool_count)} 工具</span> `
       : "";
     return `<tr class="live">
         <td>${clock(l.started_ms)}</td><td>${esc(API_NAME[l.api] || l.api)}${l.stream ? "" : " <span class='muted'>整段</span>"}</td>
-        <td${tip ? ` title="${esc(tip)}"` : ""}>${l.prompt_total ? fmtNum(l.prompt_total) : l.prompt_estimate ? fmtNum(l.prompt_estimate) + "<span class='muted'>≈</span>" : "–"}${alsoSaid(tip)}${toolBadge}</td><td>${fmtNum(l.tokens)}</td>
-        <td>${fmtMs(l.ttft_ms)}</td><td><b>${fmtTps(l.current_tps ?? l.gen_tps)}</b></td><td>${fmtMs(l.elapsed_ms)}</td>
+        <td class="n"${tip ? ` title="${esc(tip)}"` : ""}>${toolBadge}${l.prompt_total ? fmtNum(l.prompt_total) : l.prompt_estimate ? fmtNum(l.prompt_estimate) + "<span class='muted'>≈</span>" : "–"}${alsoSaid(tip)}</td><td class="n">${fmtNum(l.tokens)}</td>
+        <td class="n">${fmtMs(l.ttft_ms)}</td><td class="n"><b>${fmtTps(l.current_tps ?? l.gen_tps)}</b></td><td class="n">${fmtMs(l.elapsed_ms)}</td>
         <td><span class="pill live">${liveLabel(l)}</span></td></tr>`;
   }).join("");
   setHtml($("#mon-recent"), recent.length || live.length

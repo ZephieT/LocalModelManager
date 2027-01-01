@@ -10,7 +10,7 @@
 - 推理引擎用 TOML 描述文件接入，加新引擎不需要改代码
 - 每个模型有自己的调参页面，带测速和自动调参，能从已有的启动脚本导入参数
 - 「用量」页按天、模型和设备统计请求数、token 数和速度，数据只存在本机
-- 桌面外壳用 Tauri 2，macOS 用系统毛玻璃（vibrancy），Windows 用 Mica；外观可选明、暗、跟随系统
+- 桌面外壳用 Tauri 2，macOS 用系统毛玻璃（vibrancy），Windows 用 Mica，界面按苹果的 Liquid Glass 规范设计；外观可选明、暗、跟随系统
 
 从 v1.1.0-alpha.4 起，另一台电脑上的 OpenCode 可[通过内置 LiteLLM 直连](#在另一台电脑使用-opencode)，无需传输插件。需要同时向 OpenCode 和 Open WebUI 同步配置时，可让[接收端也运行管理器](#接收端也运行管理器)。推理引擎只在共享端运行。
 

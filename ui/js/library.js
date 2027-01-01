@@ -19,12 +19,12 @@ function renderLibrary() {
     $("#library").innerHTML = `
       <div class="row library-bar">
         <span id="library-sum" role="status"></span><span class="spacer"></span>
-        <div class="seg glass-inset" id="library-filter" role="radiogroup" aria-label="筛选模型">
+        <div class="seg inset" id="library-filter" role="radiogroup" aria-label="筛选模型">
           ${LIBRARY_FILTERS.map(([key, label]) => `<button type="button" role="radio" data-filter="${key}">${label}</button>`).join("")}</div>
-        <label class="row small muted">排序 <select class="glass-input" id="library-sort">
+        <label class="row small muted">排序 <select class="field" id="library-sort">
           <option value="name">名称</option><option value="size">大小</option><option value="used">最近使用</option></select></label>
       </div>
-      <div class="glass card hidden" id="library-list" role="list"></div>
+      <div class="card hidden" id="library-list" role="list"></div>
       <div class="hidden" id="library-empty"></div>
       <p class="small hidden" id="library-note">是否装得下，按你保存的参数和只运行这一个模型来估算，数字偏保守。标着「不确定」的模型也有可能正常运行。</p>`;
     $("#library-filter").addEventListener("click", (e) => {
@@ -159,7 +159,7 @@ async function libraryAction(event) {
 
 // Opens the models page at one card. A search that would hide the card is cleared.
 function showInModels(id) {
-  const card = () => [...document.querySelectorAll("#models [data-id]")].find((el) => el.dataset.id === id)?.closest(".model");
+  const card = () => [...document.querySelectorAll("#models .model")].find((el) => el.dataset.model === id);
   location.hash = "#models";
   route();
   renderModels();

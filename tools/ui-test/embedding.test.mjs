@@ -77,7 +77,7 @@ test("cards and the preview say that both stay", async () => {
   const page = await openPage(lmm.base);
   try {
     await page.waitFor(() => page.card(EMBED)?.querySelector(".dot.ready"), { ...LOAD, message: "embedding card" });
-    assert.match(page.card(EMBED).querySelector(".model-specs").textContent, /嵌入/);
+    assert.match(page.card(EMBED).textContent, /嵌入模型/);
     assert.match(page.card(EMBED).textContent, /和聊天模型同时驻留/);
     assert.doesNotMatch(page.card(CHAT).textContent, /同时驻留|嵌入/);
     page.click(page.card(CHAT).querySelector('[data-act="open"]'));

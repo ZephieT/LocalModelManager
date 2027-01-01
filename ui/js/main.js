@@ -8,6 +8,8 @@ async function tick() {
   lastTick = Date.now();
   try {
     await Promise.all([refreshStatus(), refreshModels()]);
+    // Only with an answer: no answer isn't the same as no models.
+    if (!board.started) { board.started = true; loadFacts(); }
     syncOpenViews();
     syncOnboarding();
     offline = false;
@@ -57,10 +59,15 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+document.querySelectorAll("nav a").forEach((a) => a.insertAdjacentHTML("afterbegin", icon(a.dataset.view)));
+$("#search-box").insertAdjacentHTML("afterbegin", icon("search"));
+$("#rescan").innerHTML = icon("refresh");
+Motion.start();
 route();
 refreshMemory();
 setInterval(refreshMemory, 1000);
 tick().then(route);
+pollLive();
 connectEvents();
 // With the event stream open, a slow poll only picks up what no event announces
 // (memory figures, system warnings, request counts and speeds). While a model is

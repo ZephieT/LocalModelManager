@@ -2357,6 +2357,7 @@ dependencies = [
  "dirs 6.0.0",
  "libc",
  "lmm-core",
+ "objc2-app-kit",
  "serde",
  "serde_json",
  "tauri",

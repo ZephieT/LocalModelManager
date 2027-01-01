@@ -136,6 +136,8 @@ function refreshOnboarding() {
     const done = onbStepDone(step);
     next.textContent = done ? "下一步" : "跳过这一步";
     next.classList.toggle("primary", done);
+    // Without a model, adding a folder is what moves this step on.
+    if (step === 2) $("form [type=submit]", onbBox).classList.toggle("primary", !done);
   }
   if (step === 1) drawOnbEngines();
   if (step === 2) drawOnbPlaces();
@@ -162,7 +164,7 @@ function drawOnbEngines() {
   const found = onbEnginesReady();
   const missing = (status.engines || []).filter((e) => !e.installed && e.supported_here);
   // The buttons with data-eng-* are handled in engines.js, like the ones on the engines view.
-  const row = (e, action = "") => `<div class="glass-inset engine-row onb-row">
+  const row = (e, action = "") => `<div class="inset engine-row onb-row">
       <span class="dot ${e.installed ? "ready" : ""}"></span>
       <div class="onb-main"><b>${esc(e.name)}</b> <span class="small muted">${e.installed ? esc(e.version?.replace(/^version:?\s*/i, "版本 ") || "已安装") : "未找到程序"}</span>
         ${e.path ? `<div class="small muted mono ellipsis" title="${esc(e.path)}">${esc(e.path)}</div>` : ""}</div>${action}</div>`;
@@ -175,7 +177,7 @@ function drawOnbEngines() {
         : `<button type="button" class="btn small" data-eng-path="${esc(e.id)}" aria-expanded="false" aria-label="设置路径 ${esc(e.name)}">设置路径</button>`)).join("")}`);
   const programs = found.length ? [] : status.discovered || [];
   const services = programs.filter((p) => p.base_url).map((p) => p.name);
-  onbDraw("programs", `${programs.map((p, i) => (p.base_url ? "" : `<div class="glass-inset engine-row onb-row">
+  onbDraw("programs", `${programs.map((p, i) => (p.base_url ? "" : `<div class="inset engine-row onb-row">
       <div class="onb-main"><b>${esc(p.name)}</b> <span class="small muted">可以添加为引擎</span>
         <div class="small muted mono ellipsis" title="${esc(p.path)}">${esc(p.path)}</div></div>
       <button type="button" class="btn small" data-onb="add-program" data-id="${i}" aria-label="添加 ${esc(p.name)}">添加</button></div>`)).join("")}
@@ -187,7 +189,7 @@ function drawOnbEngines() {
 function onbModelStep() {
   return `<div data-part="places"><p class="muted">正在读取…</p></div>
     <form class="row onb-form">
-      <input class="glass-input" name="path" placeholder="输入完整路径，例如 ~/模型" aria-label="模型目录路径" aria-describedby="onb-folder-note" autocomplete="off" required>
+      <input class="field" name="path" placeholder="输入完整路径，例如 ~/模型" aria-label="模型目录路径" aria-describedby="onb-folder-note" autocomplete="off" required>
       ${window.__TAURI__?.core ? '<button type="button" class="btn small" data-onb="pick">选择文件夹…</button>' : ""}
       <button type="submit" class="btn small">添加并扫描</button>
       <button type="button" class="btn small" data-onb="rescan">重新检测</button></form>
@@ -222,7 +224,7 @@ function drawOnbPlaces() {
     : drafts ? `只找到了 ${drafts} 个草稿模型，它们用来给主模型加速，不能单独使用。请再添加一个主模型所在的文件夹。`
     : "还没有找到模型。如果已经下载过，请添加存放它的文件夹。管理器不会替你下载模型。";
   onbDraw("places", `<p>${text}</p>${places.length
-    ? `<div class="glass-inset onb-places">${places.map((f) => folderRow(f, false)).join("")}</div>` : ""}`);
+    ? `<div class="inset onb-places">${places.map((f) => folderRow(f, false)).join("")}</div>` : ""}`);
 }
 
 async function onbAddFolder() {
@@ -282,7 +284,7 @@ function drawOnbCandidates() {
     ${list.map((m) => {
       const fit = onb.fits[m.id];
       const specs = [m.quant, m.size_bytes && gb(m.size_bytes), fit?.needed_bytes && `大约需要 ${gb(fit.needed_bytes)} ${fit.code === "gpu_partial" ? "显存" : "内存"}`, STATE[m.instance?.state]].filter(Boolean);
-      return `<div class="glass-inset onb-row" data-model="${esc(m.id)}">
+      return `<div class="inset onb-row" data-model="${esc(m.id)}">
         <div class="onb-main"><b>${esc(m.display_name || m.id)}</b> ${fitTag(fit)}<div class="small muted">${esc(specs.join("，"))}</div></div>
         <button type="button" class="btn small" data-onb="try" data-id="${esc(m.id)}" aria-label="试一下 ${esc(m.display_name || m.id)}" ${running ? "disabled" : ""}>试一下</button></div>`;
     }).join("")}
@@ -307,7 +309,7 @@ async function onbTry(id) {
   if (guide.trial?.running) return;
   const name = models.find((m) => m.id === id)?.display_name || id;
   const panel = document.createElement("div");
-  panel.className = "glass-inset panel onb-trial";
+  panel.className = "inset panel onb-trial";
   panel.innerHTML = `<div class="row nowrap"><div class="spinner"></div><div class="onb-main" role="status"></div>
       <button type="button" class="btn small" data-onb="cancel-try">取消</button></div>
     <div data-try="failure"></div>
@@ -372,9 +374,9 @@ async function onbCancelTry() {
 function onbClientStep() {
   const { gateway } = status;
   return `<p>最后，让常用的软件用上这些模型。写入任何软件的配置之前都会先问你。</p>
-    <div class="cards onb-clients">${ONB_CLIENTS.map(([id, name]) => `<div class="glass card client" data-client="${id}"><h3>${name}</h3><p class="muted">正在检查配置…</p></div>`).join("")}</div>
+    <div class="cards onb-clients">${ONB_CLIENTS.map(([id, name]) => `<div class="card client" data-client="${id}"><h3>${name}</h3><p class="muted">正在检查配置…</p></div>`).join("")}</div>
     <p class="small muted" data-part="no-clients" role="status"></p>
-    <div class="glass-inset panel"><p>其他支持 OpenAI 接口的软件，填这个地址就能连接：</p>
+    <div class="inset panel"><p>其他支持 OpenAI 接口的软件，填这个地址就能连接：</p>
       <div class="row"><code data-part="address">${esc(gateway.openai_base_url)}</code>
         <button type="button" class="btn small" data-onb="copy">复制</button></div>
       <p class="small muted">${gateway.auth_required ? "API 密钥填 config.toml 里设置的 api_key。" : "API 密钥可以留空。软件要求必填时，随便填几个字就行。"}</p></div>

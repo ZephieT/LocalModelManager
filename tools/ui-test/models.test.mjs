@@ -13,7 +13,7 @@ before(async () => {
 });
 after(() => lmm?.cleanup());
 
-const state = (page, id) => page.card(id)?.querySelector(".state")?.textContent.trim();
+const state = (page, id) => page.state(id);
 
 async function unloadAll() {
   const { models } = await (await fetch(lmm.base + "/lmm/models")).json();
@@ -32,7 +32,7 @@ test("load from the card, then unload", async () => {
     const card = page.card(A);
     assert.ok(card.querySelector('[data-act="unload"]'), "unload button");
     assert.ok(card.querySelector('[data-act="monitor"]'), "monitor button");
-    assert.match(card.querySelector(".model-activity").textContent, /端口 \d+/);
+    assert.match(card.querySelector(".what").textContent, /端口 \d+/);
     // Loaded models sort first.
     assert.equal(page.$$("#models .model")[0], card);
 
@@ -177,10 +177,9 @@ test("the monitor shows a running model's request", async () => {
     page.click(page.card(A).querySelector('[data-act="monitor"]'));
     await page.waitFor(() => page.$('.tabs [data-tab="monitor"]').classList.contains("on"));
     await page.waitFor(() => /tok\/s/.test(page.text("#d-body")), { message: "speed in the monitor" });
-    // A height in the style sheet would win over each bar's own and draw them all alike.
-    const bar = page.$("svg.chart rect");
-    assert.ok(Number(bar.getAttribute("height")) > 0, "speed bar");
-    assert.doesNotMatch(page.window.getComputedStyle(bar).height, /px/, "no fixed height from the style sheet");
+    // Each bar carries its own height, as a share of the scale.
+    const bar = page.$("#mon-speed .day-bars i");
+    assert.ok(Number(/([\d.]+)%/.exec(bar.getAttribute("style"))[1]) > 0, "speed bar");
     page.click('.tabs [data-tab="logs"]');
     await page.waitFor(() => /fake engine args/.test(page.text("#logbox")), { message: "engine log" });
     assertNoErrors(assert, page);

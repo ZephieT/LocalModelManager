@@ -33,6 +33,7 @@ test("adding and removing a folder updates the model list", async () => {
   const page = await openPage(lmm.base, { hash: "#folders" });
   try {
     await page.waitFor(() => page.text("#folder-list").includes(lmm.modelDir));
+    assert.ok(page.$(`[data-folder="pause"][data-path="${lmm.modelDir}"]`), "the first folder has its button too");
     page.$("#folder-path").value = extra;
     page.$("#folder-form").requestSubmit();
     await page.waitFor(() => page.text("#folder-feedback").startsWith("扫描完成"), { message: "scan finished" });

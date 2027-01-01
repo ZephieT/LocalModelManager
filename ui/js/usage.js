@@ -35,25 +35,25 @@ function renderUsage() {
   const box = $("#usage");
   if (!$("#usage-stats")) {
     box.innerHTML = `
-      <div class="row"><div class="seg glass-inset" id="usage-range" role="radiogroup" aria-label="时间范围">
+      <div class="row"><div class="seg inset" id="usage-range" role="radiogroup" aria-label="时间范围">
         ${USAGE_RANGES.map(([key, label]) => `<button type="button" role="radio" data-range="${key}">${label}</button>`).join("")}</div></div>
       <div class="mon-grid" id="usage-stats"></div>
-      <div class="glass card hidden" id="usage-empty"></div>
-      <div class="glass card hidden" id="usage-days"><h3>每天的 token</h3><div id="usage-chart"></div></div>
+      <div class="card hidden" id="usage-empty"></div>
+      <div class="card hidden" id="usage-days"><h3>每天的 token</h3><div id="usage-chart"></div></div>
       <div class="usage-tables hidden" id="usage-tables">
-        <div class="glass card"><h3>按模型</h3><div class="mon-table" id="usage-models" role="region" aria-label="按模型统计" tabindex="0"></div></div>
-        <div class="glass card"><h3>按设备</h3><div class="mon-table" id="usage-devices" role="region" aria-label="按设备统计" tabindex="0"></div></div>
+        <div class="card"><h3>按模型</h3><div class="mon-table" id="usage-models" role="region" aria-label="按模型统计" tabindex="0"></div></div>
+        <div class="card"><h3>按设备</h3><div class="mon-table" id="usage-devices" role="region" aria-label="按设备统计" tabindex="0"></div></div>
       </div>
-      <div class="glass card hidden" id="usage-list">
+      <div class="card hidden" id="usage-list">
         <div class="row"><h3>请求明细</h3><span class="spacer"></span>
-          <select class="glass-input" id="usage-result" aria-label="按结果筛选">
+          <select class="field" id="usage-result" aria-label="按结果筛选">
             <option value="">全部结果</option><option value="done">完成</option><option value="failed">出错</option><option value="stopped">已停止</option></select></div>
         <div class="mon-table" id="usage-rows" role="region" aria-label="请求明细" tabindex="0"></div>
         <button type="button" class="btn small hidden" id="usage-more">更多</button>
       </div>
-      <div class="glass card" id="usage-settings">
+      <div class="card" id="usage-settings">
         <div class="row"><h3>请求记录</h3><span class="spacer"></span>
-          <label class="row">记录保留 <select class="glass-input" id="usage-keep"></select></label>
+          <label class="row">记录保留 <select class="field" id="usage-keep"></select></label>
           <button type="button" class="btn small danger" id="usage-clear">清空记录</button></div>
         <p class="small muted">只记录设备、模型、token 数、速度和状态码，不保存对话内容，记录只存在这台电脑上。<span id="usage-kept"></span></p>
         <p class="small warn-line hidden" id="usage-unsaved">记录文件打不开，这次的记录只保留到退出。</p>
@@ -133,9 +133,9 @@ function drawUsage(d) {
   $("#usage-list").classList.toggle("hidden", none);
   if (!none) {
     if (usageView.range !== "1") setHtml($("#usage-chart"), dayChart(d.by_day));
-    const count = (n) => `<td>${tokens(n).join("")}</td>`;
-    const cells = (r) => `<td>${fmtNum(r.requests)}</td>${count(r.prompt_tokens)}${count(r.completion_tokens)}<td>${fmtTps(r.gen_tps)}</td>`;
-    const head = ["请求", "输入", "输出", "平均速度"];
+    const count = (n) => `<td class="n">${tokens(n).join("")}</td>`;
+    const cells = (r) => `<td class="n">${fmtNum(r.requests)}</td>${count(r.prompt_tokens)}${count(r.completion_tokens)}<td class="n">${fmtTps(r.gen_tps)}</td>`;
+    const head = ["请求", "输入", "输出", "平均速度"].map((n) => ({ n }));
     setHtml($("#usage-models"), `<table aria-label="按模型统计"><tr>${tableHead("模型", ...head)}</tr>${d.by_model.map((r) => {
       const title = esc(r.model_id) + (r.last_ms ? `\n最近使用 ${whenText(r.last_ms)}` : "");
       const name = models.some((m) => m.id === r.model_id)
@@ -162,8 +162,7 @@ function drawUsage(d) {
   $("#usage-unsaved").classList.toggle("hidden", saved !== false || days === 0);
 }
 
-// Input and output tokens of each day, days without requests included. Drawn with boxes
-// instead of a stretched SVG, so the rounded tops keep their shape at any width.
+// Input and output tokens of each day, days without requests included.
 function dayChart(byDay) {
   const today = midnight(new Date());
   const found = new Map(byDay.map((r) => [r.day, r]));
@@ -178,25 +177,17 @@ function dayChart(byDay) {
     const r = found.get(dayKey(date));
     return { label: `${date.getMonth() + 1}/${date.getDate()}`, requests: r?.requests || 0, input: r?.prompt_tokens || 0, output: r?.completion_tokens || 0 };
   });
-  // The top of the scale is a round number whose half is round as well.
-  const peak = Math.max(10, ...days.map((d) => d.input + d.output));
-  const unit = 10 ** Math.floor(Math.log10(peak));
-  const top = [1, 2, 4, 6, 8, 10].find((n) => n * unit >= peak) * unit;
-  const lines = [0, 0.5, 1].map((f) => {
-    const bottom = `calc(18px + (100% - 24px) * ${f})`;
-    return `<span class="line-x" style="bottom:${bottom}"></span><span class="ax y" style="bottom:${bottom}">${shortNum(top * f, 1e4).join("")}</span>`;
-  }).join("");
+  const sums = days.map((d) => d.input + d.output);
   // At most seven dates, counted back from today, so they never run into each other.
   const step = Math.ceil(count / 7);
-  const bars = days.map((d, i) => {
-    const total = d.input + d.output;
-    const tip = `${d.label}\n请求 ${fmtNum(d.requests)}\n输入 ${fmtNum(d.input)} token\n输出 ${fmtNum(d.output)} token`;
-    return `<div title="${tip}">${total ? `<i style="height:max(2px,${(total / top * 100).toFixed(1)}%)"></i>` : ""}${(count - 1 - i) % step ? "" : `<span class="ax">${d.label}</span>`}</div>`;
-  }).join("");
-  const sums = days.map((d) => d.input + d.output);
+  const bars = days.map((d, i) => ({
+    value: sums[i] || null,
+    name: (count - 1 - i) % step ? "" : d.label,
+    tip: `${d.label}\n请求 ${fmtNum(d.requests)}\n输入 ${fmtNum(d.input)} token\n输出 ${fmtNum(d.output)} token`,
+  }));
   const most = sums.indexOf(Math.max(...sums));
-  const summary = `最近 ${count} 天每天的输入和输出 token：合计 ${fmtNum(sums.reduce((a, b) => a + b, 0))}，最多的一天是 ${days[most].label}，有 ${fmtNum(sums[most])}，今天 ${fmtNum(sums.at(-1))}`;
-  return `<div class="day-chart" role="img" aria-label="${summary}">${lines}<div class="day-bars">${bars}</div></div>`;
+  const label = `最近 ${count} 天每天的输入和输出 token：合计 ${fmtNum(sums.reduce((a, b) => a + b, 0))}，最多的一天是 ${days[most].label}，有 ${fmtNum(sums[most])}，今天 ${fmtNum(sums.at(-1))}`;
+  return barChart(bars, { top: roundTop(Math.max(10, ...sums)), tick: (v) => shortNum(v, 1e4).join(" ").trim(), label });
 }
 
 // The first page, or with `more` the page after the last one shown.

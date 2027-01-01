@@ -19,6 +19,26 @@ function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
 }
 
+// Line icons for the shell and for buttons whose label is their title. A button with one needs an aria-label.
+const ICONS = {
+  models: "M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9",
+  library: "M5 4.5h2.5v15H5zM10 4.5h2.5v15H10zM15.2 5.4l2.4-.7 3.6 14.1-2.4.7z",
+  folders: "M3.5 7.5a2 2 0 012-2h3.8l2.2 2.4h7a2 2 0 012 2V17a2 2 0 01-2 2h-13a2 2 0 01-2-2z",
+  connect: "M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 01-11 0zM12 17v4",
+  engines: "M8 6.5h8A1.5 1.5 0 0117.5 8v8a1.5 1.5 0 01-1.5 1.5H8A1.5 1.5 0 016.5 16V8A1.5 1.5 0 018 6.5zM10 3v3.5M14 3v3.5M10 17.5V21M14 17.5V21M3 10h3.5M3 14h3.5M17.5 10H21M17.5 14H21",
+  usage: "M5 20v-7M12 20V5M19 20v-10",
+  system: "M5.5 4.5h13a2 2 0 012 2V14a2 2 0 01-2 2h-13a2 2 0 01-2-2V6.5a2 2 0 012-2zM9 20h6M12 16v4",
+  refresh: "M20 12a8 8 0 11-2.4-5.7M20 3.5V8h-4.5",
+  search: "M10.5 4a6.5 6.5 0 110 13 6.5 6.5 0 010-13zM15.5 15.5L20 20",
+  tune: "M4 8h7M17 8h3M4 16h3M13 16h7M14 5.5a2.5 2.5 0 110 5 2.5 2.5 0 010-5zM10 13.5a2.5 2.5 0 110 5 2.5 2.5 0 010-5z",
+  pulse: "M3 12h4l3-7 4 14 3-7h4",
+  eject: "M12 5l7 8.5H5zM5.5 18h13",
+  pin: "M9 3.5h6l-.8 6 3.3 3.5v1.5h-11V13l3.3-3.5zM12 14.5V21",
+  up: "M6 14.5l6-6 6 6",
+};
+const icon = (name) => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
+const PLAY = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8.5 5.6c0-.8.8-1.2 1.5-.8l9.3 6.3c.6.4.6 1.3 0 1.7L10 19.2c-.7.4-1.5 0-1.5-.8z"/></svg>';
+
 // ---- Keyboard and screen readers. The rules for new views are in docs/ARCHITECTURE.md. ----
 
 // While an input method is composing, Escape and the arrow keys belong to it.
@@ -94,6 +114,7 @@ function openDialog(layer, { close, home = () => dialogBox(layer) }) {
   const opener = inUse() || lastFocus;
   dialogs.push({ layer, close, home, opener, key: opener && controlKey(opener) });
   layer.classList.remove("hidden");
+  Motion.enter(layer);
   syncDialogs();
   home()?.focus();
 }
@@ -104,7 +125,7 @@ function closeDialog(layer) {
   if (at < 0) return;
   const [{ opener, key }] = dialogs.splice(at, 1);
   dialogBox(layer).removeAttribute("inert");
-  layer.classList.add("hidden");
+  Motion.leave(layer);
   syncDialogs();
   if (at < dialogs.length) return;
   // Still busy with what the dialog was about: it gets the focus once it is enabled again.
@@ -121,10 +142,11 @@ function closeDialog(layer) {
 // Escape closes the topmost dialog only, and Tab stays inside it.
 document.addEventListener("keydown", (e) => {
   if (composing(e)) return;
-  if (e.key === "Escape" && hideTip()) return;
+  // Handled here: preventDefault tells everything else that this Escape is used up.
+  if (e.key === "Escape" && hideTip()) return e.preventDefault();
   const top = dialogs.at(-1);
   if (!top) return;
-  if (e.key === "Escape") return top.close();
+  if (e.key === "Escape") { e.preventDefault(); return top.close(); }
   // WebKitGTK gives Shift+Tab another key name.
   if (e.key !== "Tab" && e.code !== "Tab") return;
   const box = dialogBox(top.layer);
@@ -239,7 +261,11 @@ function warnText(w) {
   }
 }
 
-if (new URLSearchParams(location.search).get("shell") === "tauri") document.body.classList.add("native");
+if (new URLSearchParams(location.search).get("shell") === "tauri") {
+  document.body.classList.add("native");
+  // Only macOS puts the window's buttons over the page.
+  if (/Mac/.test(navigator.platform)) document.body.classList.add("mac");
+}
 
 // The native window's Tauri API, when the page runs inside the app.
 const tauriWin = () => {
@@ -325,6 +351,7 @@ async function api(path, opts = {}) {
 function showToast(msg, ms = 3200) {
   const t = $("#toast");
   t.textContent = msg;
+  if (t.classList.contains("hidden")) Motion.pop(t);
   t.classList.remove("hidden");
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => t.classList.add("hidden"), ms);

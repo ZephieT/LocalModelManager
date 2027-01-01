@@ -37,7 +37,7 @@ function showTab(t) {
   $("#d-body").scrollTop = 0;
   markChosen($(".tabs"), (b) => b.dataset.tab === t);
   $("#d-body").setAttribute("aria-labelledby", "tab-" + t);
-  $("#drawer-panel").classList.toggle("wide", t === "monitor" || t === "tune");
+  $("#drawer-panel").classList.toggle("wide", ["monitor", "tune", "logs"].includes(t));
   if (t === "monitor") renderMonitor();
   if (t === "test") renderTestChat();
   if (t === "params") renderParams();
@@ -110,11 +110,11 @@ function renderTestChat() {
   const efforts = detail.efforts || [];
   $("#d-body").innerHTML = `
     <p class="small muted">${esc(id)}。${detail.external ? "测试消息会发送到该外部服务。" : "使用当前实例或按已保存的设置加载，可能会切换模型。"}最多生成 128 个 token。</p>
-    <textarea id="test-prompt" class="glass-input" aria-label="测试消息" rows="3" maxlength="1024">请用一句话介绍你自己。</textarea>
-    <div class="row"><select id="test-effort" class="glass-input" aria-label="推理档位" ${efforts.length ? "" : "hidden"}>
+    <textarea id="test-prompt" class="field" aria-label="测试消息" rows="3" maxlength="1024">请用一句话介绍你自己。</textarea>
+    <div class="row"><select id="test-effort" class="field" aria-label="推理档位" ${efforts.length ? "" : "hidden"}>
       <option value="">引擎默认</option>${efforts.map(e => `<option>${esc(e)}</option>`).join("")}</select>
       <span class="spacer"></span><button class="btn primary" id="test-send">发送测试消息</button></div>
-    <p id="test-status" role="status" class="small muted"></p><div id="test-output" class="glass-inset panel" role="region" aria-label="模型的回答" tabindex="0" hidden></div>`;
+    <p id="test-status" role="status" class="small muted"></p><div id="test-output" class="inset panel" role="region" aria-label="模型的回答" tabindex="0" hidden></div>`;
   const send = $("#test-send"), prompt = $("#test-prompt"), level = $("#test-effort");
   const status = $("#test-status"), output = $("#test-output");
   send.onclick = async () => {
@@ -153,13 +153,13 @@ function paramInput(p, value, hint) {
   const same = `id="${name}" name="${name}"${hint ? ` title="${esc(hint)}"` : ""}`;
   if (p.type === "bool") return `<input type="checkbox" ${same} ${value === true || (value === undefined && p.default === true) ? "checked" : ""}>`;
   if (p.type === "choice") {
-    return `<select class="glass-input" ${same}><option value="">默认</option>${(p.choices || [])
+    return `<select class="field" ${same}><option value="">默认</option>${(p.choices || [])
       .map((c) => `<option ${String(c) === String(v) ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>`;
   }
   const type = p.type === "int" || p.type === "float" ? "number" : "text";
   const step = p.type === "float" ? "any" : "1";
   const ph = p.default !== undefined && p.default !== null ? `默认 ${p.default}` : "默认";
-  return `<input class="glass-input" type="${type}" step="${step}" ${same} value="${esc(v)}" placeholder="${esc(ph)}"
+  return `<input class="field" type="${type}" step="${step}" ${same} value="${esc(v)}" placeholder="${esc(ph)}"
     ${p.min !== undefined && p.min !== null ? `min="${p.min}"` : ""} ${p.max !== undefined && p.max !== null ? `max="${p.max}"` : ""}>`;
 }
 
@@ -213,7 +213,7 @@ function currentCard(d, schema) {
         ${unres.length ? `<br>${esc(unres.join("、"))} 无法解析，保留原值。` : ""}</div>`
     : "";
   const script = eff?.script_path
-    ? `<div class="notice small row between" style="gap:8px"><span>未设置的参数取自 <span class="mono">${esc(eff.script_path)}</span></span>
+    ? `<div class="notice small row between"><span>未设置的参数取自 <span class="mono">${esc(eff.script_path)}</span></span>
         <button class="btn small" id="script-forget" type="button">不再读取</button></div>`
     : "";
   return `<div class="card current">
@@ -225,14 +225,14 @@ function currentCard(d, schema) {
         </div>
       </details>
       ${imported}
-      <div class="row" style="margin-top:10px;flex-wrap:wrap">
+      <div class="row import-row">
         <button class="btn small" id="imp-scan" type="button">从进程读取</button>
         <button class="btn small" id="imp-open" type="button" aria-expanded="false" aria-controls="imp-box">从启动脚本导入</button>
       </div>
       <div id="imp-box" hidden>
-        <input class="glass-input mono" id="imp-path" aria-label="脚本路径" placeholder="脚本路径，例如 ~/bin/start-model">
-        <textarea class="glass-input mono" id="imp-text" rows="5" aria-label="启动命令或脚本" placeholder="粘贴启动命令或脚本"></textarea>
-        <div class="row" style="margin-top:8px;flex-wrap:wrap">
+        <input class="field mono" id="imp-path" aria-label="脚本路径" placeholder="脚本路径，例如 ~/bin/start-model">
+        <textarea class="field mono" id="imp-text" rows="5" aria-label="启动命令或脚本" placeholder="粘贴启动命令或脚本"></textarea>
+        <div class="row import-row">
           <label class="btn small filebtn">选择脚本文件<input type="file" id="imp-file" class="sr-only"></label>
           <button class="btn small primary" id="imp-go" type="button">读取参数</button>
         </div>
@@ -341,28 +341,28 @@ function renderParams() {
     <h4 aria-level="3">加载参数</h4>
     <form id="pform" class="form" aria-label="加载参数">
       <label for="f-engine">推理引擎</label>
-      <select class="glass-input" id="f-engine" name="engine">${(d.engines || []).map((e) => `<option ${e === eng ? "selected" : ""}>${esc(e)}</option>`).join("")}</select>
+      <select class="field" id="f-engine" name="engine">${(d.engines || []).map((e) => `<option ${e === eng ? "selected" : ""}>${esc(e)}</option>`).join("")}</select>
       ${schema.has_draft ? `<label for="f-draft" title="自动模式下，splash 使用本地 DFlash 草稿，llama.cpp 需手动选择。">草稿模型</label>
-        <select class="glass-input" id="f-draft" name="draft_model" title="自动模式下，splash 使用本地 DFlash 草稿，llama.cpp 需手动选择。">${draftOpts.map((o) => `<option value="${esc(o)}" ${o === draftVal ? "selected" : ""}>${o === "auto" ? "自动" : o === "none" ? "不用" : esc(o)}</option>`).join("")}</select>` : ""}
+        <select class="field" id="f-draft" name="draft_model" title="自动模式下，splash 使用本地 DFlash 草稿，llama.cpp 需手动选择。">${draftOpts.map((o) => `<option value="${esc(o)}" ${o === draftVal ? "selected" : ""}>${o === "auto" ? "自动" : o === "none" ? "不用" : esc(o)}</option>`).join("")}</select>` : ""}
       ${fields.map((p) => {
         const value = load[p.key] ?? (p.type === "bool" ? effective?.[p.key] : undefined);
         const hint = [p.key, p.help].filter(Boolean).join("\n");
         return `<label for="p_${esc(p.key)}" title="${esc(hint)}">${esc(p.label || p.key)}</label>${paramInput(p, value, p.help)}`;
       }).join("")}
-      <label for="f-extra">额外命令行参数</label><input class="glass-input mono" id="f-extra" name="extra_args" value="${esc((load.extra_args || []).join(" "))}" placeholder="原样追加到命令行">
+      <label for="f-extra">额外命令行参数</label><input class="field mono" id="f-extra" name="extra_args" value="${esc((load.extra_args || []).join(" "))}" placeholder="原样追加到命令行">
     </form>
     <h4 aria-level="3" title="客户端未指定时使用">默认采样参数<span class="sr-only">（客户端未指定时使用）</span></h4>
     <form id="sform" class="form" aria-label="默认采样参数">
       ${[["temperature", "温度"], ["top_p", "top_p"], ["top_k", "top_k"], ["min_p", "min_p"], ["repeat_penalty", "重复惩罚"], ["max_tokens", "最大输出 token"]]
         .map(([k, l]) => {
           const hint = k === "max_tokens" ? ' title="也会同步给 OpenCode，作为这个模型的输出上限"' : "";
-          return `<label for="s-${k}"${hint}>${l}</label><input class="glass-input" type="number" step="any" id="s-${k}" name="${k}"${hint} value="${esc(s[k] ?? "")}" placeholder="不设置">`;
+          return `<label for="s-${k}"${hint}>${l}</label><input class="field" type="number" step="any" id="s-${k}" name="${k}"${hint} value="${esc(s[k] ?? "")}" placeholder="不设置">`;
         }).join("")}
-      <label for="s-idle" title="填 0 表示这个模型不自动卸载，全局设置和客户端请求的时间都不影响它">闲置自动卸载（分钟）</label><input class="glass-input" type="number" id="s-idle" name="idle" title="填 0 表示这个模型不自动卸载，全局设置和客户端请求的时间都不影响它" value="${esc(d.profile?.idle_unload_minutes ?? "")}" placeholder="${status?.residency?.idle_unload_minutes ? `客户端加载时按全局的 ${status.residency.idle_unload_minutes} 分钟` : "不卸载"}">
+      <label for="s-idle" title="填 0 表示这个模型不自动卸载，全局设置和客户端请求的时间都不影响它">闲置自动卸载（分钟）</label><input class="field" type="number" id="s-idle" name="idle" title="填 0 表示这个模型不自动卸载，全局设置和客户端请求的时间都不影响它" value="${esc(d.profile?.idle_unload_minutes ?? "")}" placeholder="${status?.residency?.idle_unload_minutes ? `客户端加载时按全局的 ${status.residency.idle_unload_minutes} 分钟` : "不卸载"}">
     </form>
     <details class="command"><summary>启动命令</summary><pre class="code" id="cmd">…</pre></details>
     <div id="est"></div>
-    <div class="row" style="margin-top:14px">
+    <div class="row save-bar">
       ${inst ? "" : '<button class="btn" id="load-once" title="按上面的加载参数运行，不保存设置">仅本次加载</button>'}
       <button class="btn" id="save">保存</button>
       <button class="btn primary" id="save-load">${inst ? "保存并重新加载" : "保存并加载"}</button>
@@ -397,6 +397,9 @@ function renderParams() {
         const warning = document.createElement("div");
         warning.className = "warn-line";
         warning.textContent = gpuHint(r.gpu);
+        const fixes = document.createElement("div");
+        fixes.className = "row";
+        warning.append(fixes);
         $("#est").append(warning);
         const ctxInput = form.elements.p_ctx_size;
         // The advice holds for the context shown now. An automatic one would grow into the
@@ -417,7 +420,7 @@ function renderParams() {
             keepContext();
             preview();
           };
-          warning.append(" ", applyCache);
+          fixes.append(applyCache);
         }
         if (ctxInput && r.gpu.suggested_ctx) {
           const applyCtx = document.createElement("button");
@@ -425,7 +428,7 @@ function renderParams() {
           applyCtx.className = "btn small";
           applyCtx.textContent = `上下文设为 ${fmtNum(r.gpu.suggested_ctx)}`;
           applyCtx.onclick = () => { ctxInput.value = r.gpu.suggested_ctx; preview(); };
-          warning.append(" ", applyCtx);
+          fixes.append(applyCtx);
         }
         const input = form.elements.p_gpu_layers;
         if (input && r.gpu.suggested_layers < r.gpu.layers) {
@@ -434,7 +437,7 @@ function renderParams() {
           apply.className = "btn small";
           apply.textContent = "填入建议层数";
           apply.onclick = () => { input.value = r.gpu.suggested_layers; keepContext(); preview(); };
-          warning.append(" ", apply);
+          fixes.append(apply);
         }
       }
       if (slot?.warn && !inst) {
@@ -526,7 +529,7 @@ async function saveProfile() {
 
 let logsRun = 0;
 async function renderLogs() {
-  $("#d-body").innerHTML = `<div class="glass-inset logs" id="logbox" role="region" aria-label="引擎日志" tabindex="0">…</div>`;
+  $("#d-body").innerHTML = `<div class="inset logs" id="logbox" role="region" aria-label="引擎日志" tabindex="0">…</div>`;
   // Only the newest logs tab polls; an older loop stops at its next turn.
   const run = ++logsRun;
   const id = current;

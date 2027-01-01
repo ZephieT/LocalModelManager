@@ -98,7 +98,7 @@ function confirmReplacePinned(details) {
 function residencySettings() {
   const now = status.residency || {};
   // The value as shown last, so a change made in another window can be told from the user's own.
-  const pick = (id, label, value, options) => `<select class="glass-input" id="${id}" aria-label="${label}" aria-describedby="${id}-note" data-saved="${value}">${[...new Set([...options.map(([v]) => v), value])]
+  const pick = (id, label, value, options) => `<select class="field" id="${id}" aria-label="${label}" aria-describedby="${id}-note" data-saved="${value}">${[...new Set([...options.map(([v]) => v), value])]
     .sort((a, b) => a - b)
     .map((v) => `<option value="${v}" ${v === value ? "selected" : ""}>${esc(options.find(([x]) => x === v)?.[1] ?? (id === "idle-default" ? `${v} 分钟` : `${v} 秒`))}</option>`).join("")}</select>`;
   return `<dt>闲置自动卸载</dt><dd>${pick("idle-default", "闲置自动卸载", now.idle_unload_minutes ?? 0, [[0, "不自动卸载"], [5, "5 分钟"], [15, "15 分钟"], [30, "30 分钟"], [60, "1 小时"], [240, "4 小时"]])}

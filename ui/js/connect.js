@@ -6,16 +6,16 @@ function renderConnect() {
   if (!status) return;
   const g = status.gateway;
   $("#connect").innerHTML = `
-    <label class="switch-row glass" title="关闭后仅列出已加载的模型">
-      <input type="checkbox" id="autoload" title="关闭后仅列出已加载的模型" ${status.auto_load ? "checked" : ""}>
-      列出所有模型，首次请求时自动加载
-    </label>
-    <div class="glass card" id="sharing"></div>
-    <div class="glass card client" id="open-webui"><h3>Open WebUI</h3><p class="muted">正在检查配置…</p></div>
-    <div class="glass card client" id="opencode"><h3>OpenCode</h3><p class="muted">正在检查配置…</p></div>
-    <div class="glass card client" id="cindy"><h3>Cindy</h3><p class="muted">正在检查配置…</p></div>
-    <div class="glass card endpoints"><h3>本机接口地址</h3>
-      <dl class="kv">
+    <div class="card setting"><label class="switch-row">
+      <input type="checkbox" class="switch" id="autoload" aria-describedby="autoload-note" ${status.auto_load ? "checked" : ""}>
+      列出所有模型，首次请求时自动加载</label>
+      <p class="small muted" id="autoload-note">关闭后仅列出已加载的模型</p></div>
+    <div class="card" id="sharing"></div>
+    <div class="card client" id="open-webui"><h3>Open WebUI</h3><p class="muted">正在检查配置…</p></div>
+    <div class="card client" id="opencode"><h3>OpenCode</h3><p class="muted">正在检查配置…</p></div>
+    <div class="card client" id="cindy"><h3>Cindy</h3><p class="muted">正在检查配置…</p></div>
+    <div class="card endpoints"><h3>本机接口地址</h3>
+      <dl class="kv lines">
         <dt>OpenAI</dt><dd><code>${esc(g.openai_base_url)}</code></dd>
         <dt title="需引擎支持 /v1/messages">Anthropic<span class="sr-only">（需引擎支持 /v1/messages）</span></dt><dd><code>${esc(g.openai_base_url.replace(/\/v1$/, ""))}</code></dd>
         <dt title="/api/chat、/api/generate、/api/tags">Ollama</dt><dd><code>${esc(g.ollama_base_url)}</code></dd>
@@ -99,8 +99,8 @@ async function pairDevice(dialog, body) {
     ${urls.map(a => `<div class="pair-address">${a.network ? `<span class="small muted">${a.network}</span>` : ""}<code>${esc(a.url)}</code></div>`).join("")
       || '<p class="warn-line">现在没有可用的网络地址，请先连接网络。</p>'}
     <p class="small muted">配对成功后这里会自动更新。关闭窗口会取消配对。</p>
-    <div class="row"><span class="spacer"></span><button type="button" class="btn ghost">取消</button></div>`);
-  dialog.querySelector(".ghost").onclick = () => dialog.close();
+    <div class="row dialog-foot"><button type="button" class="btn">取消</button></div>`);
+  dialog.querySelector(".dialog-foot .btn").onclick = () => dialog.close();
 
   const showLeft = () => {
     const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
@@ -128,7 +128,7 @@ async function pairDevice(dialog, body) {
       blocked: ["配对码已作废", "输错的次数太多，这个配对码不能再用了，请重新生成一个。"],
     }[state] || ["配对已取消", "这个配对码不能再用了。可能是共享模型有变动、共享已关闭，或者在别处生成了新的配对码。"];
     drawDialog(dialog, `<h3>${title}</h3><p>${esc(text)}</p><p role="status" class="small warn-line"></p>
-      <div class="row"><span class="spacer"></span>
+      <div class="row dialog-foot">
       <button type="button" class="btn ${state === "done" ? "primary" : "ghost"}">关闭</button>
       ${state === "done" ? "" : '<button type="button" class="btn primary" data-again>重新生成</button>'}</div>`);
     dialog.querySelector(".btn").onclick = () => dialog.close();
@@ -170,12 +170,12 @@ function editDevice(models, device) {
   dialog.className = "device-dialog";
   drawDialog(dialog, `<form>
     <h3>${device ? "管理设备" : "添加设备"}</h3>
-    <label>设备名称 <input class="glass-input" name="label" maxlength="48" required autofocus value="${esc(device?.name || "")}"></label>
+    <label class="device-name">设备名称 <input class="field" name="label" maxlength="48" required autofocus value="${esc(device?.name || "")}"></label>
     <h4 id="device-models">允许使用的模型</h4>
-    <div role="group" aria-labelledby="device-models">${models.map(id => `<label class="switch-row"><input type="checkbox" name="model" value="${esc(id)}" ${device?.models.includes(id) ? "checked" : ""}>${esc(id)}</label>`).join("")}</div>
+    <div class="inset device-models" role="group" aria-labelledby="device-models">${models.map(id => `<label class="switch-row"><input type="checkbox" name="model" value="${esc(id)}" ${device?.models.includes(id) ? "checked" : ""}>${esc(id)}</label>`).join("")}</div>
     ${device ? "" : '<p class="small muted">对方也运行 Local Model Manager 时用配对码，不用复制长密钥。其他客户端请用设备密钥。</p>'}
     <p role="status" class="small warn-line"></p>
-    <div class="row"><span class="spacer"></span><button type="button" class="btn ghost">取消</button>
+    <div class="row dialog-foot"><button type="button" class="btn ghost">取消</button>
       ${device ? "" : '<button type="button" class="btn" data-key>生成设备密钥</button>'}
       <button type="submit" class="btn primary">${device ? "保存" : "生成配对码"}</button></div>
     </form>`);
@@ -211,7 +211,7 @@ function editDevice(models, device) {
       });
       if (device) return dialog.close();
       drawDialog(dialog, `<h3>设备密钥已生成</h3><p>密钥只显示这一次，请复制到设备的 API key 输入框。</p>
-        <code>${esc(result.key)}</code><div class="row"><span class="spacer"></span>
+        <code>${esc(result.key)}</code><div class="row dialog-foot">
         <button class="btn ghost">关闭</button><button class="btn primary">复制密钥</button></div>`);
       dialog.querySelector(".ghost").onclick = () => dialog.close();
       const copy = dialog.querySelector(".primary");
@@ -287,9 +287,9 @@ function renderSharing(panel, state, choosing = false) {
   };
   const rows = [["OpenAI", "/v1"], ["按档位选模型", "/variants/v1"], ["OpenCode", "/opencode"], ["Anthropic", ""], ["Ollama", ""]];
   const showOptions = enabled || choosing;
-  const networkSwitch = (name, label, note) => `<label class="switch-row">
-      <input type="checkbox" data-network="${name}" ${state[name] ? "checked" : ""}>${label}</label>
-      <p class="small muted">${note}</p>`;
+  const networkSwitch = (name, label, note) => `<div class="setting"><label class="switch-row">
+      <input type="checkbox" class="switch" data-network="${name}" aria-describedby="${name}-note" ${state[name] ? "checked" : ""}>${label}</label>
+      <p class="small muted" id="${name}-note">${note}</p></div>`;
   const modelOption = id => {
     const info = state.capabilities?.[id];
     const context = info?.context ? `${fmtNum(info.context)} tokens` : "上下文待引擎确认";
@@ -302,7 +302,7 @@ function renderSharing(panel, state, choosing = false) {
       <label class="switch-row">
         <span class="state"><i class="dot ${active ? "ready" : enabled ? "loading" : ""}"></i>
         ${active ? "已开启" : enabled ? "等待连接" : choosing ? "选择共享模型" : "已关闭"}</span>
-        <input type="checkbox" aria-label="家庭局域网共享" id="lan-toggle" ${showOptions ? "checked" : ""}>
+        <input type="checkbox" class="switch" aria-label="家庭局域网共享" id="lan-toggle" ${showOptions ? "checked" : ""}>
       </label>
     </div>
     ${state.errors.map(e => `<p class="warn-line">${esc(errors[e] || "无法监听 " + e)}</p>`).join("")}
@@ -313,9 +313,9 @@ function renderSharing(panel, state, choosing = false) {
       ${enabled ? networkSwitch("tailscale", "允许通过 Tailscale 访问",
         "出门在外也能用。只有能在 Tailscale 里连到这台电脑的设备可以用，仍然需要密钥，传输由 Tailscale 加密。请不要用 <code>tailscale serve</code> 或 Funnel 转发本机端口，那样会把管理页面也暴露出去。")
         + networkSwitch("ipv6", "允许通过 IPv6 局域网访问", "只接受同一网段的设备，只开放 fd 开头的私有 IPv6 地址，公网 IPv6 地址不会开放。这类地址可能会变，能用局域网或 Tailscale 地址时优先用它们。") : ""}
-      ${addresses.length > 1 ? `<label>查看地址 <select id="lan-address" class="glass-input">${sharedAddresses(state).map(a =>
+      ${addresses.length > 1 ? `<label class="lan-pick">查看地址 <select id="lan-address" class="field">${sharedAddresses(state).map(a =>
         `<option value="${esc(a.url)}" ${a.url === address ? "selected" : ""}>${a.network ? a.network + " · " : ""}${esc(a.url)}</option>`).join("")}</select></label>` : ""}
-      ${enabled ? `<dl class="kv">
+      ${enabled ? `<dl class="kv lines">
         ${active ? rows.map(([name, suffix]) => `<dt>${name}</dt><dd class="row">
           <code data-suffix="${suffix}">${esc(address + suffix)}</code>
           <button class="btn small copy-url" aria-label="复制 ${name} 地址">复制</button></dd>`).join("") : ""}
@@ -336,21 +336,21 @@ function renderSharing(panel, state, choosing = false) {
         </ol>
         <p class="small muted">列表约每 10 分钟刷新。上下文显示的是共享端实际加载的容量，何时压缩由 OpenCode 自己决定。撤销共享会立即阻止新请求；重新生成密钥后请重新连接。</p>
       </details>` : ""}
-      ${enabled ? `<div class="row"><h4>设备密钥</h4><span class="spacer"></span>
+      ${enabled ? `<div class="row part"><h4>设备密钥</h4><span class="spacer"></span>
         <button class="btn small" id="device-add" ${selected.length ? "" : "disabled"}>添加设备</button></div>
-        <div class="small muted">设备密钥只能使用分配的模型。通用密钥可以使用全部共享模型。已分发通用密钥时，请重新生成后再按设备授权。</div>
+        <div class="small muted lan-note">设备密钥只能使用分配的模型。通用密钥可以使用全部共享模型。已分发通用密钥时，请重新生成后再按设备授权。</div>
         ${state.devices.map((device, i) => `<div class="row device-row">
           <div><b>${esc(device.name)}</b><div class="small muted">${esc(device.models.join("、") || "未分配模型")}</div></div>
           <span class="spacer"></span><button class="btn small" data-manage="${i}" aria-label="管理 ${esc(device.name)}">管理</button>
           <button class="btn small ghost" data-revoke="${i}" aria-label="撤销 ${esc(device.name)}">撤销</button></div>`).join("")}
-        <h4>最近访问</h4><div id="lan-recent" class="small"></div>` : ""}
-      <h4 id="lan-models-name">共享模型</h4>
+        <h4 class="part">最近访问</h4><div id="lan-recent" class="small"></div>` : ""}
+      <h4 class="part" id="lan-models-name">共享模型</h4>
       <p class="small muted">家庭设备可按需加载勾选的本地模型。取消共享会同时移除该模型的设备授权。正在生成回复时不会自动切换模型。</p>
       ${state.unavailable_count ? '<p class="warn-line">部分原有模型或引擎已变更，请重新选择。</p>' : ""}
       <div class="lan-models" role="group" aria-labelledby="lan-models-name">${available.map(modelOption).join("") ||
         '<span class="muted">未找到可共享模型。请先添加可离线运行的内置引擎和本地模型。</span>'}</div>
-      <div class="row"><button class="btn primary small" id="share-save">${enabled ? "保存选择" : "开启共享"}</button>
-        <button class="btn ghost small" id="share-cancel">取消</button></div>
+      <div class="row"><button class="btn primary" id="share-save">${enabled ? "保存选择" : "开启共享"}</button>
+        <button class="btn ghost" id="share-cancel">取消</button></div>
     `}`;
   keepFocus(panel, () => { panel.innerHTML = html; }, () => $("#lan-toggle", panel));
   const find = selector => $(selector, panel);
@@ -490,26 +490,32 @@ function cindyCandidateLabel(path, info) {
   return `${base}（最近使用 ${shortTime(info.modified_ms)}）`;
 }
 
+const databaseLabel = data => (data.path && data.state !== "not_found" ? "更换数据库" : "选择数据库");
+
 function databaseControls(data, isCindy = false) {
   const path = data.path ? `<p class="mono muted small">${esc(data.path)}</p>` : "";
   if (data.auto_sync) return path;
   const native = !!window.__TAURI__;
   const candidates = data.candidates || [];
-  const label = data.path && data.state !== "not_found" ? "更换数据库" : "选择数据库";
-  const placeholder = isCindy ? "请输入 cindy-*.db 的完整路径" : "请输入 webui.db 的完整路径";
+  const label = databaseLabel(data);
   return `${path}
     ${candidates.map((candidate, i) => `<button class="btn small db-candidate" data-index="${i}">${isCindy
       ? `<strong>${esc(cindyCandidateLabel(candidate, data.candidate_info?.[i]))}</strong><br><span class="mono small muted">${esc(candidate)}</span>`
       : esc(candidate)}</button>`).join("")}
-    <div class="row">
+    ${native || data.database_selected ? `<div class="row">
       ${native ? `<button class="btn small db-browse">${label}…</button>` : ""}
       ${data.database_selected ? '<button class="btn small db-reset">恢复默认位置</button>' : ""}
-    </div>
-    ${native ? "" : `<details><summary>${label}</summary>
-      <form class="row db-form">
-        <input class="glass-input" required aria-label="数据库绝对路径" placeholder="${placeholder}">
-        <button class="btn small">使用此路径</button>
-      </form></details>`}`;
+    </div>` : ""}`;
+}
+
+// Typing the path, where there is no file picker. It sits with the other things that open.
+function databaseForm(data, isCindy) {
+  if (data.auto_sync || window.__TAURI__) return "";
+  return `<details><summary>${databaseLabel(data)}</summary>
+    <form class="row db-form">
+      <input class="field" required aria-label="数据库绝对路径" placeholder="${isCindy ? "请输入 cindy-*.db 的完整路径" : "请输入 webui.db 的完整路径"}">
+      <button class="btn small">使用此路径</button>
+    </form></details>`;
 }
 
 function bindDatabaseControls(card, data, isCindy = false) {
@@ -653,7 +659,8 @@ async function renderClient(card, body = null, recheck = true) {
       return renderClient(card);
     }
     card.innerHTML = `<h3>${name}</h3><p>无法读取配置，请检查文件权限。</p>
-      ${isCode ? "" : isCindy ? cindyDetails({}, null) : webuiDetails({})}<button class="btn small" aria-label="重试 ${name}">重试</button>`;
+      <button class="btn small" aria-label="重试 ${name}">重试</button>
+      ${isCode ? "" : `<div class="more">${isCindy ? cindyDetails({}, null) : webuiDetails({})}</div>`}`;
     $("button", card).onclick = () => renderClient(card);
     return;
   }
@@ -702,28 +709,31 @@ async function renderClient(card, body = null, recheck = true) {
   const scope = isCode ? "网关地址、模型列表、推理档位和上下文容量"
     : isCindy ? "网关地址、模型列表、推理档位、多模态和上下文容量"
     : "网关地址和推理档位";
+  // Waiting for the user, unlike a client that just isn't set up.
+  const attention = !!reason || ["outdated", "modified", "unavailable", "multiple", "disabled"].includes(state);
+  const actions = `
+      ${canSave ? `<button class="btn primary ${saveClass}" aria-label="${saveLabel} ${name}">${saveLabel}</button>` : ""}
+      ${data.takeover ? '<button class="btn primary oc-takeover">预览并接管…</button>' : ""}
+      ${entries.length ? '<button class="btn oc-copy">复制配置</button>' : ""}
+      ${isCode && (reason || state === "unavailable") ? '<button class="btn oc-open">打开配置目录</button>' : ""}
+      ${(!canSave && state !== "current") || state === "not_detected" ? `<button class="btn client-retry" aria-label="重新检测 ${name}">重新检测</button>` : ""}
+      ${isCindy && data.kept ? '<button class="btn cindy-restore">恢复改过的配置</button>' : ""}
+      ${isCindy && data.removable ? '<button class="btn danger cindy-remove">从 Cindy 移除</button>' : ""}`.trim();
   const html = `
-    <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : ""}" title="${state === "current" ? "本机配置一致，尚未测试推理" : ""}">${reason?.[0] || labels[state]}</span></div>
+    <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : attention ? "warn" : ""}" title="${state === "current" ? "本机配置一致，尚未测试推理" : ""}">${reason?.[0] || labels[state]}</span></div>
     ${reason || hint[state] ? `<p>${esc(reason?.[1] || hint[state])}</p>` : ""}
     ${data.backup ? `<p class="small">原配置已备份至 <span class="mono">${esc(data.backup)}</span></p>` : ""}
     ${isCindy && data.kept ? `<p class="small muted cindy-kept">你在 Cindy 里改过的配置有一份备份（${esc(shortTime(data.kept.kept_ms))}，${data.kept.models} 个模型），可以恢复。</p>` : ""}
     ${isDb ? databaseControls(data, isCindy) : ""}
     ${enabled || canSave || state === "current" ? `<label class="switch-row" title="同步${scope}，关闭后保留配置">
-      <input class="sync" type="checkbox" aria-label="自动同步 ${name}" title="同步${scope}，关闭后保留配置" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
-    <div class="row client-actions">
-      ${canSave ? `<button class="btn primary ${saveClass}" aria-label="${saveLabel} ${name}">${saveLabel}</button>` : ""}
-      ${data.takeover ? '<button class="btn primary oc-takeover">预览并接管…</button>' : ""}
-      ${entries.length ? '<button class="btn oc-copy">复制配置</button>' : ""}
-      ${isCode && (reason || state === "unavailable") ? '<button class="btn small oc-open">打开配置目录</button>' : ""}
-      ${(!canSave && state !== "current") || state === "not_detected" ? `<button class="btn small client-retry" aria-label="重新检测 ${name}">重新检测</button>` : ""}
-      ${isCindy && data.kept ? '<button class="btn small cindy-restore">恢复改过的配置</button>' : ""}
-      ${isCindy && data.removable ? '<button class="btn small danger cindy-remove">从 Cindy 移除</button>' : ""}
-    </div>
+      <input class="sync switch" type="checkbox" aria-label="自动同步 ${name}" title="同步${scope}，关闭后保留配置" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
+    ${actions ? `<div class="row client-actions">${actions}</div>` : ""}
+    <div class="more">${isDb ? databaseForm(data, isCindy) : ""}
     ${isCode ? openCodeDetails(provider, entries) : isCindy ? cindyDetails(data, provider) : webuiDetails(data)}
     ${isCode && (entries.length || path) ? `<details class="oc-config"><summary>查看配置</summary>
       ${path ? `<p class="mono muted">${esc(path)}</p>` : ""}
       ${entries.length ? `<pre class="code" tabindex="0" role="group" aria-label="OpenCode 配置">${esc(JSON.stringify(config, null, 2))}</pre>` : ""}
-    </details>` : ""}`;
+    </details>` : ""}</div>`;
   // Saving disabled the controls, and the one used may be gone now.
   keepFocus(card, () => { card.innerHTML = html; }, () => [...card.querySelectorAll(CONTROLS)].find(usable));
   if (body) {
