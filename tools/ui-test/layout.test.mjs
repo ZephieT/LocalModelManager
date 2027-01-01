@@ -52,15 +52,16 @@ const model = (id, name, size, extra = {}) => ({
 });
 const MODELS = () => [
   model("alpha-27b", "Alpha 27B", 32.8, { mmproj: "x", draft_candidates: ["d"] }),
-  model("by-name-1.5-30b", "by-name-1.5-30b", 0, { format: "remote", quant: null }),
+  model("by-name-1.5-30b", "by-name-1.5-30b", 13.6, { format: "remote", quant: null }),
+  model("only-a-name", "Only A Name", 0, { format: "remote", quant: null }),
   model("gamma-12b", "Gamma_V10_Final", 9.1, { quant: "Q6_K" }),
   model("delta-long", "Delta 4 26B A4B It Ultra Long Name With More Words", 14.4),
 ];
 const SPEED = { "alpha-27b": 63, "by-name-1.5-30b": 16.2, "gamma-12b": 23.2 };
-const FIT = (m) => (m.size_bytes ? { code: "fits", level: "fits", needed_bytes: m.size_bytes * 1.2, limit_bytes: 20.4 * GiB, ctx_size: 65536 } : { code: "no_metadata", level: "uncertain", needed_bytes: 0, limit_bytes: 20.4 * GiB, ctx_size: null });
-function data({ count = 4, running = null, many = false }) {
+const FIT = (m) => (m.format !== "remote" ? { code: "fits", level: "fits", needed_bytes: m.size_bytes * 1.2, limit_bytes: 20.4 * GiB, ctx_size: 65536 } : { code: "no_metadata", level: "uncertain", needed_bytes: m.size_bytes * 1.08, limit_bytes: 20.4 * GiB, ctx_size: null });
+function data({ count = 5, running = null, many = false }) {
   let models = MODELS().slice(0, count);
-  if (many) models = Array.from({ length: 12 }, (_, i) => ({ ...MODELS()[i % 4], id: `m-${i}`, display_name: `${MODELS()[i % 4].display_name} ${i}` }));
+  if (many) models = Array.from({ length: 12 }, (_, i) => ({ ...MODELS()[i % 5], id: `m-${i}`, display_name: `${MODELS()[i % 5].display_name} ${i}` }));
   if (running) {
     const m = models.find((x) => x.id === running);
     m.instance = { active: 0, base_url: "http://127.0.0.1:9/v1", beside: false, context: 65536, context_source: "set", engine: "fake", est_memory_bytes: 12 * GiB, last_gen_tps: null, managed: true, model_id: m.id, port: 18100, requests: 0, state: "ready", unloaded: [], warnings: [] };
@@ -150,7 +151,7 @@ function measure({ box, edge, gap, pad }) {
 }
 const PAGE = () => { const r = (s) => document.querySelector(s).getBoundingClientRect(); return { box: ".view:not(.hidden)", edge: [r("#title").left, r("#rescan").right], gap: 16, pad: 20 }; };
 
-const STATES = { "nothing runs": {}, "one runs": { running: "gamma-12b" }, "the one without a size runs": { running: "by-name-1.5-30b" }, "three models": { count: 3 }, "one model": { count: 1 }, "many models": { many: true } };
+const STATES = { "nothing runs": {}, "one runs": { running: "gamma-12b" }, "one known only by name runs": { running: "only-a-name" }, "three models": { count: 3 }, "four models": { count: 4 }, "one model": { count: 1 }, "many models": { many: true } };
 test("the models page keeps its lines in every state and size", { skip, timeout: 120000 }, async () => {
   const found = [];
   for (const [label, state] of Object.entries(STATES)) for (const size of SIZES) {

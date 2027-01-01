@@ -68,7 +68,7 @@ function fitText(fit) {
     case "gpu_partial": return `全部放进显存需要约 ${needed}，可用显存约 ${limit}，${length}。放不下的部分会用内存，速度较慢。`;
     case "memory_capped": return `需要约 ${needed}，引擎最多用 ${limit}，可以运行，但可能较慢。`;
     case "context_unknown": return `上下文长度由引擎决定，没法准确估算，大约需要 ${needed}，上限 ${limit}。`;
-    case "no_metadata": return fit.needed_bytes ? `读不到模型的结构信息，没法准确估算，至少需要约 ${needed}，上限 ${limit}。` : "读不到模型的大小和结构，没法估算需要多少内存。";
+    case "no_metadata": return fit.needed_bytes ? `至少需要约 ${needed}，上限 ${limit}，读不到更多信息。` : "读不到模型的大小和结构，没法估算需要多少内存。";
     case "no_engine": return "没有找到能运行它的引擎，请到「推理引擎」设置。";
     case "remote_reference": return "这里只记了模型名称，文件由引擎自己管理，没法估算。";
     case "file_missing": return "找不到模型文件，请检查外接磁盘，然后重新检测。";
