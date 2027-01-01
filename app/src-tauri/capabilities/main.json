@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The app's own page may move the window, set its theme, open a file picker, open an official release in the default browser, install an update, switch launch at login and show a sample notification.",
+  "description": "The app's own page may move the window, set its theme, open a file picker, open an official release in the default browser, install an update, switch launch at login, show a sample notification and read whether the system reduces transparency.",
   "windows": [
     "main"
   ],
@@ -27,6 +27,7 @@
     "allow-desktop-state",
     "allow-desktop-autostart",
     "allow-desktop-try-notification",
+    "allow-desktop-reduce-transparency",
     {
       "identifier": "opener:allow-open-url",
       "allow": [{ "url": "https://github.com/*/*/releases/tag/*" }]

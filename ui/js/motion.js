@@ -155,7 +155,10 @@ const Motion = (() => {
       last = go(panel, [{ transformOrigin: "0 0", transform: "none", opacity: 1 }, { opacity: 1, offset: 0.7 }, { ...atSource(panel, layer.source), opacity: 0 }], 250);
     } else last = go(panel, [{ scale: 1, opacity: 1 }, { scale: 0.94, opacity: 0 }], 170);
     leaving.set(layer, moves);
-    last.onfinish = () => { if (leaving.has(layer)) { layer.classList.add("hidden"); stay(layer); } };
+    // The timer covers a busy or hidden window, where the end of an animation may come late.
+    const gone = () => { if (leaving.get(layer) !== moves) return; layer.classList.add("hidden"); stay(layer); };
+    last.onfinish = gone;
+    setTimeout(gone, 400);
   }
 
   // ---- The models page and the run bar

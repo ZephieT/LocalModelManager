@@ -114,11 +114,11 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 .view { flex: 1; overflow: auto; padding: 76px 28px 32px; scroll-padding: 76px 0 24px; scrollbar-width: thin; scrollbar-color: var(--fill-2) transparent;
   -webkit-mask-image: linear-gradient(transparent 48px, #000 66px); mask-image: linear-gradient(transparent 48px, #000 66px); }
 .barred .view { padding-bottom: 124px; scroll-padding-bottom: 104px; }
-/* In the app the title bar buttons sit over the side bar. Everything along the top moves the window. */
+/* On macOS the window buttons sit over the side bar. Everything along the top moves the window. */
 .dragstrip { display: none; }
 body.native .dragstrip { display: block; position: fixed; top: 0; left: 0; right: 0; height: 30px; z-index: 0; -webkit-app-region: drag; app-region: drag; }
 body.native .app[inert] { pointer-events: none; }
-body.native .brand { padding-top: 26px; margin-top: 2px; }
+body.mac .brand { padding-top: 26px; margin-top: 2px; }
 
 /* ---- Controls ---- */
 .btn { color: var(--text); background: var(--fill); border: 0; border-radius: 999px; padding: 6px 14px; font: inherit; font-weight: 500; cursor: pointer; transition: background .2s; }

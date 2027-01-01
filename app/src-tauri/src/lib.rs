@@ -150,6 +150,7 @@ pub fn run() {
             desktop::desktop_state,
             desktop::desktop_autostart,
             desktop::desktop_try_notification,
+            desktop::desktop_reduce_transparency,
         ])
         .setup(|app| {
             // An old daemon may still expose management on every interface.

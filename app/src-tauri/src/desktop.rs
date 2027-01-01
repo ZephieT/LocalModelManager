@@ -66,6 +66,17 @@ pub async fn desktop_try_notification(app: AppHandle) {
     crate::notify::send(&app, "通知已开启", "以后会像这样通知你。");
 }
 
+/// Whether the system is set to reduce transparency. None where the page can tell by itself: WebView2 passes
+/// the Windows setting on as a media query, and WebKit on macOS has none for it.
+/// Not async, so that it runs on the main thread, as AppKit wants.
+#[tauri::command]
+pub fn desktop_reduce_transparency() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    return Some(objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency());
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// The program the login entry should start.
 fn program(app: &AppHandle) -> Option<PathBuf> {
     tauri::process::current_binary(&app.env()).ok()

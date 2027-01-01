@@ -260,7 +260,11 @@ function warnText(w) {
   }
 }
 
-if (new URLSearchParams(location.search).get("shell") === "tauri") document.body.classList.add("native");
+if (new URLSearchParams(location.search).get("shell") === "tauri") {
+  document.body.classList.add("native");
+  // Only macOS puts the window's buttons over the page.
+  if (/Mac/.test(navigator.platform)) document.body.classList.add("mac");
+}
 
 // The native window's Tauri API, when the page runs inside the app.
 const tauriWin = () => {

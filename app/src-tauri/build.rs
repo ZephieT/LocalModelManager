@@ -11,6 +11,7 @@ fn main() {
         "desktop_state",
         "desktop_autostart",
         "desktop_try_notification",
+        "desktop_reduce_transparency",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands)).expect("tauri build script failed");
 }
