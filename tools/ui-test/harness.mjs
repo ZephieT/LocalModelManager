@@ -232,7 +232,10 @@ export async function openPage(base, { hash = "", storage = {}, shell = null, st
     // What a model is doing, in the page's words.
     state(id) {
       const card = page.card(id);
-      return card && (card.querySelector(".state")?.textContent.trim() ?? "未加载");
+      if (!card) return null;
+      const said = card.querySelector(".state");
+      if (said) return said.textContent.trim();
+      return card.querySelector('[data-act="load"]') && !/加载失败/.test(card.textContent) ? "未加载" : null;
     },
     close() {
       process.off("unhandledRejection", onRejection);

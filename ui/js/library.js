@@ -159,7 +159,7 @@ async function libraryAction(event) {
 
 // Opens the models page at one card. A search that would hide the card is cleared.
 function showInModels(id) {
-  const card = () => [...document.querySelectorAll("#models [data-id]")].find((el) => el.dataset.id === id)?.closest(".model");
+  const card = () => [...document.querySelectorAll("#models .model")].find((el) => el.dataset.model === id);
   location.hash = "#models";
   route();
   renderModels();

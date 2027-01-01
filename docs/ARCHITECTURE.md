@@ -77,7 +77,7 @@
 
 - **哪些是玻璃。** 侧栏、右上角的搜索和按钮、运行条、抽屉、对话框和底部提示，类名 `.glass`，大面板再加 `.sheet`。玻璃里面不再放玻璃。内容用 `.card`（一组内容）、`.inset`（组里的一块）和 `.field`（输入框）
 - **颜色。** 都从 `style.css` 开头的变量取，浅色、深色各一套，两份深色的内容要一样。强调色只给一个页面里最主要的动作，状态色只表示状态，而且状态一定有文字。每个模型系列有一个色相（`hue()`，写在元素的 `--h` 上，配 `.hued`），只用来认系列和画数据
-- **旧系统。** 最低要在 macOS 12 的 WebKit 里完整显示：不用 `light-dark()`；`oklch`、`color-mix`、滚动动画放进 `@supports`，或者先写一行普通颜色。边缘折射（`backdrop-filter` 里的 SVG 滤镜）只有 Chromium 支持，也就是 Windows 和 Chrome，Mac 上是同样的玻璃，只是边缘不弯
+- **旧系统。** 最低要在 macOS 12 的 WebKit 里完整显示：不用 `light-dark()`；`oklch`、`color-mix`、滚动动画放进 `@supports`，不要靠“先写一行普通颜色”：带 `var()` 的第二行在旧 WebKit 里也会生效，然后变成无效值。边缘折射（`backdrop-filter` 里的 SVG 滤镜）只有 Chromium 支持，也就是 Windows 和 Chrome，Mac 上是同样的玻璃，只是边缘不弯
 - **动效。** 都走 `motion.js`，只动 `transform`、`opacity` 和 `clip-path`，随时能打断，不让页面逻辑等动画。空闲时没有一直在动的东西。系统要求减少动态效果，或者 WebView 不支持时，直接到结果
 - **设置。** 改了马上生效的用开关（`<input type="checkbox" class="switch">`），要点保存的用复选框
 

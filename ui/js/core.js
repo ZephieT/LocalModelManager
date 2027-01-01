@@ -142,10 +142,11 @@ function closeDialog(layer) {
 // Escape closes the topmost dialog only, and Tab stays inside it.
 document.addEventListener("keydown", (e) => {
   if (composing(e)) return;
-  if (e.key === "Escape" && hideTip()) return;
+  // Handled here: preventDefault tells everything else that this Escape is used up.
+  if (e.key === "Escape" && hideTip()) return e.preventDefault();
   const top = dialogs.at(-1);
   if (!top) return;
-  if (e.key === "Escape") return top.close();
+  if (e.key === "Escape") { e.preventDefault(); return top.close(); }
   // WebKitGTK gives Shift+Tab another key name.
   if (e.key !== "Tab" && e.code !== "Tab") return;
   const box = dialogBox(top.layer);

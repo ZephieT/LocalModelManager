@@ -148,6 +148,7 @@ async function refreshModels() {
     .map(m => [m.id, m.display_name, m.remote_capabilities]).sort(([a], [b]) => a.localeCompare(b)));
   const changed = peerState(models) !== peerState(r.models);
   models = r.models;
+  noticeRequests();
   renderModels();
   if (changed && location.hash === "#connect" && $("#opencode")?.clientData) {
     renderClient($("#opencode"));

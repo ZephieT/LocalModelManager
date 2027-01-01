@@ -114,13 +114,52 @@ test("the run bar stands in for the card on other pages, and opens", async () =>
     assert.equal(page.$("#runbar .line").getAttribute("aria-expanded"), "false");
     assert.equal(page.document.activeElement, page.$("#runbar .line"));
 
-    page.click('#runbar [data-act="monitor"]');
+    page.click("#runbar .line");
+    const monitor = page.$('#runbar [data-act="monitor"]');
+    monitor.focus();
+    page.click(monitor);
     await page.waitFor(() => page.visible("#drawer") && page.$("#mon .mon-grid"), { message: "monitor" });
     page.key("Escape");
-    page.click('#runbar [data-act="unload"]');
+    assert.equal(page.$("#runbar .line").getAttribute("aria-expanded"), "true", "one Escape closes one layer");
+    assert.equal(page.document.activeElement, monitor);
+    const unload = page.$('#runbar [data-act="unload"]');
+    unload.focus();
+    page.click(unload);
     await page.waitFor(() => !barShown(page), { message: "bar gone with the model" });
+    assert.equal(page.document.activeElement.id, "title", "the focus doesn't go with it");
   });
   await unloadAll();
+});
+
+test("the card shows the new state when one model follows the other at once", async () => {
+  const list = await read("/lmm/models");
+  const set = (id, state) => list.models.forEach((m) => {
+    m.instance = m.id === id ? { model_id: id, engine: "fake", state, managed: true, active: 0, port: 9999, est_memory_bytes: GiB, warnings: [] } : null;
+  });
+  const idle = { active: 0, live: [], last: null, recent: [], totals: { requests: 0 }, context: {}, diagnostics: [], state: { state: "ready" } };
+  set(A, "ready");
+  const stub = { "/lmm/models": () => list, [`/lmm/models/${A}/monitor`]: () => idle, [`/lmm/models/${B}/monitor`]: () => idle };
+  await withPage({ stub }, async (page) => {
+    const now = () => page.text(".hero .now");
+    await page.waitFor(() => now() === "等待第一个请求");
+    set(B, "loading");
+    await page.window.tick();
+    assert.match(now(), /正在读入内存|正在加载/);
+    set(B, "ready");
+    await page.window.tick();
+    await page.waitFor(() => now() === "等待第一个请求", { message: "no longer loading" });
+  });
+});
+
+test("no answer from modeld isn't told as no models", async () => {
+  const page = await openPage(lmm.base, { stub: { "/lmm/models": () => { throw new Error("down"); } } });
+  try {
+    await page.waitFor(() => page.visible("#toast"));
+    await new Promise((r) => setTimeout(r, 900));
+    assert.ok(!/添加你的第一个模型/.test(page.text("#models-empty")));
+  } finally {
+    page.close();
+  }
 });
 
 test("a failed load stays on top with what to do about it", async () => {

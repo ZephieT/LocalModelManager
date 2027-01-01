@@ -18,16 +18,14 @@ async function pollLive() {
   if (m && !document.hidden) {
     const data = await api(`/lmm/models/${encodeURIComponent(m.id)}/monitor?recent=24`).catch(() => null);
     if (live.id === m.id && data) {
-      const was = m.instance.active > 0;
       live.data = data;
       sample(data);
       busy = data.active > 0 || data.state?.state === "loading" || live.track.some(Boolean);
       const now = models.find((x) => x.id === m.id);
       if (now?.instance && now.instance.state === "ready" && now.instance.active !== data.active) {
         now.instance.active = data.active;
+        noticeRequests();
         renderModels();
-        // A finished request changes the averages.
-        if (was && !data.active) refreshFacts(loadSpeeds, 1200);
       }
       paintLive();
     }
@@ -99,7 +97,7 @@ function paintLive() {
     const key = minute ? live.track.join() : recent.join();
     if (el.curveOf === key) continue;
     el.curveOf = key;
-    el.innerHTML = curveInner(minute ? live.track : recent, { w: 480, h: 120, slots: minute ? MINUTE : recent.length });
+    el.innerHTML = curveInner(minute ? live.track : recent, { w: 480, h: 120, slots: minute ? MINUTE : recent.length, name: el.closest("#runbar") ? "bar-curve" : "card-curve" });
   }
   if (run.open) sizePanel();
 }
@@ -135,6 +133,9 @@ function drawRun() {
     if (!run.shown) Motion.unroll(bar);
   } else if (run.shown) {
     openRun(false);
+    // The focus doesn't go away with the bar: the same button of the card gets it, or the page's title.
+    const at = inUse();
+    if (at && bar.contains(at)) ((inView && card.querySelector(`[data-act="${at.dataset.act}"]`)) || $("#title")).focus({ preventScroll: true });
     Motion.roll(bar);
   }
   run.shown = show;
@@ -168,11 +169,15 @@ function openRun(on) {
 }
 // The card counts as seen while a part of it is below the title.
 function watchCard(card) {
+  // Off screen nothing can be seen, so the card is looked at afresh when the page comes back.
+  if ($("#view-models").classList.contains("hidden")) card = null;
   if (run.seen === card) return;
   run.eye?.disconnect();
   run.seen = card;
   run.cardInView = !!card;
   if (!card || !window.IntersectionObserver) return;
+  const { top, bottom } = card.getBoundingClientRect();
+  run.cardInView = bottom > 70 && top < innerHeight;
   run.eye = new IntersectionObserver(([e]) => {
     if (run.cardInView === e.isIntersecting || $("#view-models").classList.contains("hidden")) return;
     run.cardInView = e.isIntersecting;
@@ -186,7 +191,7 @@ document.addEventListener("click", (e) => {
   if (run.open && !e.target.closest("#runbar, .drawer, .ask")) openRun(false);
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape" || !run.open || dialogs.length || composing(e)) return;
+  if (e.key !== "Escape" || e.defaultPrevented || !run.open || dialogs.length || composing(e)) return;
   openRun(false);
   $("#runbar .line").focus();
 });

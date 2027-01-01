@@ -4,13 +4,15 @@
 // Part of the built-in UI: index.html loads these files in order and they share one global scope.
 
 // open: the row of the table that is unfolded. main: the model in the large card.
-const board = { open: null, sort: "name", main: null, ready: false };
+// started: the figures are being read for the first time, ready: the page may be drawn.
+const board = { open: null, sort: "name", main: null, started: false, ready: false };
 // What the list itself doesn't say. fit: the library's estimate. usage: 30 days of requests. recent: the latest speeds.
 const facts = { fit: new Map(), usage: new Map(), recent: new Map(), staleFit: true, run: 0, speedRun: 0 };
 const FEW = 6; // up to here every model gets a card and there is no table
 
 const GiB = 1024 ** 3;
-const gib = (b) => (b / GiB >= 9.95 ? (b / GiB).toFixed(0) : (b / GiB).toFixed(1));
+// A model that is only a name has no size: that is unknown, not zero.
+const gib = (b) => (!b ? "–" : b / GiB >= 9.95 ? (b / GiB).toFixed(0) : (b / GiB).toFixed(1));
 const kilo = (n) => (n >= 1024 ? Math.round(n / 1024) + "k" : String(n));
 const isUp = (m) => !!m.instance && m.instance.state !== "failed";
 const canRun = (m) => (m.engines || []).some((id) => !status || status.engines.some((e) => e.installed && e.id === id));
@@ -47,11 +49,14 @@ async function loadSpeeds() {
   if (run !== facts.speedRun) return;
   if (usage) facts.usage = new Map(usage.by_model.map((r) => [r.model_id, r]));
   if (!log) return;
+  // The log keeps the ID a model had at the time.
+  const present = new Map(models.flatMap((m) => (m.aliases || []).map((old) => [old, m.id])));
   facts.recent = new Map();
   for (const r of log.requests) {
     if (!(r.gen_tps > 0) || r.result === "failed") continue;
-    if (!facts.recent.has(r.model_id)) facts.recent.set(r.model_id, []);
-    facts.recent.get(r.model_id).unshift(r.gen_tps); // oldest first
+    const id = present.get(r.model_id) || r.model_id;
+    if (!facts.recent.has(id)) facts.recent.set(id, []);
+    facts.recent.get(id).unshift(r.gen_tps); // oldest first
   }
 }
 // The first drawing waits a moment for the figures, so that the page doesn't rearrange itself right away.
@@ -67,7 +72,7 @@ function refreshFacts(what = loadFacts, wait = 150) {
   clearTimeout(what.timer);
   what.timer = setTimeout(async () => {
     // Off screen the page only remembers that its figures are old.
-    if (what === loadFacts && !boardShown()) return;
+    if (!board.started || (what === loadFacts && !boardShown())) return;
     await what();
     renderModels();
   }, wait);
@@ -77,6 +82,13 @@ onEvent((e) => {
   facts.staleFit = true;
   if (boardShown()) refreshFacts();
 });
+// No event tells that a request has ended, but it shows in the list: then the averages are read again.
+let answered = "";
+function noticeRequests() {
+  const now = models.filter((m) => m.instance).map((m) => [m.id, m.instance.requests, m.instance.last_gen_tps, !m.instance.active].join()).join(";");
+  if (answered && now !== answered && board.ready && !document.hidden) refreshFacts(loadSpeeds, 1200);
+  answered = now;
+}
 const syncFacts = () => { if (board.ready && facts.staleFit && boardShown()) refreshFacts(); };
 document.addEventListener("visibilitychange", syncFacts);
 
@@ -93,13 +105,13 @@ const fitOf = (m) => facts.fit.get(m.id)?.fit;
 const budgetOf = (m) => fitOf(m)?.limit_bytes || status?.memory?.budget_bytes || 0;
 // What it takes in memory: what it was loaded with, the library's estimate, or at least its files.
 const memoryOf = (m) => (isUp(m) && m.instance.est_memory_bytes) || fitOf(m)?.needed_bytes || m.size_bytes || 0;
+const usedAt = (m) => Math.max(facts.fit.get(m.id)?.last_used_ms || 0, facts.usage.get(m.id)?.last_ms || 0);
 function lastUsed(m) {
-  const at = facts.fit.get(m.id)?.last_used_ms || facts.usage.get(m.id)?.last_ms;
+  const at = usedAt(m);
   if (!at) return "";
   const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(at).setHours(0, 0, 0, 0)) / 864e5);
   return days <= 0 ? "今天" : days === 1 ? "昨天" : days < 60 ? `${days} 天前` : new Date(at).toLocaleDateString("zh-CN");
 }
-const usedAt = (m) => facts.fit.get(m.id)?.last_used_ms || facts.usage.get(m.id)?.last_ms || 0;
 
 // Why a model can't be loaded now. A tight or missing estimate is not a reason: it may still run.
 function blocked(m) {
@@ -144,6 +156,7 @@ function goButton(m, small = "") {
 }
 // Memory on one scale everywhere: the full track is what models may use.
 function memoryTrack(m) {
+  if (!memoryOf(m)) return '<div class="track" aria-hidden="true"></div>';
   const share = budgetOf(m) ? memoryOf(m) / budgetOf(m) : 0;
   return `<div class="track ${share > 1 ? "hot" : ""}" aria-hidden="true"><div style="width:${Math.max(2, Math.min(100, share * 100)).toFixed(1)}%"></div></div>`;
 }
@@ -155,8 +168,10 @@ function fitNote(m) {
 }
 
 // A curve that starts at zero, so half the height is half the speed. `slots` leaves room on the left while a minute fills up.
+// `name` goes into the gradient's ID; the page's own curves are counted from one on each drawing, so that the
+// same data gives the same HTML.
 let curveSerial = 0;
-function curveInner(values, { w = 240, h = 40, slots = values.length } = {}) {
+function curveInner(values, { w = 240, h = 40, slots = values.length, name = `curve-${++curveSerial}` } = {}) {
   if (values.length < 2) return "";
   const top = Math.max(...values, 1) * 1.12, from = slots - values.length;
   const p = values.map((v, i) => [((from + i) / Math.max(1, slots - 1)) * w, h - (v / top) * h].map((n) => n.toFixed(1)));
@@ -164,8 +179,7 @@ function curveInner(values, { w = 240, h = 40, slots = values.length } = {}) {
   let d = `M${p[0].join(" ")}`;
   for (let i = 1; i < p.length - 1; i++) d += `Q${p[i].join(" ")} ${mid(p[i], p[i + 1])}`;
   d += `L${p.at(-1).join(" ")}`;
-  const id = `curve-${++curveSerial}`;
-  return `<defs><linearGradient id="${id}" x1="0" x2="0" y1="0" y2="1"><stop offset="0"/><stop offset="1"/></linearGradient></defs><path fill="url(#${id})" d="${d}V${h}H${p[0][0]}Z"/><path class="l" d="${d}" vector-effect="non-scaling-stroke"/>`;
+  return `<defs><linearGradient id="${name}" x1="0" x2="0" y1="0" y2="1"><stop offset="0"/><stop offset="1"/></linearGradient></defs><path fill="url(#${name})" d="${d}V${h}H${p[0][0]}Z"/><path class="l" d="${d}" vector-effect="non-scaling-stroke"/>`;
 }
 const curveSvg = (values) => `<svg class="curve" viewBox="0 0 240 40" preserveAspectRatio="none" aria-hidden="true">${curveInner(values)}</svg>`;
 const fact = (label, value, extra = "") => `<div><dt>${label}</dt><dd>${value}${extra}</dd></div>`;
@@ -182,18 +196,18 @@ function hero(m) {
   return `<section class="hero hued model" data-key="hero" data-model="${esc(m.id)}" style="--h:${hue(m)}" aria-label="${esc(m.display_name || m.id)}">
     <div class="who">${stateOf(m)}<h3 title="${esc(sourceOf(m))}">${esc(m.display_name || m.id)}</h3><p class="what">${what}</p>${residencyLine(m)}
       <div class="row model-actions">${actButton(m, "monitor", "监控")}${actButton(m, "open", "调参")}${actButton(m, "unload", "卸载", "danger")}</div></div>
-    ${inst.state === "loading" ? `<div class="flow"><div class="now"><b class="word">${gib(m.size_bytes || memoryOf(m))} GiB</b><i>正在读入内存</i></div><div class="wait" role="progressbar" aria-label="正在加载"><div></div></div></div>` : liveFlow()}
+    ${inst.state === "loading" ? `<div class="flow"><div class="now">${m.size_bytes ? `<b class="word">${gib(m.size_bytes)} GiB</b><i>正在读入内存</i>` : '<b class="word">正在加载</b>'}</div><div class="wait" role="progressbar" aria-label="正在加载"><div></div></div></div>` : liveFlow()}
     <dl class="facts" data-live="facts"></dl><div class="notes" data-live="notes"></div></section>`;
 }
 
 function alsoRow(m) {
   const inst = m.instance, failed = inst.state === "failed";
-  const about = [m.embedding && "嵌入模型，给知识库检索用", inst.beside && !failed && '<span title="需要不到 1.5 GiB 的嵌入模型单独占一个位置，内存放得下时和聊天模型一起驻留">和聊天模型同时驻留</span>',
-    inst.last_gen_tps != null && `上次 ${fmtTps(inst.last_gen_tps)} tok/s`, !m.external && !failed && `${inst.state === "loading" ? "预计" : ""}占用 ${gb(inst.est_memory_bytes)}`].filter(Boolean).join("，");
+  const about = [versionText(m), ...abilities(m).filter((a) => a !== "嵌入").map(esc), inst.port && `端口 ${esc(inst.port)}`, m.embedding && "嵌入模型，给知识库检索用", inst.beside && !failed && '<span title="需要不到 1.5 GiB 的嵌入模型单独占一个位置，内存放得下时和聊天模型一起驻留">和聊天模型同时驻留</span>',
+    inst.last_gen_tps != null && `上次 ${fmtTps(inst.last_gen_tps)} tok/s`, !m.external && !failed && `预计占用 ${gb(inst.est_memory_bytes)}`].filter(Boolean).join("，");
   return `<section class="also hued model" data-key="a-${esc(m.id)}" data-model="${esc(m.id)}" style="--h:${hue(m)}" aria-label="${esc(m.display_name || m.id)}">
     ${stateOf(m)}<h3 title="${esc(sourceOf(m))}">${esc(m.display_name || m.id)}</h3><span class="about">${about}</span>${residencyLine(m)}<span class="spacer"></span>
     <div class="row">${failed ? "" : actButton(m, "monitor", "监控", "small ghost")}${m.external ? "" : actButton(m, "open", "调参", "small ghost")}
-      ${failed ? actButton(m, "unload", "清除", "small ghost") + actButton(m, "load", "重试", "small primary") : inst.managed ? actButton(m, "unload", "卸载", "small danger") : ""}</div>
+      ${failed ? actButton(m, "unload", "清除", "small ghost") + (canRun(m) ? actButton(m, "load", "重试", "small primary") : '<a class="btn small primary" href="#engines">设置引擎</a>') : inst.managed ? actButton(m, "unload", "卸载", "small danger") : ""}</div>
     ${failed ? failText(m.id, inst.detail) : (inst.warnings || []).map((w) => `<div class="small warn-line">${esc(warnText(w))}</div>`).join("")}</section>`;
 }
 
@@ -208,12 +222,12 @@ function midCard(m) {
     ${speed ? `<div class="meter"><span>速度</span><div class="track" aria-hidden="true"><div style="width:${((speed / fastest) * 100).toFixed(0)}%"></div></div><b>${fmtTps(speed)}</b><i>tok/s</i></div>` : ""}
     ${m.external ? "" : `<div class="meter mem-meter"><span>内存</span>${memoryTrack(m)}<b>${gib(memoryOf(m))}</b><i>GiB</i></div>`}
     ${slow && !stop ? curveSvg(facts.recent.get(m.id).slice(-24)) : ""}${residencyLine(m)}
-    <footer><span class="about">${note}</span>${m.external ? actButton(m, "monitor", "监控", "small ghost") : stop ? stop.fix : actButton(m, "open", "调参", "go plain", icon("tune")) + goButton(m)}</footer></article>`;
+    <footer><span class="about">${note}</span>${m.external ? actButton(m, "monitor", "监控", "small ghost") : actButton(m, "open", "调参", "go plain", icon("tune")) + (stop ? stop.fix : goButton(m))}</footer></article>`;
 }
 
 const ORDER = {
   name: (a, b) => (a.display_name || a.id).localeCompare(b.display_name || b.id, "zh-CN", { numeric: true }) || memoryOf(a) - memoryOf(b) || a.id.localeCompare(b.id),
-  memory: (a, b) => memoryOf(a) - memoryOf(b),
+  memory: (a, b) => (memoryOf(a) || Infinity) - (memoryOf(b) || Infinity) || 0,
   speed: (a, b) => (usualSpeed(b) || 0) - (usualSpeed(a) || 0),
   used: (a, b) => usedAt(b) - usedAt(a),
 };
@@ -222,7 +236,7 @@ const COLUMNS = [["name", "模型", "n"], [null, "版本", "v"], ["memory", "内
 function rowDetail(m) {
   const row = facts.usage.get(m.id), speeds = facts.recent.get(m.id) || [], slow = slowedBy(m), fit = fitOf(m);
   const list = [
-    fact("文件", `${gib(m.size_bytes || 0)} <i>GiB</i>`),
+    m.size_bytes && fact("文件", `${gib(m.size_bytes)} <i>GiB</i>`),
     fit?.ctx_size && fact("上下文", kilo(fit.ctx_size), m.gguf?.context_length ? ` <i>最长 ${kilo(m.gguf.context_length)}</i>` : ""),
     row?.ttft_ms != null && fact("首字", esc(fmtMs(row.ttft_ms))),
     row?.requests && fact("近 30 天", `${fmtNum(row.requests)} <i>次请求</i>`),
@@ -266,6 +280,7 @@ function mainModel() {
 }
 
 function boardHtml(list, query) {
+  curveSerial = 0;
   const main = mainModel(), known = new Set(list);
   // Other servers list all they have; only those at work belong up here.
   const loaded = list.filter((m) => m !== main && m.instance && (m.instance.managed || m.instance.active));
@@ -291,7 +306,7 @@ function morph(host, html) {
   next.innerHTML = html;
   matchChildren(host, next.content);
 }
-const partKey = (n) => (n.nodeType !== 1 ? `#${n.nodeType}` : [n.localName, n.dataset.key, n.dataset.act, n.dataset.id, n.dataset.pin, n.dataset.unfold, n.dataset.order].join("|"));
+const partKey = (n) => (n.nodeType !== 1 ? `#${n.nodeType}` : [n.localName, n.dataset.key, n.dataset.live, n.dataset.act, n.dataset.id, n.dataset.pin, n.dataset.unfold, n.dataset.order].join("|"));
 function matchChildren(at, to) {
   const old = [...at.childNodes];
   let next = at.firstChild;
