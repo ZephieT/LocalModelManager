@@ -66,9 +66,9 @@ function fitText(fit) {
     case "tight": return `需要约 ${needed}，离上限 ${limit} 很近，${length}。`;
     case "over_budget": return `需要约 ${needed}，超过上限 ${limit}，${length}。${fit.ctx_size > 8192 ? "可以在调参页调小上下文。" : ""}`;
     case "gpu_partial": return `全部放进显存需要约 ${needed}，可用显存约 ${limit}，${length}。放不下的部分会用内存，速度较慢。`;
-    case "memory_capped": return `需要约 ${needed}，引擎的内存上限是 ${limit}，可以运行，但可能较慢。`;
+    case "memory_capped": return `需要约 ${needed}，引擎最多用 ${limit}，可以运行，但可能较慢。`;
     case "context_unknown": return `上下文长度由引擎决定，没法准确估算，大约需要 ${needed}，上限 ${limit}。`;
-    case "no_metadata": return `读不到模型的结构信息，没法准确估算，至少需要约 ${needed}，上限 ${limit}。`;
+    case "no_metadata": return fit.needed_bytes ? `读不到模型的结构信息，没法准确估算，至少需要约 ${needed}，上限 ${limit}。` : "读不到模型的大小和结构，没法估算需要多少内存。";
     case "no_engine": return "没有找到能运行它的引擎，请到「推理引擎」设置。";
     case "remote_reference": return "这里只记了模型名称，文件由引擎自己管理，没法估算。";
     case "file_missing": return "找不到模型文件，请检查外接磁盘，然后重新检测。";
@@ -102,12 +102,12 @@ function libraryRow(m) {
   ].filter(Boolean).join("");
   const inst = live?.instance;
   const state = inst ? `<span class="state"><span class="dot ${esc(inst.state)}"></span>${esc(STATE[inst.state] || inst.state)}</span>` : "";
-  const fit = m.fit ? `${fitTag(m.fit)}<span class="small">${esc(fitText(m.fit))}</span>` : "";
+  const fit = m.fit ? `${fitTag(m.fit)}<span class="small">${esc(fitText(m.fit))}</span>` : m.is_draft ? '<span class="small muted">草稿随主模型一起加载，不单独估算。</span>' : "";
   const button = (act, label) => `<button type="button" class="btn small ghost" data-act="${act}" data-id="${esc(m.id)}" aria-label="${label}：${esc(libraryName(m))}">${label}</button>`;
   return `<div class="library-row" role="listitem">
     <div class="row library-name"><strong title="${esc(m.path || m.id)}">${esc(libraryName(m))}</strong>${tags}${state}</div>
     <div class="library-size">${gb(m.size_bytes)}</div>
-    <div class="model-specs library-specs">${specs.map((s) => `<span>${s}</span>`).join("")}</div>
+    <div class="model-specs library-specs" title="${esc(specs.join("，").replace(/<[^>]+>/g, ""))}">${specs.map((s) => `<span>${s}</span>`).join("")}</div>
     <div class="small muted library-used">${m.is_draft ? "" : m.last_used_ms ? `上次使用 ${esc(whenText(m.last_used_ms))}` : "没有使用记录"}</div>
     <div class="library-fit">${fit}</div>
     <div class="row library-actions">${m.is_draft ? "" : button("show", "在模型页打开") + button("tune", "调参")}${m.path ? button("reveal", "打开所在文件夹") : ""}</div>

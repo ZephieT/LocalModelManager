@@ -84,7 +84,7 @@ test("a pinned model is replaced only after a second look", async () => {
     assert.equal(pin(page, A), null, "no pin button before it is loaded");
     page.click(page.card(A).querySelector('[data-act="load"]'));
     await page.waitFor(() => state(page, A) === "运行中", LOAD);
-    assert.equal(line(page, A), "", "nothing to say by default");
+    assert.equal(line(page, A) ?? "", "", "nothing to say by default");
     page.click(pin(page, A));
     await page.waitFor(() => line(page, A) === "已钉住，不会自动卸载", { message: "pinned" });
     assert.equal(pin(page, A).textContent, "取消钉住");

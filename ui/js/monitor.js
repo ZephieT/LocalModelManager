@@ -256,7 +256,6 @@ function statTile(label, value, unit, sub, spark = "") {
 
 let mon = { id: null, logNext: 0, timer: null };
 function renderMonitor() {
-  $("#drawer-panel").classList.add("wide");
   // Opening the tab again replaces the previous poll instead of running a second one beside it,
   // which would fetch the same log lines twice.
   clearTimeout(mon.timer);

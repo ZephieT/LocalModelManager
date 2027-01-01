@@ -85,12 +85,10 @@ test("the drawer opens on the parameters and every tab renders", async () => {
     await page.waitFor(() => ["模型未加载", "暂无输出"].includes(page.text("#logbox")), { message: "logs placeholder" });
 
     page.click('.tabs [data-tab="monitor"]');
-    assert.ok(page.$("#drawer-panel").classList.contains("wide"));
     await page.waitFor(() => page.text("#d-body").trim().length > 0, { message: "monitor content" });
 
     page.click('.tabs [data-tab="test"]');
     assert.ok(page.$("#test-send"));
-    assert.ok(!page.$("#drawer-panel").classList.contains("wide"));
 
     page.click("#d-close");
     assert.ok(page.$("#drawer").classList.contains("hidden"));

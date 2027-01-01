@@ -12,11 +12,10 @@
 </head>
 <body>
 <div class="backdrop" aria-hidden="true"><div class="wash hued"></div></div>
-<div class="dragstrip" data-tauri-drag-region></div>
 <div class="app">
   <a class="skip-link" id="skip" href="#title">跳到主要内容</a>
   <aside class="sidebar glass" aria-label="侧边栏">
-    <div class="brand" data-tauri-drag-region><img class="logo" src="/logo.png" alt="" draggable="false"><b>本地模型管理器</b></div>
+    <div class="brand"><img class="logo" src="/logo.png" alt="" draggable="false"><b>本地模型管理器</b></div>
     <nav aria-label="主导航">
       <a href="#models" data-view="models">模型</a>
       <a href="#library" data-view="library">模型库</a>
@@ -26,7 +25,7 @@
       <a href="#usage" data-view="usage">用量</a>
       <a href="#system" data-view="system">本机状态</a>
     </nav>
-    <div class="mem inset" role="group" aria-label="系统内存" tabindex="0">
+    <div class="mem" role="group" aria-label="系统内存" tabindex="0">
       <div class="mem-label"><span>系统内存</span><span id="mem-percent"></span></div>
       <div class="bar" id="mem-meter" role="meter" aria-label="已用内存" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="mem-bar"></div></div>
       <div id="mem-text">正在读取…</div>
@@ -41,8 +40,8 @@
   </aside>
 
   <main>
-    <header class="topbar" data-tauri-drag-region>
-      <h1 id="title" tabindex="-1" data-tauri-drag-region>模型</h1>
+    <header class="topbar">
+      <h1 id="title" tabindex="-1">模型</h1>
       <div class="actions">
         <div class="search glass" id="search-box"><input id="search" class="field" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off"></div>
         <button id="add-engine" class="btn primary glass hidden">添加引擎</button>

@@ -37,8 +37,7 @@ function residencyLine(m) {
   const pin = m.pinned ? "取消钉住" : "钉住";
   // The same explanation on the button, where the keyboard gets to it.
   const help = m.pinned || !title ? title : `${title}${/。$/.test(title) ? "" : "。"}钉住后就不会自动卸载。`;
-  return `<div class="model-residency"><span title="${esc(title)}">${text}</span><span class="spacer"></span>
-    <button type="button" class="btn small ghost" data-pin="${esc(m.id)}" aria-label="${pin} ${esc(m.display_name || m.id)}" title="${esc(help)}">${pin}</button></div>`;
+  return `<div class="model-residency">${text && `<span title="${esc(title)}">${text}</span><span class="spacer"></span>`}<button type="button" class="btn small ghost" data-pin="${esc(m.id)}" aria-label="${pin} ${esc(m.display_name || m.id)}" title="${esc(help)}">${pin}</button></div>`;
 }
 
 document.addEventListener("click", async (e) => {

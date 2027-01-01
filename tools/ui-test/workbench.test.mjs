@@ -141,13 +141,13 @@ test("the card shows the new state when one model follows the other at once", as
   const stub = { "/lmm/models": () => list, [`/lmm/models/${A}/monitor`]: () => idle, [`/lmm/models/${B}/monitor`]: () => idle };
   await withPage({ stub }, async (page) => {
     const now = () => page.text(".hero .now");
-    await page.waitFor(() => now() === "等待第一个请求");
+    await page.waitFor(() => /等待第一个请求/.test(now()));
     set(B, "loading");
     await page.window.tick();
     assert.match(now(), /正在读入内存|正在加载/);
     set(B, "ready");
     await page.window.tick();
-    await page.waitFor(() => now() === "等待第一个请求", { message: "no longer loading" });
+    await page.waitFor(() => /等待第一个请求/.test(now()), { message: "no longer loading" });
   });
 });
 

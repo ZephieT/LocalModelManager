@@ -241,7 +241,13 @@ pub fn run() {
                 .transparent(true);
             #[cfg(target_os = "macos")]
             {
-                builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+                // The window's buttons stand on the line of the page's title, 30 points from the top, and start where the
+                // side bar's symbols do. `y` counts from the top to the bottom of the title bar's room for them, which puts
+                // their middle 2 points higher than it says.
+                builder = builder
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true)
+                    .traffic_light_position(tauri::LogicalPosition::new(20.0, 32.0));
             }
             let window = builder.build()?;
 

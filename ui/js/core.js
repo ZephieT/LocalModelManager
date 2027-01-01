@@ -272,12 +272,16 @@ const tauriWin = () => {
   try { return window.__TAURI__?.window?.getCurrentWindow?.() || null; } catch { return null; }
 };
 
-// Window dragging: Tauri's data-tauri-drag-region handles most of it; this also covers
-// clicks on text inside the top bar and the sidebar title, but never on controls.
+// What moves the window: the bar along the top with the title, every empty part of the side bar, the heading of a
+// drawer or dialog, and behind one the window's upper edge. Never a control. Nothing else listens for it: with Tauri's
+// own data-tauri-drag-region on top, a double click would maximize and restore in one go.
+const MOVES = ".topbar, .sidebar, .drawer-panel > header, .wz-head";
+function movesWindow(target, y) {
+  if (target.closest("input, button, select, textarea, a, label, summary, .seg, .tabs")) return false;
+  return !!target.closest(MOVES) || (y < 48 && target.matches(".drawer, .modal, .ask"));
+}
 document.addEventListener("mousedown", (e) => {
-  if (e.button !== 0 || !document.body.classList.contains("native")) return;
-  if (e.target.closest("input, button, select, textarea, a, label, .seg")) return;
-  if (!e.target.closest(".dragstrip, .topbar, .brand")) return;
+  if (e.button !== 0 || !document.body.classList.contains("native") || !movesWindow(e.target, e.clientY)) return;
   const w = tauriWin();
   if (!w) return;
   if (e.detail === 2) { w.toggleMaximize?.().catch(() => {}); return; }
