@@ -360,6 +360,7 @@ impl Monitor {
             timing_prompt_tps: None,
             timing_gen_tps: None,
             prompt_estimate: 0,
+            complete: false,
             done: false,
         }
     }
@@ -514,6 +515,8 @@ pub struct Tracker {
     timing_prompt_tps: Option<f64>,
     timing_gen_tps: Option<f64>,
     prompt_estimate: u64,
+    /// The last event of a stream has come, so the answer is whole even if the client hangs up now.
+    complete: bool,
     done: bool,
 }
 
@@ -801,6 +804,9 @@ impl Tracker {
             self.fail("inference request failed");
             return;
         }
+        if matches!(v["type"].as_str(), Some("message_stop" | "response.completed")) {
+            self.complete();
+        }
         // OpenAI and llama.cpp put usage at the top, Anthropic in message_start's message,
         // the Responses API (Open WebUI) in response.completed's response.
         let u = if v["usage"].is_object() {
@@ -866,6 +872,11 @@ impl Tracker {
 
     pub fn fail(&mut self, msg: impl Into<String>) {
         self.rec.error = Some(msg.into());
+    }
+
+    /// The stream's last event went through.
+    pub fn complete(&mut self) {
+        self.complete = true;
     }
 
     pub fn finish(mut self) {
@@ -987,7 +998,7 @@ fn logged_speed(lines: &[String], tokens: Option<u64>) -> Option<(Option<f64>, f
 impl Drop for Tracker {
     /// Dropped without `finish`: the client went away before the answer ended.
     fn drop(&mut self) {
-        if !self.done && self.rec.error.is_none() && self.rec.status < 400 {
+        if !self.done && !self.complete && self.rec.error.is_none() && self.rec.status < 400 {
             self.rec.aborted = true;
         }
         self.close();
@@ -1017,7 +1028,9 @@ impl BodyTap {
                 let line: Vec<u8> = self.buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line);
                 if let Some(data) = line.trim().strip_prefix("data:") {
-                    if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                    if data.trim() == "[DONE]" {
+                        t.complete();
+                    } else if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
                         t.observe(&v);
                     }
                 }
@@ -1441,6 +1454,15 @@ mod tests {
         // 8 ASCII chars = 2, two CJK chars = 2 (1.2 rounded up), two messages = 8.
         assert_eq!((last.prompt_tokens, last.approx_prompt), (Some(12), true));
         assert_eq!((v.totals.errors, v.totals.aborted), (0, 1));
+
+        // Many clients hang up as soon as they read the last event. That answer is whole, not stopped.
+        for last in ["[DONE]", r#"{"type":"message_stop"}"#, r#"{"type":"response.completed","response":{}}"#] {
+            let mut t = mon.begin("openai", "/v1/chat/completions", true);
+            t.set_status(200);
+            BodyTap::new("text/event-stream").feed(format!("data: {last}\n\n").as_bytes(), &mut t);
+            drop(t);
+            assert_eq!(mon.view().last.unwrap().result(), "done", "{last}");
+        }
 
         // The HTTP client can disconnect before the engine sends any headers.
         drop(mon.begin("openai", "/v1/responses", false));

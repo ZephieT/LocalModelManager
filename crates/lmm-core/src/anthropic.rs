@@ -367,6 +367,7 @@ impl StreamBridge {
         let line = String::from_utf8_lossy(line);
         let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else { return };
         if data == "[DONE]" {
+            tracker.complete();
             self.finish_into(out);
             return;
         }
