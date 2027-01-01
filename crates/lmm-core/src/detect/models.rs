@@ -120,12 +120,19 @@ fn split_shard(stem: &str) -> (&str, Option<(u32, u32)>) {
 }
 
 /// Size (all shards) and metadata of a custom model whose reference is a local GGUF file.
+/// Another kind of file, or a folder holding one model, gives the size alone.
 /// None for a Hugging Face reference or any other name the engine resolves itself.
-fn local_gguf(model_ref: &str) -> Option<(u64, Option<GgufInfo>)> {
+fn local_files(model_ref: &str) -> Option<(u64, Option<GgufInfo>)> {
     let path = crate::engine::expand_home(model_ref.trim());
+    if path.is_absolute() && path.is_dir() {
+        return Some((dir_size(&path), None));
+    }
     let is_gguf = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-    if !path.is_absolute() || !is_gguf || !path.is_file() {
+    if !path.is_absolute() || !path.is_file() {
         return None;
+    }
+    if !is_gguf {
+        return Some((std::fs::metadata(&path).ok()?.len(), None));
     }
     let stem = path.file_stem()?.to_string_lossy().to_string();
     let size = match (split_shard(&stem), path.parent()) {
@@ -414,9 +421,9 @@ fn scan_report(roots: &[ScanRoot], cfg: &AppConfig) -> (Vec<CatalogEntry>, Vec<F
     }
 
     for m in &cfg.custom_models {
-        // The engine still gets `model_ref` by name; a local GGUF behind it only
+        // The engine still gets `model_ref` by name; a file or folder behind it only
         // gives the catalog real size and metadata for memory estimates.
-        let (size_bytes, gguf) = local_gguf(&m.model_ref).unwrap_or_default();
+        let (size_bytes, gguf) = local_files(&m.model_ref).unwrap_or_default();
         entries.push(CatalogEntry {
             id: slugify(&m.id),
             display_name: m.id.clone(),
@@ -512,7 +519,17 @@ mod tests {
         let first = dir.path().join("Muse-30B-Q4_K_M-00001-of-00002.gguf");
         let shard = std::fs::metadata(&first).unwrap().len();
         let mut cfg = AppConfig::default();
-        for (id, model_ref) in [("local", first.to_string_lossy().to_string()), ("hf", "OWNER/REPO:Q4_K_M".to_string())] {
+        let folder = dir.path().join("glimmer");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("model.pte"), [0; 3000]).unwrap();
+        std::fs::write(folder.join("pos_embed.bin"), [0; 200]).unwrap();
+        for (id, model_ref) in [
+            ("local", first.to_string_lossy().to_string()),
+            ("hf", "OWNER/REPO:Q4_K_M".to_string()),
+            ("pte", folder.join("model.pte").to_string_lossy().to_string()),
+            ("folder", folder.to_string_lossy().to_string()),
+            ("gone", folder.join("no.pte").to_string_lossy().to_string()),
+        ] {
             cfg.custom_models.push(crate::config::CustomModel {
                 id: id.into(),
                 engine: "custom".into(),
@@ -529,6 +546,8 @@ mod tests {
         assert!(local.gguf.is_some());
         let hf = found.iter().find(|e| e.id == "hf").unwrap();
         assert_eq!((hf.size_bytes, hf.gguf.is_none()), (0, true));
+        let size = |id: &str| found.iter().find(|e| e.id == id).unwrap().size_bytes;
+        assert_eq!([size("pte"), size("folder"), size("gone")], [3000, 3200, 0]);
     }
 
     #[test]

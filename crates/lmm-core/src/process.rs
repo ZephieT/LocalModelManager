@@ -379,6 +379,7 @@ pub(crate) mod tests {
             mapped_files: vec![],
             stop_path: None,
             embedding: false,
+            efforts: Vec::new(),
         }
     }
 
@@ -550,6 +551,7 @@ pub(crate) mod tests {
                 mapped_files: vec![],
                 stop_path: stop_path.map(String::from),
                 embedding: false,
+                efforts: Vec::new(),
             }
         }
 

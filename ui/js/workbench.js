@@ -136,10 +136,11 @@ const twinId = (m) => (m.display_name && models.some((x) => x !== m && !x.is_dra
 const caps = (m) => { const list = abilities(m); return list.length ? `<span class="caps"${m.embedding ? ' title="把文字转成向量，给知识库检索用，不能聊天"' : ""}>${list.join(" ")}</span>` : ""; };
 const sourceOf = (m) => [m.repo || m.source, m.gguf?.size_label, ...(m.engines || [])].filter(Boolean).join("\n");
 const pinMark = (m) => (m.pinned ? `<span class="mark" title="已钉住，不会自动卸载">${icon("pin")}<span class="sr-only">已钉住</span></span>` : "");
-// A long name keeps its end, where the version often is.
+// A name too long for its place ends in an ellipsis. It keeps its end where that is what tells it from another one.
 function nameText(m) {
   const name = m.display_name || m.id;
-  return name.length < 34 ? esc(name) : `<span class="cut"><span>${esc(name.slice(0, -10))}</span><span>${esc(name.slice(-10))}</span></span>`;
+  const alike = name.length >= 34 && models.some((x) => x !== m && (x.display_name || x.id).startsWith(name.slice(0, 20)) && (x.display_name || x.id) !== name);
+  return !alike ? esc(name) : `<span class="cut"><span>${esc(name.slice(0, -10))}</span><span>${esc(name.slice(-10))}</span></span>`;
 }
 function stateText(m) {
   const { state, active, managed } = m.instance;
@@ -194,10 +195,10 @@ function hero(m) {
   const engine = status?.engines.find((e) => e.id === inst.engine)?.name || inst.engine;
   const what = [versionText(m), ...abilities(m).map(esc), esc(engine), inst.port && `端口 ${esc(inst.port)}`].filter(Boolean).join("，");
   return `<section class="hero hued model" data-key="hero" data-model="${esc(m.id)}" style="--h:${hue(m)}" aria-label="${esc(m.display_name || m.id)}">
-    <div class="who">${stateOf(m)}<h3 title="${esc(sourceOf(m))}">${esc(m.display_name || m.id)}</h3><p class="what">${what}</p>${residencyLine(m)}
+    <div class="who">${stateOf(m)}<h3 class="${(m.display_name || m.id).length > 22 ? "" : "short"}" title="${esc(sourceOf(m))}">${esc(m.display_name || m.id)}</h3><p class="what">${what}</p>${residencyLine(m)}
       <div class="row model-actions">${actButton(m, "monitor", "监控")}${actButton(m, "open", "调参")}${actButton(m, "unload", "卸载", "danger")}</div></div>
-    ${inst.state === "loading" ? `<div class="flow"><div class="now">${m.size_bytes ? `<b class="word">${gib(m.size_bytes)} GiB</b><i>正在读入内存</i>` : '<b class="word">正在加载</b>'}</div><div class="wait" role="progressbar" aria-label="正在加载"><div></div></div></div>` : liveFlow()}
-    <dl class="facts" data-live="facts"></dl><div class="notes" data-live="notes"></div></section>`;
+    ${inst.state === "loading" ? `<div class="flow"><div class="now"><span class="label">正在读入内存</span><b class="word">${m.size_bytes ? `${gib(m.size_bytes)} GiB` : "请稍等"}</b></div><div class="wait" role="progressbar" aria-label="正在加载"><div></div></div></div>` : liveFlow()}
+    <dl class="facts four" data-live="facts"></dl><div class="notes" data-live="notes"></div></section>`;
 }
 
 function alsoRow(m) {
@@ -211,6 +212,9 @@ function alsoRow(m) {
     ${failed ? failText(m.id, inst.detail) : (inst.warnings || []).map((w) => `<div class="small warn-line">${esc(warnText(w))}</div>`).join("")}</section>`;
 }
 
+// A figure with its bar. Without one the line stays, so that the cards keep the same lines at the same height.
+const meter = (label, track, value, unit, look = "") => `<div class="meter ${look} ${value ? "" : "unknown"}"><span>${label}</span>${track || '<div class="track" aria-hidden="true"></div>'}<b>${value || "–"}</b><i>${unit}</i></div>`;
+
 let fastest = 1; // so that the speed bars of the cards share one scale
 function midCard(m) {
   const stop = blocked(m), slow = slowedBy(m), speed = usualSpeed(m);
@@ -219,8 +223,8 @@ function midCard(m) {
     || (slow ? `<span class="tight">最近几次慢了 ${slow}%</span>` : usedAt(m) ? `${lastUsed(m)}用过` : fitOf(m)?.level === "fits" && spare > 0 ? `还剩 ${gib(spare)} GiB` : "");
   return `<article class="mid hued model" role="listitem" data-key="m-${esc(m.id)}" data-model="${esc(m.id)}" style="--h:${hue(m)}">
     <header><h3 title="${esc(m.display_name || m.id)}\n${esc(sourceOf(m))}">${nameText(m)}</h3>${pinMark(m)}</header><p class="what">${versionText(m)}${twinId(m) || caps(m)}</p>
-    ${speed ? `<div class="meter"><span>速度</span><div class="track" aria-hidden="true"><div style="width:${((speed / fastest) * 100).toFixed(0)}%"></div></div><b>${fmtTps(speed)}</b><i>tok/s</i></div>` : ""}
-    ${m.external ? "" : `<div class="meter mem-meter"><span>内存</span>${memoryTrack(m)}<b>${gib(memoryOf(m))}</b><i>GiB</i></div>`}
+    ${m.embedding ? "" : meter("速度", speed && `<div class="track" aria-hidden="true"><div style="width:${((speed / fastest) * 100).toFixed(0)}%"></div></div>`, speed && fmtTps(speed), "tok/s")}
+    ${m.external ? "" : meter("内存", memoryTrack(m), memoryOf(m) && gib(memoryOf(m)), "GiB", "mem-meter")}
     ${slow && !stop ? curveSvg(facts.recent.get(m.id).slice(-24)) : ""}${residencyLine(m)}
     <footer><span class="about">${note}</span>${m.external ? actButton(m, "monitor", "监控", "small ghost") : actButton(m, "open", "调参", "go plain", icon("tune")) + (stop ? stop.fix : goButton(m))}</footer></article>`;
 }
@@ -268,7 +272,7 @@ function table(list, title) {
       <div class="lines" role="rowgroup">${fine.map((m, i) => tableRow(m, fine[i - 1])).join("")}</div></div>` : "")
     + (rest.length ? `<div class="list-all cant" data-key="rest"><h3 id="cant-title">暂时用不了</h3><div role="table" aria-labelledby="cant-title"><div class="lines" role="rowgroup">${rest.map((m, i) => tableRow(m, rest[i - 1])).join("")}</div></div></div>` : "");
 }
-const cardList = (title, list, few) => (list.length ? `${title ? `<h3 class="section-title">${title}</h3>` : ""}<div class="mids ${few ? "few" : ""}" role="list"${title ? ` aria-label="${title}"` : ""} data-key="cards">${list.map(midCard).join("")}</div>` : "");
+const cardList = (title, list, look = "") => (list.length ? `<h3 class="section-title">${title}</h3><div class="mids ${look} n${list.length}" role="list" aria-label="${title}" data-key="cards">${list.map(midCard).join("")}</div>` : "");
 
 // The model that gets the large card and the run bar: the one that stays as long as it is loaded, so that
 // they don't jump between two that answer in turns.
@@ -288,13 +292,13 @@ function boardHtml(list, query) {
   const others = loaded.sort((a, b) => (b.instance.state === "failed") - (a.instance.state === "failed")).map(alsoRow).join("");
   const free = list.filter((m) => m !== main && !loaded.includes(m));
   fastest = Math.max(1, ...list.map((m) => usualSpeed(m) || 0));
-  if (query) return top + others + (free.length > FEW ? table(free, `找到 ${free.length} 个`) : cardList(others || top ? "其他匹配的模型" : "", free.sort(ORDER.name), true));
+  if (query) return top + others + (free.length > FEW ? table(free, `找到 ${free.length} 个`) : cardList(others || top ? "其他匹配的模型" : `找到 ${free.length} 个`, free.sort(ORDER.name)));
   const rest = main ? "" : `<section class="rest" data-key="hero"><h3>${loaded.some((m) => isUp(m)) ? "现在没有聊天模型在运行" : "现在没有模型在运行"}</h3><p>${status?.auto_load ? "客户端请求时会自动加载，也可以在下面选一个加载。" : "在下面选一个，点加载。"}</p></section>`;
-  if (list.length <= FEW) return top + rest + others + cardList(top || others ? "其他模型" : "", free.sort((a, b) => !!blocked(a) - !!blocked(b) || usedAt(b) - usedAt(a) || ORDER.name(a, b)), true);
+  if (list.length <= FEW) return top + rest + others + cardList(top || others ? "其他模型" : "全部模型", free.sort((a, b) => !!blocked(a) - !!blocked(b) || usedAt(b) - usedAt(a) || ORDER.name(a, b)));
   const fine = free.filter((m) => !blocked(m) && !m.external);
   const used = fine.filter(usedAt).sort((a, b) => !!b.pinned - !!a.pinned || usedAt(b) - usedAt(a)).slice(0, 4);
   const first = used.length ? [] : fine.filter((m) => !m.embedding && fitOf(m)?.level === "fits" && memoryOf(m) < budgetOf(m) * 0.75).sort((a, b) => memoryOf(b) - memoryOf(a)).slice(0, 4);
-  return top + rest + others + cardList(used.length ? "最近在用" : "可以先试这几个，放得下，也留了余量", used.length ? used : first) + table(list, `全部 ${list.length} 个`);
+  return top + rest + others + cardList(used.length ? "最近在用" : "可以先试这几个，放得下，也留了余量", used.length ? used : first, "top") + table(list, `全部 ${list.length} 个`);
 }
 
 // ---- Drawing

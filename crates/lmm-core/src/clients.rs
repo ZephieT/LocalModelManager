@@ -101,10 +101,18 @@ impl ClientModel {
         self.reasoning.as_ref().map(Reasoning::ids).unwrap_or_default()
     }
 
-    pub fn new(entry: &CatalogEntry, context: Option<u64>, engine: &str, args: &[String]) -> Self {
-        let explicit_variants = entry.gguf.is_some() && Reasoning::available(engine, args);
-        let reasoning =
-            entry.gguf.as_ref().filter(|_| explicit_variants).and_then(|info| info.reasoning.clone()).map(|r| r.with_default(args));
+    /// `efforts` are the levels the engine itself takes for this model.
+    pub fn new(entry: &CatalogEntry, context: Option<u64>, engine: &str, args: &[String], efforts: &[String]) -> Self {
+        let declared = Reasoning::declared(efforts);
+        let from_template = entry.gguf.is_some() && Reasoning::available(engine, args);
+        let explicit_variants = from_template || declared.is_some();
+        let reasoning = entry
+            .gguf
+            .as_ref()
+            .filter(|_| from_template)
+            .and_then(|info| info.reasoning.clone())
+            .or(declared)
+            .map(|r| r.with_default(args));
         let vision =
             matches!(engine, "llamacpp" | "splash").then(|| args.iter().any(|arg| arg == "--mmproj" || arg.starts_with("--mmproj=")));
         // llama.cpp falls back to a generic tool-call format for templates without tools.
@@ -202,7 +210,9 @@ async fn capacity(mgr: &Manager, id: &str, engine: &str, client: Client) -> Clie
     };
     let engine = plan.as_ref().map(|s| s.engine_id.as_str()).or(params.engine.as_deref()).unwrap_or(engine);
     let args = plan.as_ref().map(|s| &s.args).unwrap_or(&params.extra_args);
-    ClientModel::new(&entry, plan.as_ref().and_then(|s| s.context), engine, args)
+    let engine = if engine.is_empty() { entry.preferred_engine.as_deref().unwrap_or("") } else { engine };
+    let efforts = mgr.engines.read().await.iter().find(|e| e.id() == engine).map(|e| e.manifest.efforts(&entry)).unwrap_or_default();
+    ClientModel::new(&entry, plan.as_ref().and_then(|s| s.context), engine, args, &efforts)
 }
 
 pub async fn configure(mgr: &Manager, client: Client, action: Action) -> Result<Value> {

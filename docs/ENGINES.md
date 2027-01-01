@@ -52,7 +52,7 @@ path = "/api/extra/shutdown"      # 必须以 / 开头，返回 2xx 算接受
 args = ["--singleinstance"]       # 可选：打开这个接口要加的启动参数
 requires = "--singleinstance"     # 可选：help 输出里没有这个参数时不用这个接口，也不加 args
 
-# 可选：别的程序自带的运行时文件夹。PATH 里找不到 executable 时按这里找，版本号最大的优先
+# 可选：别的程序自带的运行时文件夹。PATH 里找不到 executable 时按这里找，几处都有时用版本号最大的
 [[runtimes]]
 glob = "~/Library/Application Support/*/runtime/splash/splash-*"  # * 只匹配一层文件夹名
 program = "python/bin/python3"                    # 相对运行时文件夹
@@ -95,6 +95,19 @@ free_fraction = 0.5           # 按加载时剩余内存预算的比例；和 ra
 # memory_limit = true         # 写在 [[params]] 里：这个值是引擎的内存上限，本程序按它计算这个模型占的内存
 # prompt_cache = true         # 写在 [[params]] 里：这个值是引擎在模型之外的提示缓存上限（MiB），见下文“提示缓存”
 ```
+
+### 推理强度
+
+```toml
+[[reasoning]]
+model = "glimmer 1.5"                       # 可选：模型 id、名称或引用里含有它才算，不分大小写，忽略标点和空格
+levels = ["low", "medium", "high", "xhigh"] # 引擎在 reasoning_effort 里接受的值，从弱到强
+```
+
+GGUF 模型能选哪几档，从它自带的聊天模板里读。别的格式读不到模板，就按引擎描述文件里的 `[[reasoning]]`，从上往下取第一条对得上的。客户端（包括 Open WebUI）会看到这些档位，选中的值原样放进 `reasoning_effort` 交给引擎。
+
+- 只写引擎自己的文档里有的档位，不要猜。可用的值是 `off`、`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，引擎不能关闭思考就不要写 `off`
+- 描述文件没写时，按程序名（`executable`）查仓库里的 `engines/reasoning.toml`。现在有 Meta 的 muse-inference：Muse Glimmer 1.5 四档，1.0 三档，都不能关
 
 ### 新版本提示
 

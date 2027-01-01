@@ -85,7 +85,8 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(("data: "+json.dumps({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":prompt,"completion_tokens":n}})+"\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n"); return
             time.sleep(0.005)  # like any engine: an answer in 0 ms has no speed to work out
-            return self.j(200, {"choices":[{"message":{"role":"assistant","content":"echo model=%s temp=%s"%(body["model"],body.get("temperature"))},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4}})
+            seen = {k: body[k] for k in ("reasoning_effort", "chat_template_kwargs", "output_config") if k in body}
+            return self.j(200, {"seen":seen,"choices":[{"message":{"role":"assistant","content":"echo model=%s temp=%s"%(body["model"],body.get("temperature"))},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4}})
         if self.path == "/v1/embeddings":
             texts = body["input"] if isinstance(body["input"], list) else [body["input"]]
             if "overflow" in texts:

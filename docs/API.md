@@ -124,7 +124,7 @@ OpenCode 的 LiteLLM 服务商填写共享地址加 `/opencode`。`/opencode/v1`
 
 - `supports_function_calling` 只有确认不支持时才是 `false`：GGUF 的聊天模板里没有工具相关内容，且引擎没有通用的工具调用格式（llama.cpp 有，所以它总是 `true`）。没有模板、外部服务和 MLX 模型无法判断，报告 `true`，和以前一样。`/api/show` 的 `capabilities` 按同样规则决定是否包含 `tools`。接收端读到 1.1 版共享端的 `true` 时照常使用
 - `max_input_tokens` 为当前实例上下文或启动计划容量，未知时省略。`context_length` 和 `max_input_tokens` 相同，不扣任何压缩余量，什么时候压缩由客户端决定。模型的默认采样参数里填了 `max_tokens` 时返回 `max_output_tokens`，不超过上下文，没填时省略。`supports_vision` 表示内置引擎的启动命令启用了视觉投影。
-- 模板只提供开关时，`reasoning` 包含 `toggle: true` 和空的 `levels`，可选 ID 为 `off`、`on`。无可调选项时 `reasoning` 为 `null`，可选 ID 为空。只有能从启动参数确定时才提供 `default`。
+- 模板只提供开关时，`reasoning` 包含 `toggle: true` 和空的 `levels`，可选 ID 为 `off`、`on`。读不到模板的模型按引擎描述文件里的 `[[reasoning]]` 给出档位（见 [ENGINES.md](ENGINES.md#推理强度)）。无可调选项时 `reasoning` 为 `null`，可选 ID 为空。只有能从启动参数确定时才提供 `default`。
 - 共享入口的 `/v1/chat/completions` 接受模型列出的 `reasoning_effort`，支持开关的模型也接受 `chat_template_kwargs` 中唯一的布尔字段 `enable_thinking`。例如关闭思考可传 `{"chat_template_kwargs":{"enable_thinking":false}}`。不传时保持引擎默认设置。档位无效、两个选项矛盾或包含额外模板参数时，网关在加载前返回 400。
 
 #### 按档位选模型

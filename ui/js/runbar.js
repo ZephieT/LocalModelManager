@@ -49,24 +49,27 @@ function sample(d) {
 
 function nowHtml(d) {
   const cur = underWay(d), last = d.last;
-  if (cur?.phase === "generating") return `<b>${fmtTps(cur.current_tps ?? cur.gen_tps)}</b><i>tok/s</i>`;
+  const say = (label, value, unit = "") => `<span class="label">${label}</span><b${/^[\d.]+$/.test(value) ? "" : ' class="word"'}>${value}</b>${unit && `<i>${unit}</i>`}`;
+  if (cur?.phase === "generating") return say("正在生成", fmtTps(cur.current_tps ?? cur.gen_tps), "tok/s");
   if (cur) {
-    if (!cur.stream && (!cur.prompt_total || cur.prompt_done >= cur.prompt_total)) return `<b class="word">等待完整回答</b><i>${fmtMs(cur.elapsed_ms)}</i>`;
-    return cur.prompt_total ? `<b>${Math.round((cur.prompt_done / cur.prompt_total) * 100)}</b><i>%，正在读提示</i>` : `<b class="word">正在读提示</b><i>${fmtMs(cur.elapsed_ms)}</i>`;
+    if (!cur.stream && (!cur.prompt_total || cur.prompt_done >= cur.prompt_total)) return say("等待完整回答", fmtMs(cur.elapsed_ms));
+    return cur.prompt_total ? say("正在读提示", String(Math.round((cur.prompt_done / cur.prompt_total) * 100)), "%") : say("正在读提示", fmtMs(cur.elapsed_ms));
   }
-  return last?.gen_tps != null ? `<b>${fmtTps(last.gen_tps)}</b><i>tok/s，上次请求</i>` : `<b class="word">${d.totals?.requests ? "空闲" : "等待第一个请求"}</b>`;
+  return last?.gen_tps != null ? say("上次请求", fmtTps(last.gen_tps), "tok/s") : say("生成速度", d.totals?.requests ? "空闲" : "等待第一个请求");
 }
 function liveFacts(m, d) {
   const ctx = d?.context || {}, share = ctx.size && ctx.last_tokens ? ctx.last_tokens / ctx.size : 0;
   const ttft = underWay(d)?.ttft_ms ?? d?.last?.ttft_ms ?? facts.usage.get(m.id)?.ttft_ms;
   const usual = usualSpeed(m), measured = d?.process?.memory_bytes;
   const size = ctx.size || m.instance?.context;
+  // Always these four in these places; what isn't known yet is a dash.
+  const used = measured || memoryOf(m);
   return [
-    size && fact("上下文", ctx.last_tokens ? `${kilo(ctx.last_tokens)} <i>/ ${kilo(size)}</i>` : kilo(size), ctx.last_tokens ? `<div class="track ${share > 0.85 ? "hot" : ""}" aria-hidden="true"><div style="width:${(Math.min(1, share) * 100).toFixed(0)}%"></div></div>` : ""),
-    ttft != null && fact("首字", esc(fmtMs(ttft)).replace(/ (.+)$/, " <i>$1</i>")),
-    usual && fact("平时速度", `${fmtTps(usual)} <i>tok/s</i>`),
-    fact(measured ? "占用内存" : "预计占用", `${gib(measured || memoryOf(m))} <i>GiB</i>`),
-  ].filter(Boolean).join("");
+    fact("上下文", !size ? "–" : ctx.last_tokens ? `${kilo(ctx.last_tokens)} <i>/ ${kilo(size)}</i>` : kilo(size), `<div class="track ${share > 0.85 ? "hot" : ""}" aria-hidden="true"><div style="width:${(Math.min(1, share) * 100).toFixed(0)}%"></div></div>`),
+    fact("首字", ttft != null ? esc(fmtMs(ttft)).replace(/ (.+)$/, " <i>$1</i>") : "–"),
+    fact("平时速度", usual ? `${fmtTps(usual)} <i>tok/s</i>` : "–"),
+    fact(measured ? "占用内存" : "预计占用", used ? `${gib(used)} <i>GiB</i>` : "–"),
+  ].join("");
 }
 // What needs attention, each with the way to deal with it.
 function liveNotes(m, d) {
@@ -85,7 +88,9 @@ function paintLive() {
   const recent = (d?.recent || []).map((r) => r.gen_tps).filter((x) => x > 0).reverse();
   // Right after opening the page there is no minute to show yet; the last requests say more then.
   const minute = live.track.length > 1 && (live.track.length > 15 || recent.length < 6);
-  const about = minute ? "最近 1 分钟<em>，落到底是在等下一个请求</em>" : recent.length > 1 ? `最近 ${recent.length} 次请求` : "";
+  // Two or three points are no curve. Before the first request since loading, the ones shown are from earlier.
+  const few = !minute && recent.length < 4;
+  const about = minute ? "最近 1 分钟" : few ? "" : `${d?.last ? "最近" : "之前"} ${recent.length} 次请求`;
   const parts = {
     now: d ? nowHtml(d) : "", about, facts: liveFacts(m, d), notes: liveNotes(m, d),
     tps: esc(fmtTps(underWay(d)?.current_tps ?? d?.last?.gen_tps ?? m.instance.last_gen_tps)),
@@ -93,11 +98,13 @@ function paintLive() {
     recent: recentTable(d),
   };
   for (const el of document.querySelectorAll("#models [data-live], #runbar [data-live]")) {
+    // In the bar a figure that isn't there yet takes no room.
+    if (el.parentElement.matches(".num")) el.parentElement.classList.toggle("hidden", parts[el.dataset.live] === "–");
     if (el.dataset.live !== "curve") { setHtml(el, parts[el.dataset.live] ?? ""); continue; }
-    const key = minute ? live.track.join() : recent.join();
+    const key = minute ? live.track.join() : few ? "" : recent.join();
     if (el.curveOf === key) continue;
     el.curveOf = key;
-    el.innerHTML = curveInner(minute ? live.track : recent, { w: 480, h: 120, slots: minute ? MINUTE : recent.length, name: el.closest("#runbar") ? "bar-curve" : "card-curve" });
+    el.innerHTML = few ? "" : curveInner(minute ? live.track : recent, { w: 480, h: 120, slots: minute ? MINUTE : recent.length, name: el.closest("#runbar") ? "bar-curve" : "card-curve" });
   }
   if (run.open) sizePanel();
 }
@@ -125,8 +132,8 @@ function drawRun() {
     const same = bar.dataset.model === m.id, loading = m.instance.state === "loading";
     if (!same) buildBar(bar, m);
     setHtml($(".who > span", bar), `<span class="dot ${esc(m.instance.state)}"></span><em>${[esc(stateText(m)), stayNote(m)].filter(Boolean).join("，")}</em>`);
-    const pic = $(".pic", bar), share = budgetOf(m) ? Math.min(1, memoryOf(m) / budgetOf(m)) : 0;
-    setText($("em", pic), gib(memoryOf(m)));
+    const pic = $(".pic", bar), took = (live.id === m.id && live.data?.process?.memory_bytes) || memoryOf(m), share = budgetOf(m) ? Math.min(1, took / budgetOf(m)) : 0;
+    setText($("em", pic), gib(took));
     $(".v", pic).style.strokeDasharray = `${(share * 100).toFixed(1)} 100`;
     if (pic.classList.contains("ringing") && !loading) Motion.pulse(bar);
     pic.classList.toggle("ringing", loading);
@@ -152,7 +159,7 @@ function buildBar(bar, m) {
         <span class="who"><b>${esc(name)}</b><span></span></span>
         <span class="num"><b data-live="tps">–</b> tok/s</span><span class="num ctx"><b data-live="ctx">–</b> 上下文</span><span class="chev">${icon("up")}</span><span class="sr-only">，实时情况</span></button>
       <div class="acts">${actButton(m, "monitor", "监控", "", icon("pulse"))}${actButton(m, "open", "调参", "", icon("tune"))}${actButton(m, "unload", "卸载", "", icon("eject"))}</div>
-      <div class="run-panel" id="run-panel" role="region" aria-label="${esc(name)}的实时情况">${liveFlow()}<dl class="facts" data-live="facts"></dl><div class="notes" data-live="notes"></div><div data-live="recent"></div></div>`;
+      <div class="run-panel" id="run-panel" role="region" aria-label="${esc(name)}的实时情况">${liveFlow()}<dl class="facts four" data-live="facts"></dl><div class="notes" data-live="notes"></div><div data-live="recent"></div></div>`;
   });
 }
 function sizePanel() {

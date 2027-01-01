@@ -134,3 +134,33 @@ test("the theme is kept by the manager, not only by the page", async () => {
     stale.close();
   }
 });
+
+test("changes missed while the window was hidden show up when it comes back", async () => {
+  const page = await openPage(lmm.base);
+  try {
+    await page.waitFor(() => page.card("tiny-test-q4_k_m"));
+    const hide = (hidden) => Object.defineProperty(page.window.document, "hidden", { configurable: true, get: () => hidden });
+    const asked = () => page.window.eval("lastTick");
+    // The start's own refreshes first.
+    for (let last = -1; last !== asked(); await new Promise((r) => setTimeout(r, 400))) last = asked();
+    hide(true);
+    page.window.eval("refreshSoon()");
+    const before = asked();
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(asked(), before, "a hidden page rests");
+    // The focus can arrive before the system says that the window can be seen.
+    page.window.dispatchEvent(new page.window.Event("focus"));
+    assert.ok(asked() > before, "one refresh with the focus");
+    const caught = asked();
+    await new Promise((r) => setTimeout(r, 20));
+    hide(false);
+    page.window.document.dispatchEvent(new page.window.Event("visibilitychange"));
+    assert.equal(asked(), caught, "nothing missed since");
+    page.window.eval("missedWhileHidden = true");
+    page.window.document.dispatchEvent(new page.window.Event("visibilitychange"));
+    assert.ok(asked() > caught);
+    assertNoErrors(assert, page);
+  } finally {
+    page.close();
+  }
+});

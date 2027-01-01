@@ -721,12 +721,12 @@ async function renderClient(card, body = null, recheck = true) {
       ${isCindy && data.removable ? '<button class="btn danger cindy-remove">从 Cindy 移除</button>' : ""}`.trim();
   const html = `
     <div class="row between"><h3>${name}（本机）</h3><span class="pill ${state === "current" ? "ok" : attention ? "warn" : ""}" title="${state === "current" ? "本机配置一致，尚未测试推理" : ""}">${reason?.[0] || labels[state]}</span></div>
+    ${enabled || canSave || state === "current" ? `<label class="switch-row" title="同步${scope}，关闭后保留配置">
+      <input class="sync switch" type="checkbox" aria-label="自动同步 ${name}" title="同步${scope}，关闭后保留配置" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
     ${reason || hint[state] ? `<p>${esc(reason?.[1] || hint[state])}</p>` : ""}
     ${data.backup ? `<p class="small">原配置已备份至 <span class="mono">${esc(data.backup)}</span></p>` : ""}
     ${isCindy && data.kept ? `<p class="small muted cindy-kept">你在 Cindy 里改过的配置有一份备份（${esc(shortTime(data.kept.kept_ms))}，${data.kept.models} 个模型），可以恢复。</p>` : ""}
     ${isDb ? databaseControls(data, isCindy) : ""}
-    ${enabled || canSave || state === "current" ? `<label class="switch-row" title="同步${scope}，关闭后保留配置">
-      <input class="sync switch" type="checkbox" aria-label="自动同步 ${name}" title="同步${scope}，关闭后保留配置" ${enabled ? "checked" : ""}>自动同步</label>` : ""}
     ${actions ? `<div class="row client-actions">${actions}</div>` : ""}
     <div class="more">${isDb ? databaseForm(data, isCindy) : ""}
     ${isCode ? openCodeDetails(provider, entries) : isCindy ? cindyDetails(data, provider) : webuiDetails(data)}

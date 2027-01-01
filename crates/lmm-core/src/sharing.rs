@@ -652,7 +652,7 @@ async fn candidate(mgr: &Manager, id: &str) -> Option<(SharedModel, ClientModel)
     let info = match instances.get(id) {
         Some(i) if i.shared_model.as_ref() != Some(&model) => return None,
         Some(i) if !i.failed.load(std::sync::atomic::Ordering::Relaxed) => ClientModel::running(i)?,
-        _ => ClientModel::new(&entry, spec.context, &spec.engine_id, &spec.args),
+        _ => ClientModel::new(&entry, spec.context, &spec.engine_id, &spec.args, &spec.efforts),
     };
     drop(instances);
     Some((model, clients::with_saved_output(mgr, id, info).await))

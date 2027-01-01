@@ -127,6 +127,7 @@ pub fn presets() -> Vec<Preset> {
             http_stop: None,
             embedding: None,
             releases: None,
+            reasoning: vec![],
             no_mmap_flags: vec![],
         }),
         examples: vec![],

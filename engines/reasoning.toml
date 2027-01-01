@@ -1,0 +1,13 @@
+# Reasoning levels an engine takes as `reasoning_effort`, for models that bring no chat template this app can read.
+# Used for an engine description that names the executable and has no [[reasoning]] of its own.
+# Only what the engine's own project documents; the first row whose `model` is part of the model's name counts.
+
+# https://dev.meta.ai/docs/muse-glimmer/muse-inference and models.yaml in meta-models/muse-inference.
+# There is no level that turns reasoning off.
+[[muse-inference]]
+model = "glimmer 1.5"
+levels = ["low", "medium", "high", "xhigh"]
+
+[[muse-inference]]
+model = "glimmer"
+levels = ["low", "medium", "high"]

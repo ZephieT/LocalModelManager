@@ -17,9 +17,9 @@ function renderTune() {
     return;
   }
   $("#d-body").innerHTML = `
-    <div class="card row">
-      <button class="btn" id="bench">开始测速</button>
-      <span class="muted" id="bench-hint">测速需加载模型</span>
+    <div class="card">
+      <h4 aria-level="3">测速</h4>
+      <div class="row tune-go"><span class="muted" id="bench-hint">测速需加载模型</span><button class="btn" id="bench">开始测速</button></div>
     </div>
     <div class="card">
     <h4 aria-level="3">调参目标</h4>
@@ -29,9 +29,8 @@ function renderTune() {
         <input class="field" type="number" id="trials" value="10" min="2" max="40"><span>组</span></span>
       <span class="tune-count"><label for="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。">每组最多测</label>
       <input class="field" type="number" id="repeats" title="取中位数。前两次结果接近时不再测第三次。测速也按这个次数。" value="3" min="1" max="5"><span>次</span></span>
-      <button class="btn primary" id="tune" title="反复加载模型并测速，手动采用结果">开始调参</button>
     </div>
-    <p class="muted" id="tune-hint">调参前请卸载模型</p>
+    <div class="row tune-go"><p class="muted" id="tune-hint">调参前请卸载模型</p><button class="btn primary" id="tune" title="反复加载模型并测速，手动采用结果">开始调参</button></div>
     <p class="muted" id="tune-other" hidden></p>
     </div>
     <div id="job"></div>

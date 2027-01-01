@@ -37,7 +37,6 @@ function showTab(t) {
   $("#d-body").scrollTop = 0;
   markChosen($(".tabs"), (b) => b.dataset.tab === t);
   $("#d-body").setAttribute("aria-labelledby", "tab-" + t);
-  $("#drawer-panel").classList.toggle("wide", ["monitor", "tune", "logs"].includes(t));
   if (t === "monitor") renderMonitor();
   if (t === "test") renderTestChat();
   if (t === "params") renderParams();

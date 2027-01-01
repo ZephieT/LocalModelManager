@@ -691,7 +691,9 @@ test("the system view shows the machine, memory and config folder", async () => 
     const s = await statusOf(lmm.base);
     const h = s.hardware;
     const rows = kv(info.querySelector("dl"));
-    assert.equal(rows["系统"].replace(/\s+/g, " "), `${h.os} ${h.os_version || ""} ${h.arch}`.replace(/\s+/g, " "));
+    assert.equal(rows["系统"].replace(/\s+/g, " "), `${h.os_version || h.os} ${h.arch}`);
+    assert.equal(page.window.eval('osText({ os: "macos", os_version: "macOS 27.3" })'), "macOS 27.3", "the system's name once");
+    assert.equal(page.window.eval('osText({ os: "windows", os_version: "11 (26100)" })'), "windows 11 (26100)");
     assert.equal(rows["处理器"], `${h.cpu}（${h.cpu_cores} 核）`);
     assert.match(rows["内存"], new RegExp(`^${gib(h.total_memory_bytes).replace(".", "\\.")}，可用 [\\d.]+ GiB`));
     assert.equal(rows["模型内存上限"], gib(s.memory.budget_bytes));

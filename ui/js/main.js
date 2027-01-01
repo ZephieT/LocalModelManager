@@ -51,13 +51,17 @@ function refreshSoon() {
 }
 onEvent((e) => { if (REFRESH_ON.has(e.code)) refreshSoon(); });
 
+function catchUp() {
+  if (!missedWhileHidden) return;
+  missedWhileHidden = false;
+  tick();
+}
 document.addEventListener("visibilitychange", () => {
   refreshMemory();
-  if (!document.hidden && missedWhileHidden) {
-    missedWhileHidden = false;
-    tick();
-  }
+  if (!document.hidden) catchUp();
 });
+// Someone is looking at it, even if the system is late to say that it can be seen.
+window.addEventListener("focus", catchUp);
 
 document.querySelectorAll("nav a").forEach((a) => a.insertAdjacentHTML("afterbegin", icon(a.dataset.view)));
 $("#search-box").insertAdjacentHTML("afterbegin", icon("search"));
